@@ -1,0 +1,12 @@
+# Pi Shell · Git 忽略清单
+node_modules/
+dist/
+dist-electron/
+release/
+*.local
+.vite/
+.env
+.env.*
+npm-debug.log*
+.DS_Store
+Thumbs.db
