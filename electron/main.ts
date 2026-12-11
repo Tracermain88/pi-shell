@@ -73,6 +73,20 @@ if (fs.existsSync('D:\\aiwork\\dev-env')) {
   }
 }
 
+// 单实例互斥锁：防止重复点击桌面图标启动多个进程争抢浏览器缓存锁导致无响应
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+}
+
 let mainWindow: BrowserWindow | null = null;
 const bridge = new PiRpcBridge();
 const builtinBrowserBridge = new BuiltinBrowserBridge(
@@ -152,7 +166,8 @@ function createMainWindow(): void {
       height: 40,
     },
     backgroundColor: '#FFFFFF',
-    show: false,
+    // 直接显示纯白原生窗口（已设纯白底色杜绝闪烁，彻底规避 Electron 35 + Windows 下 show:false 时 ready-to-show 偶发不触发导致窗口隐身卡死的缺陷）
+    show: true,
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -182,10 +197,14 @@ function createMainWindow(): void {
     }
   });
 
-  // 界面首帧渲染就绪后再显示，彻底杜绝白屏闪烁
-  mainWindow.once('ready-to-show', () => {
-    mainWindow?.show();
-  });
+  // 兜底确保窗口可见并置前聚焦
+  const ensureVisibleAndFocus = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (!mainWindow.isVisible()) mainWindow.show();
+    mainWindow.focus();
+  };
+  mainWindow.once('ready-to-show', ensureVisibleAndFocus);
+  mainWindow.webContents.once('did-finish-load', ensureVisibleAndFocus);
 
   // 默认直接加载生产 dist/index.html（让桌面快捷方式双击原生秒开无延迟）；仅显式传 --dev 或 PI_SHELL_DEV=1 时连接 Vite 热更新
   const isExplicitDev =
@@ -489,6 +508,7 @@ function registerIpcHandlers(): void {
 // Electron 应用生命周期管理
 // ============================================================================
 app.whenReady().then(async () => {
+  if (!gotSingleInstanceLock) return;
   ensureBundledExtensions();
   // 先启动仅监听 127.0.0.1 的内置浏览器控制桥，并将端口与随机密钥写入当前进程环境供 Pi 扩展直连
   try {
