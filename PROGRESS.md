@@ -4,7 +4,7 @@
 
 ## 📍 当前所处阶段
 - **当前版本**：`v1.0.0`
-- **阶段状态**：✅ **第八阶段（Pi 原生直连控制右侧内置浏览器 + v1.0.0 公开库清理与 Windows 安装包打包发布）** 推进中！
+- **阶段状态**：✅ **第九阶段（全厂商动态模型目录同步、实时 `/models` 接口探测与模型选择器升级）** 已完成（本地提交待按需统一推送）！
 
 ---
 
@@ -111,6 +111,16 @@
   - 彻底移除会触发 Electron Windows 输入焦点死锁的 `window.confirm()`，改用极简应用内删除确认弹窗；
   - 内置浏览器关闭时真正卸载 `<webview>` 释放内存并显式归还主窗口焦点，并新增 `builtin_browser_close` 原生工具支持用时自动弹出、不用时随时关闭；
   - 修复中文 IME 拼音选词按回车误发送消息、拖拽边界离开窗口导致 `userSelect` 残留、文件拖拽遮罩偶发卡死、右上角通知气泡遮挡顶栏按钮、`api.onEvent` 切换工作区后闭包过时、切换会话遥测状态残留、带附件会话标题含英文前缀以及弹窗 `Esc` 快捷键支持。
+
+### 第九阶段：全厂商动态模型目录与实时 `/models` 接口拉取引擎
+- [x] **全厂商动态模型同步引擎（`electron/modelCatalogSync.ts` / `electron/main.ts` / `electron/preload.ts`）**：
+  - 彻底清除设置中心全部 18 家提供商卡片上的过时硬编码模型名称（如 `DeepSeek-V3`、`Gemini 2.5 Pro`、`Claude Sonnet 4.5`），改为在主进程实时聚合本机 `@earendil-works/pi-ai` 内置 43+ 厂商目录、`models-store.json` 云端缓存与原生 `models.json`，按通用代数评分自动将最新旗舰模型置顶展示；
+  - 弥补 Pi RPC 模式不自动联网刷新目录的缺陷：支持冷启动后台静默增量同步（超过 4 小时自动执行 `pi update --models`）、保存 API Key 时自动同步，以及在设置顶栏和每个厂商抽屉提供一键「刷新模型 / 拉取最新模型」；
+  - 新增主进程安全直连各厂商官方 `/models` 实时接口能力（支持 DeepSeek / OpenAI / Anthropic / Google Gemini / Moonshot / Kimi / GLM / Qwen / xAI / Groq / Mistral / MiniMax / OpenRouter 及本地 Ollama `/v1/models` + `/api/tags`），自动过滤非对话模型并安全追加新模型至原生 `models.json`（绝不覆盖 Pi 内置模型的高精度元数据），同时提供按需一键启用与手动输入内测模型 ID 能力；
+  - 修复 Moonshot 原生提供商 ID 映射错误（由无效的 `moonshot` 修正为 Pi v1.9.1 原生 `moonshotai-cn`，并保留旧配置兼容迁移与矢量图标适配）。
+- [x] **对话框模型选择器与设置面板升级（`Composer.tsx` / `SettingsModal.tsx` / `App.tsx`）**：
+  - 对话框模型按钮与下拉列表优先展示人类可读版本名（如 `DeepSeek V4.1 Flash`）并附带上下文窗口徽标（`1M` / `128K`）与等宽 API ID、多厂商自动分组、超过 8 个模型自动提供搜索框，底部新增一键「刷新」按钮；
+  - 设置中心每张厂商卡片实时展示动态最新模型与 `+N` 数量徽标，展开抽屉支持查看当前模型、一键直连厂商拉取最新模型、点击启用新发现模型以及手动添加/移除自定义模型 ID。
 
 ---
 

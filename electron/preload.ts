@@ -79,6 +79,28 @@ contextBridge.exposeInMainWorld('piShell', {
   saveLocalProviderEndpoint: (config: { providerId: string; baseUrl: string; modelId: string }) =>
     ipcRenderer.invoke('pi:save-local-provider-endpoint', config),
 
+  getProviderCatalogPreviews: () => ipcRenderer.invoke('pi:get-provider-catalog-previews'),
+
+  refreshPiModelCatalog: () => ipcRenderer.invoke('pi:refresh-pi-model-catalog'),
+
+  fetchProviderLiveModels: (
+    providerId: string,
+    options?: { baseUrlOverride?: string; autoSync?: boolean }
+  ) => ipcRenderer.invoke('pi:fetch-provider-live-models', providerId, options),
+
+  updateProviderCustomModels: (
+    providerId: string,
+    action: 'add' | 'remove',
+    model: {
+      id: string;
+      name?: string;
+      contextWindow?: number;
+      maxTokens?: number;
+      reasoning?: boolean;
+      baseUrl?: string;
+    }
+  ) => ipcRenderer.invoke('pi:update-provider-custom-models', providerId, action, model),
+
   // --- 新增：Pi 内核版本检查、一键无感更新与资源管理器快捷打开 ---
   checkPiUpdate: () => ipcRenderer.invoke('pi:check-pi-update'),
 

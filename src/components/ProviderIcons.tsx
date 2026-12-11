@@ -200,7 +200,7 @@ export const ProviderIcon: React.FC<ProviderIconProps> = ({
   }
 
   // 6. Kimi Coding & Moonshot（深空蓝黑底 + 新月月牙几何）
-  if (id === 'kimi-coding' || id === 'moonshot' || id.startsWith('kimi')) {
+  if (id === 'kimi-coding' || id === 'moonshot' || id.startsWith('moonshot') || id.startsWith('kimi')) {
     const isKimiCode = id.includes('coding') || id.startsWith('kimi');
     const gradId = `moon-${uid}`;
     return (

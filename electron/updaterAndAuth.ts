@@ -24,6 +24,7 @@ import {
   resolvePiAgentDir,
   resolvePiLaunchSpec,
 } from './piRpcBridge';
+import { isBuiltinPiProvider } from './modelCatalogSync';
 
 // ============================================================================
 // 与 src/types/pi.ts 严格一字不差对齐的共享数据结构（保持 electron 独立 rootDir 编译）
@@ -114,6 +115,8 @@ const PROVIDER_ENV_VARS: Record<string, string[]> = {
   openrouter: ['OPENROUTER_API_KEY'],
   'minimax-cn': ['MINIMAX_CN_API_KEY'],
   minimax: ['MINIMAX_API_KEY'],
+  'moonshotai-cn': ['MOONSHOT_API_KEY'],
+  moonshotai: ['MOONSHOT_API_KEY'],
   moonshot: ['MOONSHOT_API_KEY'],
   groq: ['GROQ_API_KEY'],
   mistral: ['MISTRAL_API_KEY'],
@@ -360,7 +363,11 @@ export async function getProviderStatuses(): Promise<Record<string, ProviderAuth
         };
         const hasModels = Array.isArray(cfg.models) && cfg.models.length > 0;
         const hasApiKey = typeof cfg.apiKey === 'string' && cfg.apiKey.trim().length > 0;
-        if (hasModels || hasApiKey || providerId === 'ollama') {
+        // 仅当该条目显式携带 apiKey、或是本地免 Key 提供商（如 ollama / 非内置自定义端点）时才视为认证来源；
+        // 若内置厂商仅在 models.json 追加了自定义模型 ID（无 apiKey），不应在密钥被移除后误判为“已就绪”
+        const isBuiltin = await isBuiltinPiProvider(providerId);
+        const providesLocalAuth = hasApiKey || providerId === 'ollama' || (!isBuiltin && hasModels);
+        if (providesLocalAuth) {
           const rawApiKey = typeof cfg.apiKey === 'string' ? cfg.apiKey.trim() : '';
           const baseUrlText = typeof cfg.baseUrl === 'string' ? cfg.baseUrl.trim() : '';
           // 若 apiKey 不是本地占位词 'ollama'，一律按敏感密钥脱敏；若是本地端点则展示 Base URL
@@ -423,6 +430,14 @@ export async function getProviderStatuses(): Promise<Record<string, ProviderAuth
     // 忽略异常 auth.json
   }
 
+  // 兼容旧版 Pi Shell 可能写入的 legacy `moonshot` 键名，平滑映射到 Pi 原生 `moonshotai-cn`
+  if (statuses.moonshot?.configured && !statuses['moonshotai-cn']?.configured) {
+    statuses['moonshotai-cn'] = {
+      ...statuses.moonshot,
+      providerId: 'moonshotai-cn',
+    };
+  }
+
   return statuses;
 }
 
@@ -464,6 +479,10 @@ export async function saveProviderApiKey(
       key: cleanKey,
       ...preservedEnv,
     };
+    // 保存新版原生 moonshotai-cn 时自动清理旧版残留的 moonshot 键名
+    if (cleanId === 'moonshotai-cn' && 'moonshot' in authDoc) {
+      delete authDoc.moonshot;
+    }
 
     writeJsonObjectAtomic(authPath, authDoc);
     return { success: true };

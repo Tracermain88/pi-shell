@@ -32,6 +32,7 @@ import {
   KeyRound,
   Loader2,
   Monitor,
+  Plus,
   Puzzle,
   RefreshCw,
   RotateCcw,
@@ -46,13 +47,18 @@ import {
 import { NATIVE_PROVIDERS } from '../constants/providers';
 import type {
   BridgeRuntimeInfo,
+  FetchProviderModelsResult,
+  LiveDiscoveredModel,
   PiEnvironmentSnapshot,
   PiMcpExposure,
+  PiModel,
   PiShellApi,
   PiUpdateRunResult,
   PiUpdateStatus,
   ProviderAuthStatus,
   ProviderCatalogItem,
+  ProviderCatalogPreview,
+  ProviderModelSummary,
   ShellUpdateRunResult,
   ShellUpdateStatus,
 } from '../types/pi';
@@ -68,6 +74,8 @@ export interface SettingsModalProps {
   onClose: () => void;
   /** 当前后台 RPC 桥接运行信息 */
   runtime: BridgeRuntimeInfo;
+  /** 当前 Pi RPC 已加载的实时可用模型列表 */
+  availableModels?: PiModel[];
   /** 已保存的多工作区路径列表 */
   workspaces: string[];
   /** 切换到指定工作区回调 */
@@ -146,11 +154,46 @@ function maskPreviewKey(raw: string): string {
   return `${trimmed.slice(0, 3)}•••${trimmed.slice(-4)}`;
 }
 
+/** 将上下文窗口大小格式化为简短标签（如 1M / 200K / 128K） */
+function formatCompactCtx(tokens?: number): string {
+  if (!tokens || tokens <= 0) return '';
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_000_000;
+    return Number.isInteger(m) ? `${m}M` : `${m.toFixed(1)}M`;
+  }
+  if (tokens >= 1000) return `${Math.round(tokens / 1000)}K`;
+  return String(tokens);
+}
+
+/** 预览态下给卡片展示的轻量示例模型目录（仅在无 Electron 的纯浏览器静态预览时使用） */
+const PREVIEW_CATALOG_FALLBACK: Record<string, ProviderCatalogPreview> = {
+  deepseek: {
+    providerId: 'deepseek',
+    models: [
+      { id: 'deepseek-flash', name: 'DeepSeek V4.1 Flash', contextWindow: 1000000, reasoning: true, source: 'cloud' },
+      { id: 'deepseek-v4-pro', name: 'DeepSeek V4 Pro', contextWindow: 1000000, reasoning: true, source: 'cloud' },
+    ],
+    totalCount: 2,
+    customModelIds: [],
+  },
+  'google-ai-ultra': {
+    providerId: 'google-ai-ultra',
+    models: [
+      { id: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', contextWindow: 1048576, reasoning: true, source: 'cloud' },
+      { id: 'gemini-4-neon', name: 'Gemini 4 Neon', contextWindow: 1048576, reasoning: true, source: 'cloud' },
+      { id: 'gemini-4-carbon', name: 'Gemini 4 Carbon', contextWindow: 1048576, reasoning: true, source: 'cloud' },
+    ],
+    totalCount: 4,
+    customModelIds: [],
+  },
+};
+
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   isOpen,
   initialTab = 'providers',
   onClose,
   runtime,
+  availableModels = [],
   workspaces,
   onSelectWorkspace,
   onAddWorkspace,
@@ -162,7 +205,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   // -------------------- 页签 1：模型与账号状态 --------------------
   const [statuses, setStatuses] = useState<Record<string, ProviderAuthStatus>>({});
+  const [catalogPreviews, setCatalogPreviews] = useState<Record<string, ProviderCatalogPreview>>({});
   const [isLoadingStatuses, setIsLoadingStatuses] = useState(false);
+  const [isRefreshingCatalog, setIsRefreshingCatalog] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [activeFilter, setActiveFilter] = useState<FilterPill>('all');
 
@@ -173,6 +218,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [localBaseUrl, setLocalBaseUrl] = useState('http://127.0.0.1:11434/v1');
   const [localModelId, setLocalModelId] = useState('qwen2.5-coder:14b');
   const [busyProviderAction, setBusyProviderAction] = useState(false);
+  const [isFetchingLiveModels, setIsFetchingLiveModels] = useState(false);
+  const [liveFetchByProvider, setLiveFetchByProvider] = useState<
+    Record<string, FetchProviderModelsResult>
+  >({});
+  const [customModelDraft, setCustomModelDraft] = useState('');
+  const [liveFilterQuery, setLiveFilterQuery] = useState('');
+  const [showAllActiveModels, setShowAllActiveModels] = useState(false);
   const [providerFeedback, setProviderFeedback] = useState<{
     type: 'success' | 'info' | 'error';
     text: string;
@@ -403,20 +455,44 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  /** 读取本机模型提供商的最新凭证就绪状态 */
+  /** 读取本机模型提供商的最新凭证就绪状态与全厂商动态模型目录 */
   const refreshProviderStatuses = useCallback(async () => {
     const bridge = getShellBridge();
-    if (!bridge?.getProviderStatuses) return;
     setIsLoadingStatuses(true);
     try {
-      const next = await bridge.getProviderStatuses();
-      setStatuses(next || {});
+      if (bridge?.getProviderStatuses) {
+        const next = await bridge.getProviderStatuses();
+        setStatuses(next || {});
+      }
+      if (bridge?.getProviderCatalogPreviews) {
+        const previews = await bridge.getProviderCatalogPreviews();
+        setCatalogPreviews(previews || {});
+      } else {
+        setCatalogPreviews(PREVIEW_CATALOG_FALLBACK);
+      }
     } catch {
       // 保持静默容错，避免打断设置面板交互
     } finally {
       setIsLoadingStatuses(false);
     }
   }, []);
+
+  /** 顶栏「刷新模型」：联网运行 `pi update --models` 并热同步全部厂商目录与凭证状态 */
+  const handleRefreshAllModels = useCallback(async () => {
+    const bridge = getShellBridge();
+    setIsRefreshingCatalog(true);
+    try {
+      if (bridge?.refreshPiModelCatalog) {
+        await bridge.refreshPiModelCatalog();
+      }
+      await refreshProviderStatuses();
+      onProvidersChanged();
+    } catch {
+      // 忽略异常
+    } finally {
+      setIsRefreshingCatalog(false);
+    }
+  }, [refreshProviderStatuses, onProvidersChanged]);
 
   /** 检查 Pi Shell 客户端外壳（GitHub）更新状态 */
   const handleCheckShellUpdate = useCallback(async () => {
@@ -718,9 +794,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setExpandedId(item.id);
     setApiKeyDraft('');
     setShowApiKey(false);
+    setCustomModelDraft('');
+    setLiveFilterQuery('');
+    setShowAllActiveModels(false);
     setProviderFeedback(null);
     setLocalBaseUrl('http://127.0.0.1:11434/v1');
-    setLocalModelId(item.featuredModels?.[0] || 'qwen2.5-coder:14b');
+    const existingLocalModels = catalogPreviews[item.id]?.customModelIds;
+    setLocalModelId(
+      existingLocalModels && existingLocalModels.length > 0
+        ? existingLocalModels.join(', ')
+        : 'qwen2.5-coder:14b'
+    );
   };
 
   /** 触发 OAuth 浏览器 / 设备码订阅登录（pi auth login <provider>） */
@@ -774,7 +858,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         onProvidersChanged();
         setProviderFeedback({
           type: 'success',
-          text: '已保存密钥并同步模型列表',
+          text: res.message || '已保存密钥并自动拉取最新模型列表',
         });
       } else {
         setStatuses((prev) => ({
@@ -906,6 +990,155 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
+  /** 对单个提供商直连厂商官方 /models 接口（或本地 Ollama 端点）动态拉取最新模型 */
+  const handleFetchLiveModels = async (item: ProviderCatalogItem) => {
+    setIsFetchingLiveModels(true);
+    setProviderFeedback(null);
+    try {
+      const bridge = getShellBridge();
+      if (bridge?.fetchProviderLiveModels) {
+        const res = await bridge.fetchProviderLiveModels(item.id, {
+          baseUrlOverride: item.authMode === 'local' ? localBaseUrl.trim() || undefined : undefined,
+          autoSync: true,
+        });
+        setLiveFetchByProvider((prev) => ({ ...prev, [item.id]: res }));
+        await refreshProviderStatuses();
+        if (res.success) {
+          onProvidersChanged();
+          if (item.authMode === 'local' && res.models.length > 0) {
+            setLocalModelId(res.models.map((m) => m.id).join(', '));
+          }
+          setProviderFeedback({
+            type: 'success',
+            text: res.message,
+          });
+        } else {
+          setProviderFeedback({
+            type: 'error',
+            text: res.message || res.error || '拉取最新模型失败',
+          });
+        }
+      } else {
+        setProviderFeedback({
+          type: 'info',
+          text: '桌面客户端内将直连厂商官方 /models 接口实时拉取最新模型',
+        });
+      }
+    } catch (err) {
+      setProviderFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : '拉取最新模型失败',
+      });
+    } finally {
+      setIsFetchingLiveModels(false);
+    }
+  };
+
+  /** 向指定提供商的原生 models.json 添加或移除单个模型 ID */
+  const handleUpdateCustomModel = async (
+    item: ProviderCatalogItem,
+    action: 'add' | 'remove',
+    model: { id: string; name?: string; contextWindow?: number; maxTokens?: number; reasoning?: boolean }
+  ) => {
+    const cleanId = model.id.trim();
+    if (!cleanId) return;
+    setBusyProviderAction(true);
+    setProviderFeedback(null);
+    try {
+      const bridge = getShellBridge();
+      if (bridge?.updateProviderCustomModels) {
+        const res = await bridge.updateProviderCustomModels(item.id, action, {
+          ...model,
+          id: cleanId,
+          baseUrl: item.authMode === 'local' ? localBaseUrl.trim() || undefined : undefined,
+        });
+        if (!res.success) {
+          setProviderFeedback({
+            type: 'error',
+            text: res.error || (action === 'add' ? '添加模型失败' : '移除模型失败'),
+          });
+          return;
+        }
+        // 同步更新本地已探测列表里的 isNew / inCustomModelsJson 状态
+        setLiveFetchByProvider((prev) => {
+          const cur = prev[item.id];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [item.id]: {
+              ...cur,
+              models: cur.models.map((m) =>
+                m.id === cleanId
+                  ? {
+                      ...m,
+                      inCustomModelsJson: action === 'add',
+                      isNew: action === 'add' ? false : !m.inBuiltinCatalog,
+                    }
+                  : m
+              ),
+            },
+          };
+        });
+        if (action === 'add') {
+          setCustomModelDraft('');
+        }
+        await refreshProviderStatuses();
+        onProvidersChanged();
+        setProviderFeedback({
+          type: 'success',
+          text: action === 'add' ? `已启用模型 ${model.name || cleanId}` : `已移除自定义模型 ${cleanId}`,
+        });
+      }
+    } catch (err) {
+      setProviderFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : '更新自定义模型失败',
+      });
+    } finally {
+      setBusyProviderAction(false);
+    }
+  };
+
+  /** 计算单个提供商卡片与抽屉应当展示的实时模型列表（融合 RPC 在线模型 + Pi 原生云端/内置目录 + models.json） */
+  const getLiveModelsForProvider = useCallback(
+    (providerId: string): { models: ProviderModelSummary[]; customIdSet: Set<string> } => {
+      const preview = catalogPreviews[providerId];
+      const customIdSet = new Set<string>(preview?.customModelIds || []);
+      const rpcModels = availableModels.filter((m) => m.provider === providerId);
+
+      if (rpcModels.length === 0) {
+        return { models: preview?.models || [], customIdSet };
+      }
+
+      // 将 RPC 当前实际可用模型与 preview 元数据对齐，保持 preview 的最新版本排序
+      const byId = new Map<string, ProviderModelSummary>();
+      for (const m of preview?.models || []) {
+        byId.set(m.id, m);
+      }
+      const rpcSet = new Set(rpcModels.map((m) => m.id));
+      const ordered: ProviderModelSummary[] = [];
+      for (const m of preview?.models || []) {
+        if (rpcSet.has(m.id)) {
+          ordered.push(m);
+        }
+      }
+      for (const m of rpcModels) {
+        if (!byId.has(m.id)) {
+          ordered.push({
+            id: m.id,
+            name: m.name || m.id,
+            contextWindow: m.contextWindow,
+            maxTokens: m.maxTokens,
+            reasoning: m.reasoning,
+            source: customIdSet.has(m.id) ? 'custom' : 'cloud',
+          });
+        }
+      }
+      return { models: ordered, customIdSet };
+    },
+    [availableModels, catalogPreviews]
+  );
+
   // 统计当前已就绪的提供商数量
   const configuredCount = useMemo(() => {
     return NATIVE_PROVIDERS.filter((p) => statuses[p.id]?.configured).length;
@@ -922,19 +1155,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       if (activeFilter === 'local' && item.category !== 'local') return false;
 
       if (!q) return true;
+      const liveModels = getLiveModelsForProvider(item.id).models;
       const haystack = [
         item.id,
         item.name,
         item.badge,
         item.description,
         item.envVar || '',
-        ...(item.featuredModels || []),
+        ...liveModels.flatMap((m) => [m.id, m.name]),
       ]
         .join(' ')
         .toLowerCase();
       return haystack.includes(q);
     });
-  }, [searchQuery, activeFilter, statuses]);
+  }, [searchQuery, activeFilter, statuses, getLiveModelsForProvider]);
 
   // 按三大类别干净分组（无口号副标题）
   const groupedProviders = useMemo(() => {
@@ -1155,6 +1389,187 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           )}
 
+          {/* 4. 动态模型列表、实时接口拉取与自定义模型 ID 扩展（全厂商通用） */}
+          {(isConfigured || isLocal) && (() => {
+            const { models: providerModels, customIdSet } = getLiveModelsForProvider(item.id);
+            const liveScan = liveFetchByProvider[item.id];
+            const newlyDiscovered: LiveDiscoveredModel[] = (liveScan?.models || []).filter(
+              (m) => m.isNew && !providerModels.some((pm) => pm.id === m.id)
+            );
+            const qNew = liveFilterQuery.trim().toLowerCase();
+            const filteredNew = qNew
+              ? newlyDiscovered.filter((m) =>
+                  `${m.name} ${m.id}`.toLowerCase().includes(qNew)
+                )
+              : newlyDiscovered;
+            const visibleActive = showAllActiveModels
+              ? providerModels
+              : providerModels.slice(0, 10);
+
+            return (
+              <div className="pt-3 border-t border-zinc-200/80 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-[12px] font-medium text-zinc-800">
+                    <span>{isLocal ? '已发现 / 已配置模型' : '当前可用模型'}</span>
+                    <span className="px-1.5 py-[0.5px] rounded-full bg-white border border-zinc-200 text-[10.5px] font-mono text-zinc-600">
+                      {providerModels.length}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isFetchingLiveModels || busyProviderAction}
+                    onClick={() => void handleFetchLiveModels(item)}
+                    className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-white border border-zinc-200 hover:bg-zinc-50 text-[11.5px] font-medium text-zinc-800 disabled:opacity-50 cursor-pointer transition-colors"
+                    title={
+                      isLocal
+                        ? '直连本地端点 /v1/models 与 /api/tags 扫描已下载模型'
+                        : '同步 Pi 云端最新目录并直连厂商官方 /models 接口拉取最新上线模型'
+                    }
+                  >
+                    <RefreshCw
+                      className={`w-3 h-3 ${isFetchingLiveModels ? 'animate-spin' : ''}`}
+                    />
+                    <span>
+                      {isFetchingLiveModels
+                        ? '正在拉取…'
+                        : isLocal
+                          ? '扫描本机模型'
+                          : '拉取最新模型'}
+                    </span>
+                  </button>
+                </div>
+
+                {/* 当前已就绪的实时模型标签云 */}
+                {providerModels.length > 0 ? (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {visibleActive.map((m) => {
+                      const isCustom = customIdSet.has(m.id) || m.source === 'custom';
+                      const ctxLabel = formatCompactCtx(m.contextWindow);
+                      return (
+                        <span
+                          key={m.id}
+                          title={`${m.name} (${m.id})${ctxLabel ? ` · ${ctxLabel} 上下文` : ''}${isCustom ? ' · 来自原生 models.json' : ' · Pi 官方目录'}`}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white border border-zinc-200/90 text-[11px] text-zinc-700 max-w-full"
+                        >
+                          <span className="truncate max-w-[180px]">{m.name || m.id}</span>
+                          {ctxLabel && (
+                            <span className="text-[9.5px] font-mono text-zinc-400">
+                              {ctxLabel}
+                            </span>
+                          )}
+                          {isCustom && (
+                            <button
+                              type="button"
+                              disabled={busyProviderAction}
+                              onClick={() => void handleUpdateCustomModel(item, 'remove', { id: m.id })}
+                              className="ml-0.5 text-zinc-400 hover:text-red-600 cursor-pointer"
+                              title="从原生 models.json 移除此模型"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          )}
+                        </span>
+                      );
+                    })}
+                    {providerModels.length > 10 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllActiveModels((v) => !v)}
+                        className="px-2 py-0.5 rounded-md text-[11px] text-blue-600 hover:bg-blue-50 cursor-pointer transition-colors"
+                      >
+                        {showAllActiveModels
+                          ? '收起'
+                          : `展开全部 (${providerModels.length})`}
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <p className="text-[11.5px] text-zinc-400">
+                    {isLocal
+                      ? '点击右侧「扫描本机模型」自动发现 Ollama / llama.cpp 已安装模型，或在上方手动填写。'
+                      : '点击右侧「拉取最新模型」同步厂商当前可用模型。'}
+                  </p>
+                )}
+
+                {/* 厂商官方 /models 接口新发现但尚未启用的模型（如 OpenAI / Google / Anthropic / OpenRouter 的最新或预览模型） */}
+                {newlyDiscovered.length > 0 && (
+                  <div className="rounded-lg bg-white border border-zinc-200/90 p-2.5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11.5px] font-medium text-zinc-700">
+                        厂商接口新发现 ({newlyDiscovered.length}) · 点击即可启用
+                      </span>
+                      {newlyDiscovered.length > 8 && (
+                        <input
+                          type="text"
+                          value={liveFilterQuery}
+                          onChange={(e) => setLiveFilterQuery(e.target.value)}
+                          placeholder="筛选新模型…"
+                          className="h-6 w-36 px-2 rounded border border-zinc-200 text-[11px] text-zinc-800 placeholder:text-zinc-400 focus:outline-none focus:border-zinc-400"
+                        />
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                      {filteredNew.slice(0, 40).map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          disabled={busyProviderAction}
+                          onClick={() =>
+                            void handleUpdateCustomModel(item, 'add', {
+                              id: m.id,
+                              name: m.name,
+                              contextWindow: m.contextWindow,
+                              maxTokens: m.maxTokens,
+                              reasoning: m.reasoning,
+                            })
+                          }
+                          title={`点击启用 ${m.id}`}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-zinc-50 hover:bg-zinc-900 hover:text-white border border-zinc-200 text-[11px] text-zinc-700 font-mono transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          <Plus className="w-3 h-3 shrink-0" />
+                          <span className="truncate max-w-[180px]">{m.name || m.id}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* 手动添加任意自定义/内测模型 ID（写入原生 models.json，不覆盖内置模型） */}
+                {!isLocal && (
+                  <div className="flex items-center gap-2 pt-0.5">
+                    <input
+                      type="text"
+                      value={customModelDraft}
+                      onChange={(e) => setCustomModelDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && customModelDraft.trim()) {
+                          void handleUpdateCustomModel(item, 'add', {
+                            id: customModelDraft.trim(),
+                          });
+                        }
+                      }}
+                      placeholder="手动添加最新 / 内测模型 ID（如 deepseek-chat）…"
+                      className="flex-1 h-8 px-2.5 rounded-lg bg-white border border-zinc-200 text-[11.5px] text-zinc-900 placeholder:text-zinc-400 font-mono focus:outline-none focus:border-zinc-900"
+                    />
+                    <button
+                      type="button"
+                      disabled={!customModelDraft.trim() || busyProviderAction}
+                      onClick={() =>
+                        void handleUpdateCustomModel(item, 'add', {
+                          id: customModelDraft.trim(),
+                        })
+                      }
+                      className="h-8 px-3 rounded-lg bg-white border border-zinc-200 hover:bg-zinc-100 text-[11.5px] font-medium text-zinc-800 inline-flex items-center gap-1 shrink-0 disabled:opacity-40 cursor-pointer transition-colors"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>添加</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           {/* 操作结果即时反馈提示条 */}
           {providerFeedback && (
             <div
@@ -1309,16 +1724,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               {activeTab === 'providers' && (
                 <button
                   type="button"
-                  onClick={() => {
-                    void refreshProviderStatuses();
-                    onProvidersChanged();
-                  }}
-                  disabled={isLoadingStatuses}
-                  className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-white border border-zinc-200 hover:bg-zinc-50 text-[12px] font-medium text-zinc-800 cursor-pointer transition-colors"
-                  title="刷新凭证状态"
+                  onClick={() => void handleRefreshAllModels()}
+                  disabled={isLoadingStatuses || isRefreshingCatalog}
+                  className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-white border border-zinc-200 hover:bg-zinc-50 text-[12px] font-medium text-zinc-800 cursor-pointer transition-colors disabled:opacity-60"
+                  title="联网运行 pi update --models 刷新全部最新模型目录与凭证状态"
                 >
-                  <RefreshCw className={`w-3 h-3 ${isLoadingStatuses ? 'animate-spin' : ''}`} />
-                  <span>刷新状态</span>
+                  <RefreshCw
+                    className={`w-3 h-3 ${isLoadingStatuses || isRefreshingCatalog ? 'animate-spin' : ''}`}
+                  />
+                  <span>{isRefreshingCatalog ? '正在同步…' : '刷新模型'}</span>
                 </button>
               )}
 
@@ -1490,14 +1904,37 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
                                         <div className="mt-2.5 flex items-center justify-between gap-2">
                                           <div className="flex items-center gap-1 min-w-0 overflow-hidden">
-                                            {(item.featuredModels || []).slice(0, 2).map((m) => (
-                                              <span
-                                                key={m}
-                                                className="px-1.5 py-0.5 rounded bg-zinc-50 border border-zinc-200/70 text-[10px] font-mono text-zinc-600 truncate max-w-[122px]"
-                                              >
-                                                {m}
-                                              </span>
-                                            ))}
+                                            {(() => {
+                                              const cardModels = getLiveModelsForProvider(item.id).models;
+                                              if (cardModels.length === 0) {
+                                                return (
+                                                  <span className="px-1.5 py-0.5 rounded bg-zinc-50 border border-zinc-200/70 text-[10px] text-zinc-400 truncate">
+                                                    {item.authMode === 'local'
+                                                      ? '支持自动扫描本机模型'
+                                                      : '配置后自动同步最新模型'}
+                                                  </span>
+                                                );
+                                              }
+                                              const extraCount = cardModels.length - 2;
+                                              return (
+                                                <>
+                                                  {cardModels.slice(0, 2).map((m) => (
+                                                    <span
+                                                      key={m.id}
+                                                      title={`${m.name} (${m.id})`}
+                                                      className="px-1.5 py-0.5 rounded bg-zinc-50 border border-zinc-200/70 text-[10px] font-mono text-zinc-600 truncate max-w-[126px]"
+                                                    >
+                                                      {m.name || m.id}
+                                                    </span>
+                                                  ))}
+                                                  {extraCount > 0 && (
+                                                    <span className="px-1.5 py-0.5 rounded bg-zinc-100/80 text-[10px] font-mono text-zinc-500 shrink-0">
+                                                      +{extraCount}
+                                                    </span>
+                                                  )}
+                                                </>
+                                              );
+                                            })()}
                                           </div>
                                           <ChevronDown
                                             className={`w-3.5 h-3.5 text-zinc-400 shrink-0 transition-transform duration-150 ${

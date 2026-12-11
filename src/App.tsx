@@ -1122,6 +1122,23 @@ export function App() {
     }
   };
 
+  /** 一键联网刷新 Pi 云端模型目录（pi update --models）并热重连同步最新可用模型 */
+  const handleRefreshModelCatalog = useCallback(async () => {
+    if (!api) return;
+    try {
+      if (api.refreshPiModelCatalog) {
+        const res = await api.refreshPiModelCatalog();
+        if (!res.success) {
+          pushToast(`刷新模型目录失败：${res.output || '请检查网络连接'}`, 'warning');
+        }
+      }
+      await syncFullSessionFromPi(runtime.cwd);
+      pushToast('已同步最新模型目录');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '刷新模型目录失败', 'error');
+    }
+  }, [api, runtime.cwd, syncFullSessionFromPi, pushToast]);
+
   /** 热重连 Pi 进程（在设置中心修改凭证或升级内核后无感同步） */
   const handleReconnectAndRefreshProviders = useCallback(async () => {
     if (!api) return;
@@ -1507,6 +1524,7 @@ export function App() {
                   onSelectThinking={(lv) => void handleSelectThinking(lv)}
                   onCompact={() => void handleCompact()}
                   onOpenModelSettings={() => handleOpenSettings('providers')}
+                  onRefreshModels={() => handleRefreshModelCatalog()}
                   onRunBuiltinSlash={(cmd, arg) => void handleRunBuiltinSlash(cmd, arg)}
                   onPreviewFile={handlePreviewFile}
                 />
@@ -1603,6 +1621,7 @@ export function App() {
         initialTab={settingsModal.tab}
         onClose={() => setSettingsModal((prev) => ({ ...prev, isOpen: false }))}
         runtime={runtime}
+        availableModels={models}
         workspaces={workspaces}
         onSelectWorkspace={(dir) => void handleSelectWorkspace(dir)}
         onAddWorkspace={() => void handleAddWorkspace()}

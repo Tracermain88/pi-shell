@@ -402,6 +402,86 @@ export interface ProviderCatalogItem {
   docHint?: string;
 }
 
+/** 提供商目录中的单个模型摘要（来自 Pi 内置目录 / pi.dev 云端目录 / 原生 models.json） */
+export interface ProviderModelSummary {
+  /** 模型唯一 ID（发往厂商 API 的真实标识） */
+  id: string;
+  /** 模型人类可读版本名称（如 DeepSeek V4.1 Flash、GPT-6.2 Astra） */
+  name: string;
+  /** 上下文窗口上限（Token 数） */
+  contextWindow?: number;
+  /** 最大输出上限（Token 数） */
+  maxTokens?: number;
+  /** 是否支持深度思考推理 */
+  reasoning?: boolean;
+  /** 来源：Pi 内置目录 / pi.dev 云端目录 / 用户原生 models.json 动态拉取或手动添加 */
+  source: 'builtin' | 'cloud' | 'custom';
+}
+
+/** 单个提供商的动态模型目录预览（用于设置中心卡片实时展示，彻底告别过时硬编码） */
+export interface ProviderCatalogPreview {
+  /** Pi 原生 Provider ID */
+  providerId: string;
+  /** 按最新版本优先排序后的实时模型列表 */
+  models: ProviderModelSummary[];
+  /** 该提供商当前可用/收录的模型总数 */
+  totalCount: number;
+  /** 已通过原生 models.json 额外扩展的模型 ID 列表（可随时增删） */
+  customModelIds: string[];
+  /** 最近一次云端目录刷新时间戳（毫秒） */
+  updatedAt?: number;
+}
+
+/** 从厂商官方 /models 接口实时探测到的单条模型信息 */
+export interface LiveDiscoveredModel {
+  /** 厂商接口返回的真实模型 ID */
+  id: string;
+  /** 人类可读名称 */
+  name: string;
+  /** 模型发布/创建时间戳（秒或毫秒，可选） */
+  created?: number;
+  /** 上下文窗口大小（若厂商接口返回） */
+  contextWindow?: number;
+  /** 最大输出 Token（若厂商接口返回） */
+  maxTokens?: number;
+  /** 推断或接口声明的推理思考能力 */
+  reasoning?: boolean;
+  /** 是否已收录在 Pi 原生内置或 pi.dev 云端目录中 */
+  inBuiltinCatalog: boolean;
+  /** 是否已写入原生 <agent-dir>/models.json */
+  inCustomModelsJson: boolean;
+  /** 是否为厂商接口最新上线、尚未进入当前可用列表的新模型 */
+  isNew: boolean;
+}
+
+/** 对单个提供商执行“拉取最新模型”后的综合结果 */
+export interface FetchProviderModelsResult {
+  /** 拉取是否成功 */
+  success: boolean;
+  /** 目标提供商 ID */
+  providerId: string;
+  /** 本次拉取生效的数据来源：直连厂商 /models 接口、Pi 云端目录或两者融合 */
+  source: 'live_api' | 'pi_catalog' | 'hybrid';
+  /** 合并后的最新模型列表（按最新版本降序） */
+  models: LiveDiscoveredModel[];
+  /** 本次自动写入原生 models.json 的新发现模型 ID 列表 */
+  autoSyncedIds: string[];
+  /** 面向用户的简洁中文结果摘要 */
+  message: string;
+  /** 失败时的详细错误提示 */
+  error?: string;
+}
+
+/** 执行 Pi 原生云端模型目录更新（`pi update --models`）的返回结果 */
+export interface RefreshModelCatalogResult {
+  /** 是否更新成功 */
+  success: boolean;
+  /** 命令输出日志 */
+  output: string;
+  /** 完成时间戳（毫秒） */
+  checkedAt: number;
+}
+
 /** 单个提供商在本机原生配置中的实时就绪状态（由 Electron 主进程探测 auth.json / models.json / 环境变量生成） */
 export interface ProviderAuthStatus {
   /** 对应的原生 Provider ID */
@@ -532,8 +612,11 @@ export interface PiShellApi {
   // -------------------- 模型设置中心（原生 auth.json / models.json） --------------------
   /** 读取本机 auth.json、models.json 与环境变量，返回各原生提供商的脱敏配置状态映射 */
   getProviderStatuses: () => Promise<Record<string, ProviderAuthStatus>>;
-  /** 将指定提供商的 API Key 写入原生 <agent-dir>/auth.json（保留其他已有凭证） */
-  saveProviderApiKey: (providerId: string, apiKey: string) => Promise<{ success: boolean; error?: string }>;
+  /** 将指定提供商的 API Key 写入原生 <agent-dir>/auth.json（保留其他已有凭证并自动同步最新模型目录） */
+  saveProviderApiKey: (
+    providerId: string,
+    apiKey: string
+  ) => Promise<{ success: boolean; syncedCount?: number; message?: string; error?: string }>;
   /** 从原生 auth.json（或本地 models.json）移除指定提供商的已存凭证 */
   removeProviderAuth: (providerId: string) => Promise<{ success: boolean; error?: string }>;
   /** 弹出独立终端窗口执行 `pi auth login <providerId>` 完成官方原生 OAuth / 设备码订阅登录 */
@@ -544,6 +627,28 @@ export interface PiShellApi {
     baseUrl: string;
     modelId: string;
   }) => Promise<{ success: boolean; error?: string }>;
+  /** 动态读取 Pi 内置目录 + pi.dev 云端缓存 + 本地 models.json，为全部提供商卡片提供实时最新模型展示 */
+  getProviderCatalogPreviews: () => Promise<Record<string, ProviderCatalogPreview>>;
+  /** 调用 Pi 原生 `pi update --models` 刷新全部已配置厂商的云端模型目录（含 OpenRouter 密钥个性化列表） */
+  refreshPiModelCatalog: () => Promise<RefreshModelCatalogResult>;
+  /** 直连厂商官方 /models 接口（或本地 Ollama /v1/models）动态探测最新上线模型，并可按需安全同步至原生 models.json */
+  fetchProviderLiveModels: (
+    providerId: string,
+    options?: { baseUrlOverride?: string; autoSync?: boolean }
+  ) => Promise<FetchProviderModelsResult>;
+  /** 向指定提供商的原生 models.json 安全添加或移除单个自定义/新发现模型 ID（绝不覆盖 Pi 内置模型元数据） */
+  updateProviderCustomModels: (
+    providerId: string,
+    action: 'add' | 'remove',
+    model: {
+      id: string;
+      name?: string;
+      contextWindow?: number;
+      maxTokens?: number;
+      reasoning?: boolean;
+      baseUrl?: string;
+    }
+  ) => Promise<{ success: boolean; customModelIds: string[]; error?: string }>;
 
   // -------------------- Pi 内核版本检测与一键更新 --------------------
   /** 检测本机 Pi CLI 当前版本与 npm 官方最新稳定版 */

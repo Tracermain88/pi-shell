@@ -18,6 +18,12 @@ import os from 'os';
 import path from 'path';
 import { PiRpcBridge, resolvePiAgentDir } from './piRpcBridge';
 import { BuiltinBrowserBridge } from './builtinBrowserBridge';
+import {
+  fetchProviderLiveModels,
+  getProviderCatalogPreviews,
+  refreshPiModelCatalog,
+  updateProviderCustomModels,
+} from './modelCatalogSync';
 import { scanNativeSessions } from './sessionScanner';
 import {
   addWorkspace,
@@ -304,10 +310,21 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('pi:save-provider-api-key', async (_e, providerId: string, apiKey: string) => {
     const res = await saveProviderApiKey(providerId, apiKey);
-    if (res.success) {
-      await hotReloadBridgeIfIdle();
+    if (!res.success) return res;
+    // 保存密钥后自动触发 Pi 云端目录刷新 + 厂商官方 live `/models` 实时探测，确保第一时间拉取最新模型
+    let syncedCount = 0;
+    let message = '已保存密钥并同步最新模型目录';
+    try {
+      const fetchRes = await fetchProviderLiveModels(providerId, { autoSync: true });
+      syncedCount = fetchRes.autoSyncedIds.length;
+      if (fetchRes.message) {
+        message = `已保存密钥 · ${fetchRes.message}`;
+      }
+    } catch {
+      // 网络离线时静默降级，不影响本地密钥保存与热重载
     }
-    return res;
+    await hotReloadBridgeIfIdle();
+    return { ...res, syncedCount, message };
   });
 
   ipcMain.handle('pi:remove-provider-auth', async (_e, providerId: string) => {
@@ -326,6 +343,50 @@ function registerIpcHandlers(): void {
     'pi:save-local-provider-endpoint',
     async (_e, config: { providerId: string; baseUrl: string; modelId: string }) => {
       const res = await saveLocalProviderEndpoint(config);
+      if (res.success) {
+        await hotReloadBridgeIfIdle();
+      }
+      return res;
+    }
+  );
+
+  ipcMain.handle('pi:get-provider-catalog-previews', async () => {
+    return getProviderCatalogPreviews();
+  });
+
+  ipcMain.handle('pi:refresh-pi-model-catalog', async () => {
+    const res = await refreshPiModelCatalog();
+    await hotReloadBridgeIfIdle();
+    return res;
+  });
+
+  ipcMain.handle(
+    'pi:fetch-provider-live-models',
+    async (_e, providerId: string, options?: { baseUrlOverride?: string; autoSync?: boolean }) => {
+      const res = await fetchProviderLiveModels(providerId, options || {});
+      if (res.success) {
+        await hotReloadBridgeIfIdle();
+      }
+      return res;
+    }
+  );
+
+  ipcMain.handle(
+    'pi:update-provider-custom-models',
+    async (
+      _e,
+      providerId: string,
+      action: 'add' | 'remove',
+      model: {
+        id: string;
+        name?: string;
+        contextWindow?: number;
+        maxTokens?: number;
+        reasoning?: boolean;
+        baseUrl?: string;
+      }
+    ) => {
+      const res = await updateProviderCustomModels(providerId, action, model);
       if (res.success) {
         await hotReloadBridgeIfIdle();
       }
@@ -530,6 +591,27 @@ app.whenReady().then(async () => {
   }
   registerIpcHandlers();
   createMainWindow();
+
+  // 弥补 RPC 模式不会自动联网拉取云端目录的短板：启动 2.5 秒后若 models-store.json 超过 4 小时未刷新，
+  // 静默在后台运行一次 `pi update --models`（绝不阻塞冷启动或打断流式对话）
+  setTimeout(() => {
+    void (async () => {
+      try {
+        const storePath = path.join(resolvePiAgentDir(), 'models-store.json');
+        const FOUR_HOURS_MS = 4 * 60 * 60 * 1000;
+        const prevMtime = fs.existsSync(storePath) ? fs.statSync(storePath).mtimeMs : 0;
+        if (prevMtime > 0 && Date.now() - prevMtime < FOUR_HOURS_MS) return;
+        const res = await refreshPiModelCatalog();
+        if (!res.success) return;
+        const nextMtime = fs.existsSync(storePath) ? fs.statSync(storePath).mtimeMs : 0;
+        if (nextMtime > prevMtime) {
+          await hotReloadBridgeIfIdle();
+        }
+      } catch {
+        // 离线或异常静默忽略
+      }
+    })();
+  }, 2500);
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) {

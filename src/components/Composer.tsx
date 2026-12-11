@@ -22,6 +22,8 @@ import {
   FileText,
   FolderSearch,
   Paperclip,
+  RefreshCw,
+  Search,
   Settings,
   Slash,
   Sparkles,
@@ -87,6 +89,8 @@ export interface ComposerProps {
   onSelectThinking: (level: PiThinkingLevel) => void;
   onCompact: () => void;
   onOpenModelSettings: () => void;
+  /** 一键联网刷新最新模型目录（触发 Pi 原生 pi update --models） */
+  onRefreshModels?: () => Promise<void> | void;
   /** 执行桌面壳子映射到原生 RPC 的高频内置斜杠命令（/new /compact /name /tree /clone /export /copy /settings） */
   onRunBuiltinSlash?: (cmdName: string, argText: string) => void;
   /** 点击已添加的文件附件直接在右侧预览 */
@@ -256,6 +260,19 @@ function readFileViaBrowser(file: File): Promise<ComposerAttachment> {
   });
 }
 
+/** 将上下文窗口 Token 数格式化为清爽紧凑徽标（如 1M / 200K / 128K） */
+function formatContextWindowBadge(tokens?: number): string {
+  if (!tokens || tokens <= 0) return '';
+  if (tokens >= 1_000_000) {
+    const m = tokens / 1_000_000;
+    return Number.isInteger(m) ? `${m}M` : `${m.toFixed(1)}M`;
+  }
+  if (tokens >= 1000) {
+    return `${Math.round(tokens / 1000)}K`;
+  }
+  return String(tokens);
+}
+
 export const Composer: React.FC<ComposerProps> = ({
   variant = 'bottom',
   value,
@@ -285,6 +302,7 @@ export const Composer: React.FC<ComposerProps> = ({
   onSelectThinking,
   onCompact,
   onOpenModelSettings,
+  onRefreshModels,
   onRunBuiltinSlash,
   onPreviewFile,
 }) => {
@@ -300,6 +318,8 @@ export const Composer: React.FC<ComposerProps> = ({
 
   // 底部内聚微下拉菜单开关（'model' | 'thinking' | null）
   const [openDropdown, setOpenDropdown] = useState<'model' | 'thinking' | null>(null);
+  const [modelSearch, setModelSearch] = useState('');
+  const [isRefreshingModels, setIsRefreshingModels] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const anyFileInputRef = useRef<HTMLInputElement>(null);
@@ -749,16 +769,49 @@ export const Composer: React.FC<ComposerProps> = ({
     }
   };
 
-  // 计算当前模型展示文案与上下文百分比
-  const currentModelDisplay = useMemo(() => {
+  // 计算当前模型展示文案（优先显示清晰可读的版本名称如 DeepSeek V4.1 Flash，而非晦涩短 ID）
+  const currentModelObj = useMemo(() => {
     if (activeModel && activeModel.id && activeModel.id !== 'unknown') {
-      return activeModel.id;
+      const matched = models.find(
+        (m) => m.provider === activeModel.provider && m.id === activeModel.id
+      );
+      return matched || activeModel;
     }
-    if (models.length > 0) {
-      return models[0].id;
-    }
-    return '';
+    return models[0];
   }, [activeModel, models]);
+
+  const currentModelDisplay = useMemo(() => {
+    if (!currentModelObj) return '';
+    return currentModelObj.name?.trim() || currentModelObj.id;
+  }, [currentModelObj]);
+
+  // 对下拉模型列表按关键词过滤，并在多提供商场景下自动分组清晰展示
+  const groupedDropdownModels = useMemo(() => {
+    const q = modelSearch.trim().toLowerCase();
+    const filtered = q
+      ? models.filter((m) =>
+          `${m.name || ''} ${m.id} ${m.provider}`.toLowerCase().includes(q)
+        )
+      : models;
+
+    const map = new Map<string, PiModel[]>();
+    for (const m of filtered) {
+      const bucket = map.get(m.provider) || [];
+      bucket.push(m);
+      map.set(m.provider, bucket);
+    }
+    return [...map.entries()];
+  }, [models, modelSearch]);
+
+  const handleRefreshModelsClick = async () => {
+    if (!onRefreshModels || isRefreshingModels) return;
+    setIsRefreshingModels(true);
+    try {
+      await onRefreshModels();
+    } finally {
+      setIsRefreshingModels(false);
+    }
+  };
 
   const effectiveThinkingLevels: PiThinkingLevel[] =
     thinkingLevels.length > 0 ? thinkingLevels : ['off'];
@@ -1092,15 +1145,20 @@ export const Composer: React.FC<ComposerProps> = ({
               <div className="relative min-w-0">
                 <button
                   type="button"
-                  onClick={() =>
-                    setOpenDropdown((cur) => (cur === 'model' ? null : 'model'))
-                  }
-                  className={`inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[12px] font-medium transition-colors cursor-pointer max-w-[170px] sm:max-w-[220px] ${
+                  onClick={() => {
+                    setModelSearch('');
+                    setOpenDropdown((cur) => (cur === 'model' ? null : 'model'));
+                  }}
+                  className={`inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[12px] font-medium transition-colors cursor-pointer max-w-[190px] sm:max-w-[240px] ${
                     openDropdown === 'model'
                       ? 'bg-zinc-200/70 text-zinc-900'
                       : 'text-zinc-600 hover:bg-zinc-200/60 hover:text-zinc-900'
                   }`}
-                  title={`当前模型：${activeModel?.provider || ''}/${currentModelDisplay}`}
+                  title={
+                    currentModelObj
+                      ? `当前模型：${currentModelObj.name || currentModelObj.id}（${currentModelObj.provider}/${currentModelObj.id}${currentModelObj.contextWindow ? ` · ${formatContextWindowBadge(currentModelObj.contextWindow)}` : ''}）`
+                      : '切换模型'
+                  }
                 >
                   <span className="truncate">{currentModelDisplay}</span>
                   <ChevronDown className="w-3 h-3 text-zinc-400 shrink-0" />
@@ -1108,52 +1166,116 @@ export const Composer: React.FC<ComposerProps> = ({
 
                 {openDropdown === 'model' && (
                   <div
-                    className={`pi-popover-enter absolute ${microDropdownPositionClass} left-0 w-64 rounded-xl bg-white border border-zinc-200/90 shadow-lg py-1 z-40`}
+                    className={`pi-popover-enter absolute ${microDropdownPositionClass} left-0 w-72 sm:w-80 rounded-xl bg-white border border-zinc-200/90 shadow-lg py-1 z-40`}
                   >
-                    <div className="max-h-60 overflow-y-auto py-0.5">
-                      {models.map((m) => {
-                        const isCurrent =
-                          activeModel?.provider === m.provider && activeModel?.id === m.id;
-                        return (
-                          <button
-                            key={`${m.provider}::${m.id}`}
-                            type="button"
-                            onClick={() => {
-                              onSelectModel(m.provider, m.id);
-                              setOpenDropdown(null);
-                            }}
-                            className={`w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 text-[12px] transition-colors cursor-pointer ${
-                              isCurrent
-                                ? 'bg-zinc-100/90 text-zinc-900 font-medium'
-                                : 'text-zinc-700 hover:bg-zinc-50'
-                            }`}
-                          >
-                            <div className="min-w-0 flex-1">
-                              <div className="truncate">{m.id}</div>
-                              <div className="text-[10.5px] text-zinc-400 truncate">
-                                {m.provider}
-                              </div>
+                    {models.length > 8 && (
+                      <div className="px-2 pt-1 pb-1.5 border-b border-zinc-100">
+                        <div className="relative">
+                          <Search className="w-3 h-3 text-zinc-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          <input
+                            type="text"
+                            value={modelSearch}
+                            onChange={(e) => setModelSearch(e.target.value)}
+                            placeholder="筛选模型名称或 ID…"
+                            className="w-full h-7 pl-7 pr-2 rounded-lg bg-zinc-50 border border-zinc-200/80 text-[11.5px] text-zinc-800 placeholder:text-zinc-400 focus:outline-none focus:border-zinc-400"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="max-h-64 overflow-y-auto py-0.5">
+                      {groupedDropdownModels.length === 0 ? (
+                        <div className="px-3 py-4 text-center text-[11.5px] text-zinc-400">
+                          未找到匹配的模型
+                        </div>
+                      ) : (
+                        groupedDropdownModels.map(([providerId, items], groupIdx) => {
+                          const showGroupHeader = groupedDropdownModels.length > 1;
+                          return (
+                            <div
+                              key={providerId}
+                              className={groupIdx > 0 && showGroupHeader ? 'mt-1 pt-1 border-t border-zinc-100' : ''}
+                            >
+                              {showGroupHeader && (
+                                <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-zinc-400">
+                                  {providerId}
+                                </div>
+                              )}
+                              {items.map((m) => {
+                                const isCurrent =
+                                  activeModel?.provider === m.provider && activeModel?.id === m.id;
+                                const displayName = m.name?.trim() || m.id;
+                                const showSubId = displayName.toLowerCase() !== m.id.toLowerCase();
+                                const ctxBadge = formatContextWindowBadge(m.contextWindow);
+                                return (
+                                  <button
+                                    key={`${m.provider}::${m.id}`}
+                                    type="button"
+                                    onClick={() => {
+                                      onSelectModel(m.provider, m.id);
+                                      setOpenDropdown(null);
+                                    }}
+                                    className={`w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 text-[12px] transition-colors cursor-pointer ${
+                                      isCurrent
+                                        ? 'bg-zinc-100/90 text-zinc-900 font-medium'
+                                        : 'text-zinc-700 hover:bg-zinc-50'
+                                    }`}
+                                  >
+                                    <div className="min-w-0 flex-1">
+                                      <div className="flex items-center gap-1.5 min-w-0">
+                                        <span className="truncate">{displayName}</span>
+                                        {ctxBadge && (
+                                          <span className="px-1 py-[0.5px] rounded bg-zinc-100 text-[9.5px] font-mono text-zinc-500 shrink-0">
+                                            {ctxBadge}
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="text-[10.5px] text-zinc-400 truncate font-mono">
+                                        {showSubId
+                                          ? m.id
+                                          : showGroupHeader
+                                            ? m.api || m.provider
+                                            : m.provider}
+                                      </div>
+                                    </div>
+                                    {isCurrent && (
+                                      <Check className="w-3.5 h-3.5 text-zinc-900 shrink-0" />
+                                    )}
+                                  </button>
+                                );
+                              })}
                             </div>
-                            {isCurrent && (
-                              <Check className="w-3.5 h-3.5 text-zinc-900 shrink-0" />
-                            )}
-                          </button>
-                        );
-                      })}
+                          );
+                        })
+                      )}
                     </div>
 
-                    <div className="mt-1 pt-1 border-t border-zinc-100 px-1">
+                    <div className="mt-1 pt-1 border-t border-zinc-100 px-1 flex items-center justify-between gap-1">
                       <button
                         type="button"
                         onClick={() => {
                           setOpenDropdown(null);
                           onOpenModelSettings();
                         }}
-                        className="w-full px-2.5 py-1.5 rounded-lg text-left text-[11.5px] text-zinc-500 hover:text-zinc-900 hover:bg-zinc-50 flex items-center gap-1.5 transition-colors cursor-pointer"
+                        className="flex-1 px-2.5 py-1.5 rounded-lg text-left text-[11.5px] text-zinc-500 hover:text-zinc-900 hover:bg-zinc-50 flex items-center gap-1.5 transition-colors cursor-pointer"
                       >
                         <Settings className="w-3.5 h-3.5" />
                         <span>管理模型与账号…</span>
                       </button>
+                      {onRefreshModels && (
+                        <button
+                          type="button"
+                          disabled={isRefreshingModels}
+                          onClick={() => void handleRefreshModelsClick()}
+                          className="px-2 py-1.5 rounded-lg text-[11.5px] text-zinc-500 hover:text-zinc-900 hover:bg-zinc-50 inline-flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+                          title="立即联网刷新最新模型列表"
+                        >
+                          <RefreshCw
+                            className={`w-3 h-3 ${isRefreshingModels ? 'animate-spin' : ''}`}
+                          />
+                          <span>刷新</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 )}
