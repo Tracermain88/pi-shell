@@ -4,7 +4,7 @@
 
 ## 📍 当前所处阶段
 - **当前版本**：`v0.2.0`
-- **阶段状态**：✅ **第三阶段（Antigravity 2.0 极简界面布局重塑、零废话纯净设置、外壳+内核双轨更新中心与 Windows 桌面 `.ico` 快捷图标）** 全部开发、编译、桌面实机重启与 `1280×820` 全窗口视觉验收（`ConsoleErrors: 0`）高标准通过！
+- **阶段状态**：✅ **第四阶段（多工作区、会话删除/归档、高频 `/` 快捷命令、Token 速度/缓存命中/上下文余量浮卡、实时思考摘要与步骤流程灯）** 全部完成、验收（`ConsoleErrors: 0`）并热重启桌面窗口！
 
 ---
 
@@ -52,6 +52,20 @@
 - [x] **Windows 原生多尺寸 `.ico` 图标与零黑框桌面快捷方式（`scripts/generate-icon.cjs` / `build/icon.ico` / `Pi Shell.lnk`）**：
   - 纯 Node 超采样抗锯齿生成含 16/32/48/64/256 多尺寸的 `build/icon.ico`（37KB）与 `build/icon.png`（曜石黑 `#18181B` 超椭圆方块 + 纯白几何 `π`），绑定 `AppUserModelID` 与 `electron-builder` Windows 图标配置；
   - 在用户桌面生成 `Pi Shell.lnk`（直连生产版 `dist/index.html`，兜底绑定 `D:\aiwork\piwork\pi-agent`），双击零黑框秒开，并通过 `1280×820` 全窗口 4 图视觉复验（`ConsoleErrors: 0`）与实机桌面窗口热重启验收。
+
+### 第四阶段：多工作区、会话管理、遥测浮卡、实时思考摘要与步骤流程灯
+- [x] **常规工作区下拉操作框与多工作区管理（`SettingsModal.tsx` / `SessionSidebar.tsx` / `updaterAndAuth.ts`）**：
+  - 设置「常规」页中“当前工作区位置”右侧改为可选下拉操作框（`打开文件夹` / `更换工作区`），并新增「工作区列表」支持添加、一键切换、打开与移出收藏；
+  - 左侧栏工作区按钮升级为多工作区下拉切换面板，持久化存储于 `<agent-dir>/pi-shell-meta.json`。
+- [x] **会话删除与无损归档（`SessionSidebar.tsx` / `sessionScanner.ts` / `updaterAndAuth.ts`）**：
+  - 每条会话悬停显示 `···` 更多菜单（重命名 / 克隆分支 / 归档 / 删除）；
+  - 删除优先移入 Windows 回收站（`shell.trashItem`）防误删；归档仅在壳子元数据中打标并收纳至底部 `▸ 已归档 (N)` 折叠区，不破坏原始 `.jsonl` 文件。
+- [x] **高频原生 `/` 快捷命令与上下文遥测浮卡（`Composer.tsx` / `ContextTelemetryPopover.tsx` / `App.tsx`）**：
+  - 在保留 Pi `get_commands`（`/mcp`、`/llama`、扩展与 Skills）基础上，补齐官方 8 个高频快捷 RPC 命令（`/new`、`/compact`、`/name`、`/tree`、`/clone`、`/export`、`/copy`、`/settings`）；
+  - 在对话框底部右侧新增极简遥测微标（`tok/s` 生成速度、Prompt 缓存命中率 `%`、迷你环形上下文占用 `%`），点击展开多色分段进度条与上下文余量详情浮卡及一键压缩。
+- [x] **实时思考摘要（Live Focus）与复杂任务步骤流程灯（`MessageList.tsx` / `TaskStepsTracker.tsx`）**：
+  - 对话流运行中实时提炼最新思考短句与当前工具动作，思考折叠态直接附带一句话摘要；
+  - 多步骤任务（Markdown Checklist 或 `>=2` 步连续工具执行）自动在对话框上方浮现紧凑的步骤流程灯卡片（待办 / 旋转进行中 / 绿勾完成 / 失败），简单问答自动隐藏。
 
 ---
 
