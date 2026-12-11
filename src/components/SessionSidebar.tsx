@@ -38,6 +38,8 @@ export interface SessionSidebarProps {
   showSettingsDot: boolean;
   /** 是否收起隐藏侧边栏 */
   collapsed: boolean;
+  /** 侧边栏宽度（像素，支持拖拽调宽） */
+  width?: number;
   /** 是否展示所有工作区的历史会话 */
   showAllWorkspaces: boolean;
   onToggleShowAll: (all: boolean) => void;
@@ -55,7 +57,7 @@ export interface SessionSidebarProps {
   onArchiveSession: (session: NativeSessionSummary, archived: boolean) => void;
   /** 删除会话（移入回收站） */
   onDeleteSession: (session: NativeSessionSummary) => void;
-  onOpenSettings: (tab?: 'providers' | 'updater' | 'about') => void;
+  onOpenSettings: (tab?: 'providers' | 'extensions' | 'updater' | 'about') => void;
 }
 
 /** 将工作区路径格式化为简短清爽的显示文本（如 D:\aiwork 或末尾两级目录） */
@@ -74,6 +76,7 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
   activeSessionId,
   showSettingsDot,
   collapsed,
+  width = 248,
   showAllWorkspaces,
   onToggleShowAll,
   onSelectWorkspace,
@@ -314,7 +317,10 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
   };
 
   return (
-    <aside className="w-[248px] shrink-0 h-full bg-[#F8F9FA] border-r border-[#ECECEE] flex flex-col select-none">
+    <aside
+      style={{ width: `${width}px` }}
+      className="shrink-0 h-full bg-[#F8F9FA] border-r border-[#ECECEE] flex flex-col select-none"
+    >
       {/* 1. 通顶 40px 拖拽品牌栏 */}
       <div className="app-drag h-10 shrink-0 px-3.5 flex items-center">
         <div className="flex items-center gap-2">

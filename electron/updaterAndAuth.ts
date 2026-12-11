@@ -1871,3 +1871,348 @@ export async function createDesktopShortcut(): Promise<{
     };
   }
 }
+
+// ============================================================================
+// 六、Pi 原生环境快照（MCP / Skills / AGENTS.md 扫描与安全配置读写）
+// ============================================================================
+
+export type NativeMcpExposure = 'deferred' | 'direct' | 'codemode' | 'hidden';
+
+export interface NativeMcpServerItem {
+  name: string;
+  scope: 'global' | 'project';
+  transport: 'stdio' | 'http';
+  target: string;
+  description?: string;
+  enabled: boolean;
+  exposure: NativeMcpExposure;
+}
+
+export interface NativeSkillItem {
+  name: string;
+  description: string;
+  scope: 'global' | 'project';
+  filePath: string;
+}
+
+export interface NativeContextRuleFile {
+  label: string;
+  scope: 'global' | 'project';
+  filePath: string;
+  sizeBytes: number;
+}
+
+export interface NativeEnvironmentSnapshot {
+  cwd: string;
+  agentDir: string;
+  ruleFiles: NativeContextRuleFile[];
+  skills: NativeSkillItem[];
+  mcpServers: NativeMcpServerItem[];
+  globalAgentsMdPath: string;
+  globalMcpJsonPath: string;
+}
+
+/** 规范化 Pi MCP exposure 字段值（对齐 docs/mcp.md） */
+function normalizeMcpExposure(raw: unknown): NativeMcpExposure {
+  if (raw === 'direct' || raw === 'deferred' || raw === 'codemode' || raw === 'hidden') {
+    return raw;
+  }
+  if (raw === 'codemode-deferred') return 'codemode';
+  return 'codemode';
+}
+
+/** 从 SKILL.md 顶部 YAML Frontmatter 中提取 name 与 description */
+function parseSkillFrontmatter(content: string, fallbackName: string): {
+  name: string;
+  description: string;
+} {
+  const normalized = content.replace(/^\uFEFF/, '');
+  const fmMatch = normalized.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!fmMatch) {
+    return { name: fallbackName, description: '' };
+  }
+  const block = fmMatch[1];
+  let name = fallbackName;
+  let description = '';
+
+  const nameMatch = block.match(/^\s*name:\s*(.+?)\s*$/m);
+  if (nameMatch?.[1]) {
+    name = nameMatch[1].replace(/^['"]|['"]$/g, '').trim() || fallbackName;
+  }
+
+  const descMatch = block.match(/^\s*description:\s*(.+?)\s*$/m);
+  if (descMatch?.[1]) {
+    description = descMatch[1].replace(/^['"]|['"]$/g, '').trim();
+  }
+  return { name, description };
+}
+
+/** 递归扫描目录内的 SKILL.md（遵循 Pi Agent Skills 发现规范，限制深度防慢盘扫描） */
+function scanSkillsInRoot(
+  rootDir: string,
+  scope: 'global' | 'project',
+  seenNames: Set<string>,
+  results: NativeSkillItem[]
+): void {
+  if (!rootDir || !fs.existsSync(rootDir)) return;
+
+  const walk = (dir: string, depth: number) => {
+    if (depth > 4) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    for (const entry of entries) {
+      if (entry.isFile() && entry.name.toLowerCase() === 'skill.md') {
+        const filePath = path.join(dir, entry.name);
+        try {
+          const text = fs.readFileSync(filePath, 'utf8');
+          const fallbackName = path.basename(dir);
+          const parsed = parseSkillFrontmatter(text, fallbackName);
+          const key = parsed.name.toLowerCase();
+          if (!seenNames.has(key)) {
+            seenNames.add(key);
+            results.push({
+              name: parsed.name,
+              description: parsed.description,
+              scope,
+              filePath,
+            });
+          }
+        } catch {
+          // 忽略单文件读取失败
+        }
+      } else if (
+        entry.isDirectory() &&
+        !entry.name.startsWith('.') &&
+        entry.name !== 'node_modules'
+      ) {
+        walk(path.join(dir, entry.name), depth + 1);
+      }
+    }
+  };
+
+  walk(rootDir, 0);
+}
+
+/** 从指定 mcp.json 文件解析 MCP 服务列表 */
+function parseMcpJsonFile(
+  filePath: string,
+  scope: 'global' | 'project'
+): NativeMcpServerItem[] {
+  if (!fs.existsSync(filePath)) return [];
+  let raw: Record<string, unknown> = {};
+  try {
+    raw = readJsonObjectSafe(filePath);
+  } catch {
+    return [];
+  }
+  const servers = raw?.mcpServers;
+  if (!servers || typeof servers !== 'object' || Array.isArray(servers)) return [];
+
+  const list: NativeMcpServerItem[] = [];
+  for (const [name, entryRaw] of Object.entries(servers as Record<string, unknown>)) {
+    if (!entryRaw || typeof entryRaw !== 'object') continue;
+    const entry = entryRaw as Record<string, unknown>;
+    const isHttp = typeof entry.url === 'string' && entry.url.trim().length > 0;
+    const commandStr = typeof entry.command === 'string' ? entry.command.trim() : '';
+    const argsList = Array.isArray(entry.args)
+      ? entry.args.filter((a): a is string => typeof a === 'string')
+      : [];
+    const target = isHttp
+      ? String(entry.url).trim()
+      : [commandStr, ...argsList.slice(0, 2)].filter(Boolean).join(' ');
+
+    list.push({
+      name,
+      scope,
+      transport: isHttp ? 'http' : 'stdio',
+      target: target || name,
+      description: typeof entry.description === 'string' ? entry.description.trim() : undefined,
+      enabled: entry.enabled !== false,
+      exposure: normalizeMcpExposure(entry.exposure),
+    });
+  }
+  return list;
+}
+
+/**
+ * 扫描当前工作区与 Pi 原生配置目录，生成“第 0 步：开局环境快照”：
+ * - 规则文件（AGENTS.md / CLAUDE.md / .agents/rules/*.md）
+ * - 原生 Skills（<agent-dir>/skills 与工作区 .agents/skills）
+ * - 原生 MCP 服务器配置（<agent-dir>/mcp.json 与项目级 .pi/mcp.json）
+ */
+export function getEnvironmentSnapshot(workspaceCwd?: string): NativeEnvironmentSnapshot {
+  const agentDir = resolvePiAgentDir();
+  const cwd = workspaceCwd && fs.existsSync(workspaceCwd) ? workspaceCwd : process.cwd();
+  const globalAgentsMdPath = path.join(agentDir, 'AGENTS.md');
+  const globalMcpJsonPath = path.join(agentDir, 'mcp.json');
+
+  // 1. 扫描规则文件（全局 + 项目）
+  const ruleFiles: NativeContextRuleFile[] = [];
+  const seenRulePaths = new Set<string>();
+  const pushRuleIfExists = (filePath: string, label: string, scope: 'global' | 'project') => {
+    const norm = path.resolve(filePath).toLowerCase();
+    if (seenRulePaths.has(norm)) return;
+    try {
+      if (fs.existsSync(filePath)) {
+        const st = fs.statSync(filePath);
+        if (st.isFile() && st.size > 0) {
+          seenRulePaths.add(norm);
+          ruleFiles.push({ label, scope, filePath: path.resolve(filePath), sizeBytes: st.size });
+        }
+      }
+    } catch {
+      // 忽略权限异常
+    }
+  };
+
+  pushRuleIfExists(path.join(agentDir, 'AGENTS.md'), '全局 AGENTS.md', 'global');
+  pushRuleIfExists(path.join(agentDir, 'CLAUDE.md'), '全局 CLAUDE.md', 'global');
+  pushRuleIfExists(path.join(cwd, 'AGENTS.md'), '工作区 AGENTS.md', 'project');
+  pushRuleIfExists(path.join(cwd, 'CLAUDE.md'), '工作区 CLAUDE.md', 'project');
+
+  const projectRulesDir = path.join(cwd, '.agents', 'rules');
+  if (fs.existsSync(projectRulesDir)) {
+    try {
+      for (const entry of fs.readdirSync(projectRulesDir, { withFileTypes: true })) {
+        if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
+          pushRuleIfExists(
+            path.join(projectRulesDir, entry.name),
+            `.agents/rules/${entry.name}`,
+            'project'
+          );
+        }
+      }
+    } catch {
+      // 忽略
+    }
+  }
+
+  // 2. 扫描原生 Skills（按 Pi 官方顺序：项目优先 + 全局目录）
+  const skills: NativeSkillItem[] = [];
+  const seenSkills = new Set<string>();
+  scanSkillsInRoot(path.join(cwd, '.agents', 'skills'), 'project', seenSkills, skills);
+  scanSkillsInRoot(path.join(cwd, '.pi', 'skills'), 'project', seenSkills, skills);
+  scanSkillsInRoot(path.join(agentDir, 'skills'), 'global', seenSkills, skills);
+
+  // 3. 读取 MCP 服务器配置（合并全局与项目，同名项目级覆盖展示）
+  const mcpMap = new Map<string, NativeMcpServerItem>();
+  for (const item of parseMcpJsonFile(globalMcpJsonPath, 'global')) {
+    mcpMap.set(item.name, item);
+  }
+  for (const item of parseMcpJsonFile(path.join(cwd, '.pi', 'mcp.json'), 'project')) {
+    mcpMap.set(item.name, item);
+  }
+
+  return {
+    cwd,
+    agentDir,
+    ruleFiles,
+    skills,
+    mcpServers: Array.from(mcpMap.values()),
+    globalAgentsMdPath,
+    globalMcpJsonPath,
+  };
+}
+
+/** 修改全局 <agent-dir>/mcp.json 中指定 MCP 服务的启停状态、暴露模式或描述 */
+export function updateMcpServer(
+  name: string,
+  patch: { enabled?: boolean; exposure?: NativeMcpExposure; description?: string }
+): { success: boolean; error?: string } {
+  const cleanName = (name || '').trim();
+  if (!cleanName) {
+    return { success: false, error: 'MCP 服务名不能为空' };
+  }
+
+  try {
+    const agentDir = resolvePiAgentDir();
+    const mcpPath = path.join(agentDir, 'mcp.json');
+    let raw: Record<string, unknown> = { mcpServers: {} };
+    try {
+      raw = readJsonObjectSafe(mcpPath);
+    } catch {
+      raw = { mcpServers: {} };
+    }
+    const servers =
+      raw.mcpServers && typeof raw.mcpServers === 'object' && !Array.isArray(raw.mcpServers)
+        ? ({ ...(raw.mcpServers as Record<string, unknown>) } as Record<string, Record<string, unknown>>)
+        : {};
+
+    const existing = servers[cleanName];
+    if (!existing || typeof existing !== 'object') {
+      return { success: false, error: `未在全局 mcp.json 中找到服务 "${cleanName}"` };
+    }
+
+    const updated: Record<string, unknown> = { ...existing };
+    if (typeof patch.enabled === 'boolean') {
+      updated.enabled = patch.enabled;
+    }
+    if (patch.exposure) {
+      updated.exposure = normalizeMcpExposure(patch.exposure);
+    }
+    if (typeof patch.description === 'string') {
+      const trimmed = patch.description.trim();
+      if (trimmed) {
+        updated.description = trimmed;
+      } else {
+        delete updated.description;
+      }
+    }
+
+    servers[cleanName] = updated;
+    writeJsonObjectAtomic(mcpPath, { ...raw, mcpServers: servers });
+    return { success: true };
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : '更新 mcp.json 失败',
+    };
+  }
+}
+
+/** 读取全局 <agent-dir>/AGENTS.md 内容 */
+export function getGlobalAgentsMd(): { filePath: string; content: string; exists: boolean } {
+  const agentDir = resolvePiAgentDir();
+  const filePath = path.join(agentDir, 'AGENTS.md');
+  try {
+    if (fs.existsSync(filePath)) {
+      const content = fs.readFileSync(filePath, 'utf8');
+      return { filePath, content, exists: true };
+    }
+  } catch {
+    // 忽略读取异常
+  }
+  return { filePath, content: '', exists: false };
+}
+
+/** 保存全局 <agent-dir>/AGENTS.md（若内容彻底清空则移除空文件，保持配置目录整洁） */
+export function saveGlobalAgentsMd(
+  content: string
+): { success: boolean; filePath: string; error?: string } {
+  const agentDir = resolvePiAgentDir();
+  const filePath = path.join(agentDir, 'AGENTS.md');
+  try {
+    fs.mkdirSync(agentDir, { recursive: true });
+    if (!content || !content.trim()) {
+      if (fs.existsSync(filePath)) {
+        fs.unlinkSync(filePath);
+      }
+      return { success: true, filePath };
+    }
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, content, 'utf8');
+    fs.renameSync(tmpPath, filePath);
+    return { success: true, filePath };
+  } catch (err) {
+    return {
+      success: false,
+      filePath,
+      error: err instanceof Error ? err.message : '保存 AGENTS.md 失败',
+    };
+  }
+}

@@ -589,6 +589,84 @@ export interface PiShellApi {
     filePath: string,
     sessionId: string
   ) => Promise<{ success: boolean; error?: string }>;
+
+  // -------------------- 原生 MCP / Skills / AGENTS.md 观测与管理 --------------------
+  /** 扫描当前工作区与 Pi 原生目录，返回第 0 步“开局环境快照”（规则文件、Skills、MCP 清单） */
+  getEnvironmentSnapshot: (cwd?: string) => Promise<PiEnvironmentSnapshot>;
+  /** 修改全局 <agent-dir>/mcp.json 中指定 MCP 服务的启停状态或工具暴露策略 */
+  updateMcpServer: (
+    name: string,
+    patch: { enabled?: boolean; exposure?: PiMcpExposure; description?: string }
+  ) => Promise<{ success: boolean; error?: string }>;
+  /** 读取全局 <agent-dir>/AGENTS.md 个人工作习惯规则文件 */
+  getGlobalAgentsMd: () => Promise<{ filePath: string; content: string; exists: boolean }>;
+  /** 保存全局 <agent-dir>/AGENTS.md 个人工作习惯规则文件 */
+  saveGlobalAgentsMd: (
+    content: string
+  ) => Promise<{ success: boolean; filePath: string; error?: string }>;
+}
+
+/** Pi 原生 MCP 工具暴露策略（严格对齐 Pi docs/mcp.md） */
+export type PiMcpExposure = 'deferred' | 'direct' | 'codemode' | 'hidden';
+
+/** 单条 MCP 服务器配置摘要 */
+export interface PiMcpServerItem {
+  /** MCP 服务器标识名（如 playwright） */
+  name: string;
+  /** 作用范围：全局用户级（global）或当前工作区级（project） */
+  scope: 'global' | 'project';
+  /** 传输协议类型：本地进程 stdio 或远程 http */
+  transport: 'stdio' | 'http';
+  /** 启动命令或服务 URL 简述 */
+  target: string;
+  /** 注入给模型的服务用途描述 */
+  description?: string;
+  /** 是否处于启用状态 */
+  enabled: boolean;
+  /** 工具暴露模式（deferred / direct / codemode / hidden） */
+  exposure: PiMcpExposure;
+}
+
+/** 扫描到的原生 Skill 摘要 */
+export interface PiSkillItem {
+  /** Skill 唯一名称 */
+  name: string;
+  /** Skill 适用场景描述（来自 SKILL.md frontmatter） */
+  description: string;
+  /** 作用域：全局（global）或当前工作区（project） */
+  scope: 'global' | 'project';
+  /** SKILL.md 磁盘绝对路径 */
+  filePath: string;
+}
+
+/** 扫描到的上下文规则文件（AGENTS.md / CLAUDE.md / .agents/rules/*.md） */
+export interface PiContextRuleFile {
+  /** 人类可读展示名 */
+  label: string;
+  /** 作用域：全局或项目 */
+  scope: 'global' | 'project';
+  /** 磁盘绝对路径 */
+  filePath: string;
+  /** 文件大小（字节） */
+  sizeBytes: number;
+}
+
+/** Pi 会话“第 0 步：开局环境快照”（供执行轨迹摘要面板与设置中心共用） */
+export interface PiEnvironmentSnapshot {
+  /** 当前工作区路径 */
+  cwd: string;
+  /** Pi 原生配置根目录 */
+  agentDir: string;
+  /** 发现并自动装配的规则文件列表 */
+  ruleFiles: PiContextRuleFile[];
+  /** 发现并待命的原生 Skills 列表 */
+  skills: PiSkillItem[];
+  /** 已配置的 MCP 服务器列表 */
+  mcpServers: PiMcpServerItem[];
+  /** 全局 AGENTS.md 文件绝对路径 */
+  globalAgentsMdPath: string;
+  /** 全局 mcp.json 文件绝对路径 */
+  globalMcpJsonPath: string;
 }
 
 declare global {

@@ -15,6 +15,8 @@ import type { PiTreeNode } from '../types/pi';
 
 interface TreeDrawerProps {
   isOpen: boolean;
+  /** 抽屉宽度（像素，支持拖拽调宽） */
+  width?: number;
   tree: PiTreeNode[];
   leafId: string | null;
   onClose: () => void;
@@ -162,6 +164,7 @@ const TreeBranchItem: React.FC<{
 
 export const TreeDrawer: React.FC<TreeDrawerProps> = ({
   isOpen,
+  width = 340,
   tree,
   leafId,
   onClose,
@@ -171,7 +174,10 @@ export const TreeDrawer: React.FC<TreeDrawerProps> = ({
   if (!isOpen) return null;
 
   return (
-    <aside className="w-80 shrink-0 h-full border-l border-[#E5E5E3] bg-[#FBFbfa] flex flex-col">
+    <aside
+      style={{ width: `${width}px` }}
+      className="shrink-0 h-full border-l border-[#E5E5E3] bg-[#FBFbfa] flex flex-col"
+    >
       <div className="px-4 py-3 border-b border-[#E5E5E3] flex items-center justify-between">
         <div className="flex items-center gap-1.5">
           <GitBranch className="w-4 h-4 text-[#1F2328]" />

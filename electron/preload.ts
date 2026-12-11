@@ -125,4 +125,18 @@ contextBridge.exposeInMainWorld('piShell', {
 
   deleteNativeSession: (filePath: string, sessionId: string) =>
     ipcRenderer.invoke('pi:delete-native-session', filePath, sessionId),
+
+  // --- 新增：原生环境快照（规则/Skills/MCP）、MCP 启停与全局 AGENTS.md 管理 ---
+  getEnvironmentSnapshot: (cwd?: string) =>
+    ipcRenderer.invoke('pi:get-environment-snapshot', cwd),
+
+  updateMcpServer: (
+    name: string,
+    patch: { enabled?: boolean; exposure?: string; description?: string }
+  ) => ipcRenderer.invoke('pi:update-mcp-server', name, patch),
+
+  getGlobalAgentsMd: () => ipcRenderer.invoke('pi:get-global-agents-md'),
+
+  saveGlobalAgentsMd: (content: string) =>
+    ipcRenderer.invoke('pi:save-global-agents-md', content),
 });

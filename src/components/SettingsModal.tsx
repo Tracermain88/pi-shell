@@ -17,6 +17,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   ArrowUpCircle,
+  BookOpen,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -24,15 +25,20 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  FileText,
   FolderOpen,
   FolderPlus,
+  Globe,
   KeyRound,
   Loader2,
   Monitor,
+  Puzzle,
   RefreshCw,
   RotateCcw,
+  Save,
   Search,
   SlidersHorizontal,
+  Sparkles,
   Terminal,
   Trash2,
   X,
@@ -40,6 +46,8 @@ import {
 import { NATIVE_PROVIDERS } from '../constants/providers';
 import type {
   BridgeRuntimeInfo,
+  PiEnvironmentSnapshot,
+  PiMcpExposure,
   PiShellApi,
   PiUpdateRunResult,
   PiUpdateStatus,
@@ -54,8 +62,8 @@ import { ProviderIcon } from './ProviderIcons';
 export interface SettingsModalProps {
   /** 是否打开设置弹窗 */
   isOpen: boolean;
-  /** 默认激活的标签页：模型与账号 | 软件更新（兼容 'updater'） | 常规（兼容 'about'） */
-  initialTab?: 'providers' | 'updater' | 'about';
+  /** 默认激活的标签页：模型与账号 | 扩展与习惯 | 软件更新 | 常规 */
+  initialTab?: 'providers' | 'extensions' | 'updater' | 'about';
   /** 关闭弹窗回调 */
   onClose: () => void;
   /** 当前后台 RPC 桥接运行信息 */
@@ -68,11 +76,11 @@ export interface SettingsModalProps {
   onAddWorkspace: () => void;
   /** 从多工作区收藏列表中移除目录（不删本地文件） */
   onRemoveWorkspace: (dirPath: string) => void;
-  /** 当模型凭证或 Pi 内核变更后通知主界面热刷新模型列表 */
+  /** 当模型凭证、MCP、AGENTS.md 或 Pi 内核变更后通知主界面热刷新 */
   onProvidersChanged: () => void;
 }
 
-type SettingsTab = 'providers' | 'updater' | 'about';
+type SettingsTab = 'providers' | 'extensions' | 'updater' | 'about';
 type FilterPill = 'all' | 'configured' | 'subscription' | 'api_key' | 'local';
 
 /** 获取安全的预加载桥接对象（使用 Partial 确保所有方法均通过可选链安全兼容预览态） */
@@ -200,6 +208,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [isWorkspaceActionOpen, setIsWorkspaceActionOpen] = useState(false);
   const workspaceActionRef = useRef<HTMLDivElement | null>(null);
 
+  // -------------------- 页签 2：扩展与习惯（MCP / Skills / AGENTS.md） --------------------
+  const [envSnapshot, setEnvSnapshot] = useState<PiEnvironmentSnapshot | null>(null);
+  const [isLoadingEnv, setIsLoadingEnv] = useState(false);
+  const [busyMcpName, setBusyMcpName] = useState<string | null>(null);
+  const [agentsMdDraft, setAgentsMdDraft] = useState('');
+  const [agentsMdOriginal, setAgentsMdOriginal] = useState('');
+  const [isSavingAgentsMd, setIsSavingAgentsMd] = useState(false);
+  const [extFeedback, setExtFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
   // 记录本次打开弹窗周期内是否已完成首次双轨版本检查
   const hasCheckedOnOpenRef = useRef(false);
   // 指向当前展开的内联配置面板 DOM，便于自动平滑滚动进可视区
@@ -238,6 +258,150 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose]);
+
+  /** 读取原生 MCP、Skills 与全局 AGENTS.md 状态 */
+  const refreshExtensionsState = useCallback(async () => {
+    const bridge = getShellBridge();
+    setIsLoadingEnv(true);
+    try {
+      if (bridge?.getEnvironmentSnapshot) {
+        const snap = await bridge.getEnvironmentSnapshot(runtime.cwd);
+        setEnvSnapshot(snap);
+      } else {
+        // 浏览器纯预览态演示数据
+        setEnvSnapshot({
+          cwd: runtime.cwd || 'D:\\aiwork',
+          agentDir: runtime.agentDir || 'D:\\aiwork\\piwork\\pi-agent',
+          ruleFiles: [],
+          skills: [
+            {
+              name: 'ui-browser-verify',
+              description: '修改前端/界面代码后自动使用 playwright 浏览器验收并检查控制台报错',
+              scope: 'global',
+              filePath: 'D:\\aiwork\\piwork\\pi-agent\\skills\\ui-browser-verify\\SKILL.md',
+            },
+          ],
+          mcpServers: [
+            {
+              name: 'playwright',
+              scope: 'global',
+              transport: 'stdio',
+              target: 'node @playwright/mcp --browser chrome',
+              description: '控制本地 Chrome 浏览器打开网页、交互、检查控制台报错与截图验收',
+              enabled: true,
+              exposure: 'deferred',
+            },
+          ],
+          globalAgentsMdPath: 'D:\\aiwork\\piwork\\pi-agent\\AGENTS.md',
+          globalMcpJsonPath: 'D:\\aiwork\\piwork\\pi-agent\\mcp.json',
+        });
+      }
+
+      if (bridge?.getGlobalAgentsMd) {
+        const doc = await bridge.getGlobalAgentsMd();
+        setAgentsMdDraft(doc.content || '');
+        setAgentsMdOriginal(doc.content || '');
+      }
+    } catch {
+      // 忽略异常
+    } finally {
+      setIsLoadingEnv(false);
+    }
+  }, [runtime.cwd, runtime.agentDir]);
+
+  // 切到“扩展与习惯”页签或打开弹窗时拉取最新 MCP / Skills / AGENTS.md
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'extensions') return;
+    setExtFeedback(null);
+    void refreshExtensionsState();
+  }, [isOpen, activeTab, refreshExtensionsState]);
+
+  /** 切换指定全局 MCP 服务的启用状态或暴露模式 */
+  const handleUpdateMcp = async (
+    name: string,
+    patch: { enabled?: boolean; exposure?: PiMcpExposure }
+  ) => {
+    setBusyMcpName(name);
+    setExtFeedback(null);
+    try {
+      const bridge = getShellBridge();
+      if (bridge?.updateMcpServer) {
+        const res = await bridge.updateMcpServer(name, patch);
+        if (!res.success) {
+          setExtFeedback({ type: 'error', text: res.error || '更新 MCP 配置失败' });
+          return;
+        }
+        await refreshExtensionsState();
+        onProvidersChanged();
+        setExtFeedback({ type: 'success', text: `已更新 ${name} 并同步 Pi 内核` });
+      } else {
+        setEnvSnapshot((prev) =>
+          prev
+            ? {
+                ...prev,
+                mcpServers: prev.mcpServers.map((s) =>
+                  s.name === name ? { ...s, ...patch } : s
+                ),
+              }
+            : prev
+        );
+        setExtFeedback({ type: 'success', text: `已更新 ${name}` });
+      }
+    } catch (err) {
+      setExtFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : '更新 MCP 配置失败',
+      });
+    } finally {
+      setBusyMcpName(null);
+    }
+  };
+
+  /** 插入一键前端浏览器验收习惯模板到全局 AGENTS.md 草稿 */
+  const handleInsertBrowserHabitTemplate = () => {
+    const snippet =
+      '- 修改网页、前端组件或桌面端界面代码后，编译通过后请主动加载 `ui-browser-verify` 技能并使用 `playwright` 浏览器工具打开本地页面检查控制台报错并截图验收，确认无误后再交付。';
+    setAgentsMdDraft((prev) => {
+      if (prev.includes('ui-browser-verify') || prev.includes('playwright')) {
+        return prev;
+      }
+      const trimmed = prev.trimEnd();
+      return trimmed ? `${trimmed}\n${snippet}\n` : `# 全局工作习惯\n\n${snippet}\n`;
+    });
+  };
+
+  /** 保存全局 AGENTS.md */
+  const handleSaveAgentsMd = async () => {
+    setIsSavingAgentsMd(true);
+    setExtFeedback(null);
+    try {
+      const bridge = getShellBridge();
+      if (bridge?.saveGlobalAgentsMd) {
+        const res = await bridge.saveGlobalAgentsMd(agentsMdDraft);
+        if (!res.success) {
+          setExtFeedback({ type: 'error', text: res.error || '保存 AGENTS.md 失败' });
+          return;
+        }
+        setAgentsMdOriginal(agentsMdDraft);
+        await refreshExtensionsState();
+        onProvidersChanged();
+        setExtFeedback({
+          type: 'success',
+          text: agentsMdDraft.trim() ? '已保存全局 AGENTS.md 并同步' : '已清空全局 AGENTS.md',
+        });
+      } else {
+        setAgentsMdOriginal(agentsMdDraft);
+        setExtFeedback({ type: 'success', text: '已保存全局 AGENTS.md' });
+      }
+    } catch (err) {
+      setExtFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : '保存 AGENTS.md 失败',
+      });
+    } finally {
+      setIsSavingAgentsMd(false);
+    }
+  };
 
   /** 读取本机模型提供商的最新凭证就绪状态 */
   const refreshProviderStatuses = useCallback(async () => {
@@ -1066,7 +1230,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               )}
             </button>
 
-            {/* 菜单 2：软件更新（兼容 'updater'） */}
+            {/* 菜单 2：扩展与习惯（MCP / Skills / AGENTS.md） */}
+            <button
+              type="button"
+              onClick={() => setActiveTab('extensions')}
+              className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-[13px] transition-all cursor-pointer ${
+                activeTab === 'extensions'
+                  ? 'bg-white text-[#18181B] font-medium shadow-[0_1px_2px_rgba(0,0,0,0.04)] border border-[#ECECEE]'
+                  : 'text-zinc-600 hover:bg-zinc-200/50 hover:text-[#18181B] border border-transparent'
+              }`}
+            >
+              <span className="flex items-center gap-2">
+                <Puzzle className="w-3.5 h-3.5" />
+                <span>扩展与习惯</span>
+              </span>
+            </button>
+
+            {/* 菜单 3：软件更新（兼容 'updater'） */}
             <button
               type="button"
               onClick={() => setActiveTab('updater')}
@@ -1109,11 +1289,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <header className="h-[52px] px-6 border-b border-[#ECECEE] flex items-center justify-between gap-4 shrink-0">
             <h2 className="text-[15px] font-semibold text-[#18181B]">
               {activeTab === 'providers' && '模型与账号'}
+              {activeTab === 'extensions' && '扩展与习惯'}
               {activeTab === 'updater' && '软件更新'}
               {activeTab === 'about' && '常规'}
             </h2>
 
             <div className="flex items-center gap-2 shrink-0">
+              {activeTab === 'extensions' && (
+                <button
+                  type="button"
+                  onClick={() => void refreshExtensionsState()}
+                  disabled={isLoadingEnv}
+                  className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-white border border-zinc-200 hover:bg-zinc-50 text-[12px] font-medium text-zinc-800 cursor-pointer transition-colors"
+                >
+                  <RefreshCw className={`w-3 h-3 ${isLoadingEnv ? 'animate-spin' : ''}`} />
+                  <span>刷新</span>
+                </button>
+              )}
               {activeTab === 'providers' && (
                 <button
                   type="button"
@@ -1331,6 +1523,221 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 )}
               </div>
             </>
+          )}
+
+          {/* ==================== 页签 2：扩展与习惯（原生 MCP / Skills / AGENTS.md） ==================== */}
+          {activeTab === 'extensions' && (
+            <div className="flex-1 overflow-y-auto px-6 py-5 space-y-5">
+              {extFeedback && (
+                <div
+                  className={`px-3 py-2 rounded-lg text-[12px] flex items-center gap-2 ${
+                    extFeedback.type === 'success'
+                      ? 'bg-emerald-50 border border-emerald-200/80 text-emerald-800'
+                      : 'bg-red-50 border border-red-200/80 text-red-700'
+                  }`}
+                >
+                  {extFeedback.type === 'success' ? (
+                    <Check className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>{extFeedback.text}</span>
+                </div>
+              )}
+
+              {/* 1. MCP 工具服务管理（原生 mcp.json） */}
+              <div className="rounded-xl border border-[#ECECEE] bg-white overflow-hidden">
+                <div className="px-4 py-3 border-b border-[#F1F2F4] flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <Globe className="w-4 h-4 text-zinc-600" />
+                    <span className="text-[13px] font-medium text-[#18181B]">
+                      MCP 工具服务 ({envSnapshot?.mcpServers.length ?? 0})
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenFolder(agentDirPath)}
+                    className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg bg-white border border-zinc-200 hover:bg-zinc-50 text-[11.5px] text-zinc-700 cursor-pointer"
+                    title="打开 Pi 原生配置目录查看 mcp.json"
+                  >
+                    <FolderOpen className="w-3 h-3 text-zinc-500" />
+                    <span>打开目录</span>
+                  </button>
+                </div>
+
+                {!envSnapshot || envSnapshot.mcpServers.length === 0 ? (
+                  <div className="px-4 py-6 text-center text-[12px] text-zinc-400">
+                    暂未配置 MCP 服务（可在 mcp.json 中添加）
+                  </div>
+                ) : (
+                  <div className="divide-y divide-[#F1F2F4]">
+                    {envSnapshot.mcpServers.map((srv) => {
+                      const isBusy = busyMcpName === srv.name;
+                      const canEdit = srv.scope === 'global';
+                      return (
+                        <div
+                          key={`${srv.scope}-${srv.name}`}
+                          className="px-4 py-3 flex items-center justify-between gap-4"
+                        >
+                          <div className="min-w-0 space-y-0.5">
+                            <div className="flex items-center gap-2">
+                              <span
+                                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                  srv.enabled ? 'bg-emerald-500' : 'bg-zinc-300'
+                                }`}
+                              />
+                              <span className="text-[13px] font-medium font-mono text-zinc-900">
+                                {srv.name}
+                              </span>
+                              <span className="px-1.5 py-0.2 rounded bg-zinc-100 text-[10px] text-zinc-500">
+                                {srv.scope === 'global' ? '全局' : '项目'}
+                              </span>
+                            </div>
+                            {srv.description && (
+                              <div className="text-[11.5px] text-zinc-500 line-clamp-2">
+                                {srv.description}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            <select
+                              aria-label={`${srv.name} 工具暴露模式`}
+                              disabled={!canEdit || isBusy || !srv.enabled}
+                              value={srv.exposure}
+                              onChange={(e) =>
+                                void handleUpdateMcp(srv.name, {
+                                  exposure: e.target.value as PiMcpExposure,
+                                })
+                              }
+                              className="h-7 px-2 rounded-lg bg-[#F8F9FA] border border-zinc-200 text-[11.5px] text-zinc-700 outline-none focus:border-zinc-400 disabled:opacity-50 cursor-pointer"
+                              title="控制工具如何暴露给大模型：deferred 按需检索最省 Token，direct 直接声明触发最快"
+                            >
+                              <option value="deferred">deferred · 按需检索</option>
+                              <option value="direct">direct · 直接声明</option>
+                              <option value="codemode">codemode · 脚本连招</option>
+                              <option value="hidden">hidden · 隐藏</option>
+                            </select>
+
+                            <button
+                              type="button"
+                              disabled={!canEdit || isBusy}
+                              onClick={() =>
+                                void handleUpdateMcp(srv.name, { enabled: !srv.enabled })
+                              }
+                              className={`h-7 px-2.5 rounded-lg text-[11.5px] font-medium border transition-colors cursor-pointer disabled:opacity-50 ${
+                                srv.enabled
+                                  ? 'bg-[#18181B] border-[#18181B] text-white hover:bg-zinc-800'
+                                  : 'bg-white border-zinc-200 text-zinc-600 hover:bg-zinc-50'
+                              }`}
+                            >
+                              {isBusy ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : srv.enabled ? (
+                                '已开启'
+                              ) : (
+                                '已停用'
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* 2. 已发现的原生 Skills */}
+              <div className="rounded-xl border border-[#ECECEE] bg-white overflow-hidden">
+                <div className="px-4 py-3 border-b border-[#F1F2F4] flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <BookOpen className="w-4 h-4 text-zinc-600" />
+                    <span className="text-[13px] font-medium text-[#18181B]">
+                      原生 Skills ({envSnapshot?.skills.length ?? 0})
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenFolder(`${agentDirPath}\\skills`)}
+                    className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg bg-white border border-zinc-200 hover:bg-zinc-50 text-[11.5px] text-zinc-700 cursor-pointer"
+                  >
+                    <FolderOpen className="w-3 h-3 text-zinc-500" />
+                    <span>打开 skills 目录</span>
+                  </button>
+                </div>
+
+                {!envSnapshot || envSnapshot.skills.length === 0 ? (
+                  <div className="px-4 py-5 text-center text-[12px] text-zinc-400">
+                    暂未发现 SKILL.md 文件
+                  </div>
+                ) : (
+                  <div className="divide-y divide-[#F1F2F4]">
+                    {envSnapshot.skills.map((sk) => (
+                      <div key={sk.filePath} className="px-4 py-2.5 space-y-0.5">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[12.5px] font-mono font-medium text-zinc-900">
+                            {sk.name}
+                          </span>
+                          <span className="px-1.5 py-0.2 rounded bg-zinc-100 text-[10px] text-zinc-500">
+                            {sk.scope === 'global' ? '全局' : '项目'}
+                          </span>
+                        </div>
+                        {sk.description && (
+                          <div className="text-[11.5px] text-zinc-500">{sk.description}</div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* 3. 全局工作习惯（原生 AGENTS.md） */}
+              <div className="rounded-xl border border-[#ECECEE] bg-white overflow-hidden">
+                <div className="px-4 py-3 border-b border-[#F1F2F4] flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <FileText className="w-4 h-4 text-zinc-600 shrink-0" />
+                    <span className="text-[13px] font-medium text-[#18181B] truncate">
+                      全局工作习惯 (AGENTS.md)
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleInsertBrowserHabitTemplate}
+                      className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg bg-[#F8F9FA] border border-zinc-200 hover:bg-zinc-100 text-[11.5px] text-zinc-700 cursor-pointer transition-colors"
+                    >
+                      <Sparkles className="w-3 h-3 text-zinc-500" />
+                      <span>填入前端浏览器验收习惯</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={isSavingAgentsMd || agentsMdDraft === agentsMdOriginal}
+                      onClick={() => void handleSaveAgentsMd()}
+                      className="inline-flex items-center gap-1 h-7 px-3 rounded-lg bg-[#18181B] hover:bg-zinc-800 text-white text-[11.5px] font-medium disabled:opacity-40 cursor-pointer transition-colors"
+                    >
+                      {isSavingAgentsMd ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Save className="w-3 h-3" />
+                      )}
+                      <span>保存</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="p-3.5">
+                  <textarea
+                    value={agentsMdDraft}
+                    onChange={(e) => setAgentsMdDraft(e.target.value)}
+                    rows={5}
+                    placeholder="写下你希望 Pi 在所有项目中遵守的个人习惯（留空则不生效）…"
+                    className="w-full rounded-lg border border-zinc-200/90 bg-[#FAFAFA] focus:bg-white focus:border-zinc-400 outline-none p-3 text-[12px] font-mono text-zinc-800 leading-relaxed resize-y"
+                  />
+                </div>
+              </div>
+            </div>
           )}
 
           {/* ==================== 页签 2：软件更新（双轨更新中心） ==================== */}

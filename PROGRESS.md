@@ -4,7 +4,7 @@
 
 ## 📍 当前所处阶段
 - **当前版本**：`v0.2.0`
-- **阶段状态**：✅ **第四阶段（多工作区、会话删除/归档、高频 `/` 快捷命令、Token 速度/缓存命中/上下文余量浮卡、实时思考摘要与步骤流程灯）** 全部完成、验收（`ConsoleErrors: 0`）并热重启桌面窗口！
+- **阶段状态**：✅ **第五阶段（原生 Playwright 浏览器 MCP、前端浏览器验收 Skill、三区域水平拖拽调宽、右上角可折叠「执行轨迹」白盒面板与设置「扩展与习惯」页签）** 全部完成、验收（`ConsoleErrors: 0`）并热重启桌面窗口！
 
 ---
 
@@ -66,6 +66,18 @@
 - [x] **实时思考摘要（Live Focus）与复杂任务步骤流程灯（`MessageList.tsx` / `TaskStepsTracker.tsx`）**：
   - 对话流运行中实时提炼最新思考短句与当前工具动作，思考折叠态直接附带一句话摘要；
   - 多步骤任务（Markdown Checklist 或 `>=2` 步连续工具执行）自动在对话框上方浮现紧凑的步骤流程灯卡片（待办 / 旋转进行中 / 绿勾完成 / 失败），简单问答自动隐藏。
+
+### 第五阶段：原生 Playwright 浏览器能力、三区域拖拽调宽与右上角「执行轨迹」白盒面板
+- [x] **原生浏览器能力接入（`@playwright/mcp` + `ui-browser-verify` Skill）**：
+  - 全局安装 `@playwright/mcp` 至 `D:\aiwork\dev-env\npm-global`（`PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1`，零 C 盘下载），并写入 Pi 原生 `D:\aiwork\piwork\pi-agent\mcp.json`（复用本机 Chrome、用户目录与输出目录锁定在 D 盘、`exposure: "deferred"` 省 Token 保护缓存），通过 `pi.cmd mcp list` 验证 25 项浏览器工具就绪；
+  - 新建原生前端验收技能 `D:\aiwork\piwork\pi-agent\skills\ui-browser-verify\SKILL.md`，让模型在前端/界面修改后按需加载并调用浏览器检查控制台报错与截图验收。
+- [x] **主界面 3 大模块水平拖拽调宽（`ResizeHandle.tsx` / `App.tsx` / `SessionSidebar.tsx` / `MessageList.tsx` / `TreeDrawer.tsx`）**：
+  - 左侧会话栏（`192–420px`）、中间聊天对话流与输入框列（`520–1320px` 对称拉宽/收紧）、右侧抽屉（`280–600px`）全部支持隐形边界把手拖拽调宽、双击恢复默认宽度，并持久化保存至 `localStorage`。
+- [x] **右上角可折叠「执行轨迹摘要」白盒面板（`traceAnalyzer.ts` / `ExecutionTraceDrawer.tsx` / `TopHeader.tsx`）**：
+  - 100% 源自 Pi 原生流式事件、会话记录与环境扫描，零额外 Token 消耗；
+  - 包含「能力调用概览（待命 vs 点亮对比）」、「00 开局环境快照（规则/Skills/MCP/模型）」、「本轮/全会话执行时间轴（来源归属标签、耗时、报错标红、点击定位跳转主聊天流）」与「文件读写清单汇总」。
+- [x] **设置中心「扩展与习惯」页签（`SettingsModal.tsx` / `updaterAndAuth.ts` / `main.ts` / `preload.ts`）**：
+  - 支持直接可视化启停原生 MCP 服务、切换工具暴露模式（`deferred` / `direct` / `codemode` / `hidden`）、查看已发现的原生 Skills，以及编辑保存全局 `AGENTS.md`（附一键填入前端浏览器验收习惯模板）并自动热同步 Pi 内核。
 
 ---
 

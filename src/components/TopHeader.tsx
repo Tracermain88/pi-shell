@@ -10,7 +10,7 @@
  * ============================================================
  */
 import React from 'react';
-import { Download, GitBranch, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
+import { Activity, Download, GitBranch, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 
 export interface TopHeaderProps {
   /** 当前活跃会话显示标题 */
@@ -19,27 +19,39 @@ export interface TopHeaderProps {
   isSidebarCollapsed: boolean;
   /** 右侧原生分支树抽屉是否展开 */
   isTreeOpen: boolean;
+  /** 右侧执行轨迹摘要面板是否展开 */
+  isTraceOpen: boolean;
+  /** 当前执行轨迹步数（用于在右上角微弱展示实时步数） */
+  traceStepCount: number;
+  /** 模型当前是否处于运行流式状态 */
+  isStreaming: boolean;
   /** 当前会话是否已有对话消息（空对话时隐藏导出按钮） */
   hasMessages: boolean;
   /** 是否检测到 Pi 内核或 Pi Shell 客户端有新版本可用 */
   hasUpdate: boolean;
   /** 切换左侧栏展开/收起 */
   onToggleSidebar: () => void;
+  /** 切换右侧执行轨迹摘要抽屉 */
+  onToggleTrace: () => void;
   /** 切换右侧原生分支树抽屉 */
   onToggleTree: () => void;
   /** 导出当前会话为原生 HTML 档案 */
   onExportHtml: () => void;
   /** 打开设置中心指定标签页 */
-  onOpenSettings: (tab: 'providers' | 'updater' | 'about') => void;
+  onOpenSettings: (tab: 'providers' | 'extensions' | 'updater' | 'about') => void;
 }
 
 export const TopHeader: React.FC<TopHeaderProps> = ({
   sessionTitle,
   isSidebarCollapsed,
   isTreeOpen,
+  isTraceOpen,
+  traceStepCount,
+  isStreaming,
   hasMessages,
   hasUpdate,
   onToggleSidebar,
+  onToggleTrace,
   onToggleTree,
   onExportHtml,
   onOpenSettings,
@@ -84,7 +96,32 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
           </button>
         )}
 
-        {/* 2. 会话分支树开关（仅图标） */}
+        {/* 2. 执行轨迹摘要面板开关（随时展开或折叠，运行中实时呼吸提示） */}
+        <button
+          type="button"
+          onClick={onToggleTrace}
+          className={`app-no-drag inline-flex items-center gap-1 h-7 px-2 rounded-md text-[12px] transition-colors cursor-pointer ${
+            isTraceOpen
+              ? 'bg-zinc-100 text-zinc-900 font-medium'
+              : 'text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900'
+          }`}
+          title={isTraceOpen ? '收起执行轨迹摘要' : '展开执行轨迹摘要（查看调用了哪些工具、MCP 与 Skill）'}
+        >
+          <span className="relative inline-flex items-center">
+            <Activity className="w-3.5 h-3.5" />
+            {isStreaming && (
+              <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-blue-500 animate-pulse" />
+            )}
+          </span>
+          <span>轨迹</span>
+          {traceStepCount > 0 && (
+            <span className="px-1 rounded bg-zinc-200/75 text-[10px] font-mono text-zinc-700 leading-4">
+              {traceStepCount}
+            </span>
+          )}
+        </button>
+
+        {/* 3. 会话分支树开关（仅图标） */}
         <button
           type="button"
           onClick={onToggleTree}
@@ -98,7 +135,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
           <GitBranch className="w-4 h-4" />
         </button>
 
-        {/* 3. 导出 HTML（仅在已有对话消息时显示，空会话完全隐藏） */}
+        {/* 4. 导出 HTML（仅在已有对话消息时显示，空会话完全隐藏） */}
         {hasMessages && (
           <button
             type="button"

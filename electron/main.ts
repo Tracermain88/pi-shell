@@ -24,6 +24,8 @@ import {
   createDesktopShortcut,
   deleteNativeSession,
   getArchivedSessionIdSet,
+  getEnvironmentSnapshot,
+  getGlobalAgentsMd,
   getProviderStatuses,
   getWorkspaces,
   listWorkspaceFiles,
@@ -35,10 +37,12 @@ import {
   removeWorkspace,
   runPiUpdate,
   runShellUpdate,
+  saveGlobalAgentsMd,
   saveLocalProviderEndpoint,
   saveProviderApiKey,
   saveShellRepoConfig,
   setSessionArchived,
+  updateMcpServer,
 } from './updaterAndAuth';
 
 // 设置 Windows 原生 AppUserModelID，确保任务栏与桌面快捷方式正确绑定专属 π 图标
@@ -346,6 +350,39 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('pi:delete-native-session', async (_e, filePath: string, sessionId: string) => {
     return deleteNativeSession(filePath, sessionId);
+  });
+
+  // --- 6. 原生环境快照（第 0 步规则/Skills/MCP）、MCP 启停与全局 AGENTS.md 编辑 ---
+  ipcMain.handle('pi:get-environment-snapshot', async (_e, cwdOverride?: string) => {
+    const cwd = cwdOverride || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    return getEnvironmentSnapshot(cwd);
+  });
+
+  ipcMain.handle(
+    'pi:update-mcp-server',
+    async (
+      _e,
+      name: string,
+      patch: { enabled?: boolean; exposure?: 'deferred' | 'direct' | 'codemode' | 'hidden'; description?: string }
+    ) => {
+      const res = updateMcpServer(name, patch);
+      if (res.success) {
+        await hotReloadBridgeIfIdle();
+      }
+      return res;
+    }
+  );
+
+  ipcMain.handle('pi:get-global-agents-md', async () => {
+    return getGlobalAgentsMd();
+  });
+
+  ipcMain.handle('pi:save-global-agents-md', async (_e, content: string) => {
+    const res = saveGlobalAgentsMd(content);
+    if (res.success) {
+      await hotReloadBridgeIfIdle();
+    }
+    return res;
   });
 }
 

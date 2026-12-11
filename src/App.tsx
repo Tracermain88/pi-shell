@@ -20,13 +20,17 @@ import { MessageList } from './components/MessageList';
 import { Composer } from './components/Composer';
 import { TaskStepsTracker } from './components/TaskStepsTracker';
 import { TreeDrawer } from './components/TreeDrawer';
+import { ExecutionTraceDrawer } from './components/ExecutionTraceDrawer';
+import { ResizeHandle } from './components/ResizeHandle';
 import { SettingsModal } from './components/SettingsModal';
 import { ExtensionUiHost, type NotifyToast } from './components/ExtensionUiHost';
+import { buildExecutionTrace } from './utils/traceAnalyzer';
 import type {
   BridgeRuntimeInfo,
   LiveToolExecution,
   NativeSessionSummary,
   PiAgentMessage,
+  PiEnvironmentSnapshot,
   PiExtensionUiRequest,
   PiForkMessageItem,
   PiImageContent,
@@ -42,6 +46,48 @@ import type {
   PiUpdateStatus,
   TurnPerformanceMetrics,
 } from './types/pi';
+
+/** 3 大可拖拽布局区域的本地持久化键与默认宽度边界 */
+const LAYOUT_STORAGE_KEY = 'pi-shell:layout-widths-v1';
+const DEFAULT_SIDEBAR_WIDTH = 248;
+const DEFAULT_CHAT_WIDTH = 760;
+const DEFAULT_RIGHT_DRAWER_WIDTH = 360;
+
+interface LayoutWidths {
+  sidebarWidth: number;
+  chatWidth: number;
+  rightDrawerWidth: number;
+}
+
+/** 从 localStorage 安全恢复上次拖动保存的各模块宽度 */
+function loadSavedLayoutWidths(): LayoutWidths {
+  const fallback: LayoutWidths = {
+    sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
+    chatWidth: DEFAULT_CHAT_WIDTH,
+    rightDrawerWidth: DEFAULT_RIGHT_DRAWER_WIDTH,
+  };
+  try {
+    const raw = window.localStorage.getItem(LAYOUT_STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<LayoutWidths>;
+    return {
+      sidebarWidth:
+        typeof parsed.sidebarWidth === 'number'
+          ? Math.min(420, Math.max(192, parsed.sidebarWidth))
+          : fallback.sidebarWidth,
+      chatWidth:
+        typeof parsed.chatWidth === 'number'
+          ? Math.min(1320, Math.max(520, parsed.chatWidth))
+          : fallback.chatWidth,
+      rightDrawerWidth:
+        typeof parsed.rightDrawerWidth === 'number'
+          ? Math.min(600, Math.max(280, parsed.rightDrawerWidth))
+          : fallback.rightDrawerWidth,
+    };
+  } catch {
+    return fallback;
+  }
+}
 
 /** 在流式吐字过程中按 contentIndex 暂存各内容块 */
 type StreamingBlock = PiTextContent | PiThinkingContent | PiToolCallContent;
@@ -82,16 +128,39 @@ export function App() {
   const [updateStatus, setUpdateStatus] = useState<PiUpdateStatus | null>(null);
   const [hasShellUpdate, setHasShellUpdate] = useState<boolean>(false);
 
-  // 界面工作台面板与设置弹窗状态
+  // 界面工作台面板、3 区域拖拽宽度与设置弹窗状态
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(false);
-  const [isTreeOpen, setIsTreeOpen] = useState<boolean>(false);
+  const [rightPanel, setRightPanel] = useState<'none' | 'trace' | 'tree'>('none');
+  const [layoutWidths, setLayoutWidths] = useState<LayoutWidths>(() => loadSavedLayoutWidths());
+  const [activeResizeZone, setActiveResizeZone] = useState<'sidebar' | 'chat' | 'right' | null>(
+    null
+  );
+  const mainCanvasRef = useRef<HTMLElement | null>(null);
+
+  // 第 0 步：开局环境快照（规则、Skills、MCP）与主聊天跳转定位请求
+  const [envSnapshot, setEnvSnapshot] = useState<PiEnvironmentSnapshot | null>(null);
+  const [jumpTarget, setJumpTarget] = useState<{
+    messageIndex?: number;
+    toolCallId?: string;
+    nonce: number;
+  } | null>(null);
+
   const [settingsModal, setSettingsModal] = useState<{
     isOpen: boolean;
-    tab: 'providers' | 'updater' | 'about';
+    tab: 'providers' | 'extensions' | 'updater' | 'about';
   }>({
     isOpen: false,
     tab: 'providers',
   });
+
+  // 实时持久化各模块拖拽宽度偏好
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(LAYOUT_STORAGE_KEY, JSON.stringify(layoutWidths));
+    } catch {
+      // 忽略存储配额限制
+    }
+  }, [layoutWidths]);
 
   // 磁盘原生会话列表、多工作区列表 & 树状分支数据
   const [workspaces, setWorkspaces] = useState<string[]>(['D:\\aiwork']);
@@ -120,6 +189,7 @@ export function App() {
   const [liveTools, setLiveTools] = useState<Record<string, LiveToolExecution>>({});
   const streamingBlocksRef = useRef<StreamingBlock[]>([]);
   const toolArgBuffersRef = useRef<Record<number, string>>({});
+  const toolStartTimesRef = useRef<Record<string, number>>({});
 
   // 输入框内容 & 运行中排队队列
   const [editorText, setEditorText] = useState<string>('');
@@ -134,11 +204,61 @@ export function App() {
 
   /** 打开设置中心并定位到指定标签页 */
   const handleOpenSettings = useCallback(
-    (tab: 'providers' | 'updater' | 'about' = 'providers') => {
+    (tab: 'providers' | 'extensions' | 'updater' | 'about' = 'providers') => {
       setSettingsModal({ isOpen: true, tab });
     },
     []
   );
+
+  /** 拉取第 0 步：开局环境快照（规则文件 / Skills / MCP 清单） */
+  const refreshEnvironmentSnapshot = useCallback(
+    async (cwdOverride?: string) => {
+      const targetCwd = cwdOverride || runtime.cwd;
+      if (!api?.getEnvironmentSnapshot) {
+        setEnvSnapshot({
+          cwd: targetCwd,
+          agentDir: runtime.agentDir,
+          ruleFiles: [],
+          skills: [
+            {
+              name: 'ui-browser-verify',
+              description: '修改前端/界面代码后自动通过 playwright 浏览器检查控制台报错并截图验收',
+              scope: 'global',
+              filePath: 'D:\\aiwork\\piwork\\pi-agent\\skills\\ui-browser-verify\\SKILL.md',
+            },
+          ],
+          mcpServers: [
+            {
+              name: 'playwright',
+              scope: 'global',
+              transport: 'stdio',
+              target: 'node @playwright/mcp --browser chrome',
+              description: '控制本地 Chrome 浏览器打开网页、交互、检查报错与截图验收',
+              enabled: true,
+              exposure: 'deferred',
+            },
+          ],
+          globalAgentsMdPath: 'D:\\aiwork\\piwork\\pi-agent\\AGENTS.md',
+          globalMcpJsonPath: 'D:\\aiwork\\piwork\\pi-agent\\mcp.json',
+        });
+        return;
+      }
+      try {
+        const snap = await api.getEnvironmentSnapshot(targetCwd);
+        setEnvSnapshot(snap);
+      } catch {
+        // 忽略偶发磁盘读异常
+      }
+    },
+    [api, runtime.cwd, runtime.agentDir]
+  );
+
+  /** 无 Electron 时（浏览器预览 QA）主动加载一次环境快照 */
+  useEffect(() => {
+    if (!api) {
+      void refreshEnvironmentSnapshot();
+    }
+  }, [api, refreshEnvironmentSnapshot]);
 
   /** 弹出一条自动消失的轻量通知 */
   const pushToast = useCallback(
@@ -242,11 +362,12 @@ export function App() {
         }
         await refreshWorkspaces();
         await refreshNativeSessions(cwdForScan);
+        await refreshEnvironmentSnapshot(cwdForScan);
       } catch (err) {
         pushToast(err instanceof Error ? err.message : '同步 Pi 状态失败', 'error');
       }
     },
-    [api, pushToast, refreshNativeSessions, refreshWorkspaces]
+    [api, pushToast, refreshNativeSessions, refreshWorkspaces, refreshEnvironmentSnapshot]
   );
 
   // 支持桌面端常用快捷键 Ctrl+, 快速呼出设置中心
@@ -516,6 +637,7 @@ export function App() {
       if (type === 'tool_execution_start') {
         const id = String(event.toolCallId || '');
         if (!id) return;
+        toolStartTimesRef.current[id] = Date.now();
         setLiveTools((prev) => ({
           ...prev,
           [id]: {
@@ -553,6 +675,13 @@ export function App() {
         const text = Array.isArray(res?.content)
           ? res.content.map((c) => c.text || '').join('\n')
           : '';
+        const startedAt = toolStartTimesRef.current[id];
+        const computedDuration =
+          typeof event.durationMs === 'number'
+            ? event.durationMs
+            : typeof startedAt === 'number'
+              ? Math.max(1, Date.now() - startedAt)
+              : undefined;
         setLiveTools((prev) => ({
           ...prev,
           [id]: {
@@ -561,7 +690,7 @@ export function App() {
             args: prev[id]?.args || {},
             status: event.isError ? 'error' : 'done',
             outputText: text,
-            durationMs: typeof event.durationMs === 'number' ? event.durationMs : undefined,
+            durationMs: computedDuration,
           },
         }));
       }
@@ -680,9 +809,11 @@ export function App() {
       return;
     }
     if (cmdName === 'tree') {
-      const next = !isTreeOpen;
-      setIsTreeOpen(next);
-      if (next) void syncFullSessionFromPi();
+      setRightPanel((cur) => {
+        const next = cur === 'tree' ? 'none' : 'tree';
+        if (next === 'tree') void syncFullSessionFromPi();
+        return next;
+      });
       return;
     }
     if (cmdName === 'clone') {
@@ -1000,9 +1131,70 @@ export function App() {
   const aboveWidgets = allWidgets.filter((w) => w.placement === 'aboveEditor');
   const belowWidgets = allWidgets.filter((w) => w.placement === 'belowEditor');
 
+  // 实时计算执行轨迹步数（供右上角「轨迹」按钮轻量角标展示）
+  const liveTraceStepCount = useMemo(() => {
+    const turnReport = buildExecutionTrace({
+      messages,
+      streamingMessage,
+      liveTools,
+      tree: treeData.tree,
+      envSnapshot,
+      scope: 'current_turn',
+    });
+    if (turnReport.steps.length > 0) return turnReport.steps.length;
+    const fullReport = buildExecutionTrace({
+      messages,
+      streamingMessage,
+      liveTools,
+      tree: treeData.tree,
+      envSnapshot,
+      scope: 'full_session',
+    });
+    return fullReport.steps.length;
+  }, [messages, streamingMessage, liveTools, treeData.tree, envSnapshot]);
+
+  // 3 区域左右拖拽调宽处理函数（支持边界夹紧与实时同步）
+  const handleResizeSidebar = useCallback((dx: number) => {
+    setLayoutWidths((prev) => ({
+      ...prev,
+      sidebarWidth: Math.min(420, Math.max(192, Math.round(prev.sidebarWidth + dx))),
+    }));
+  }, []);
+
+  const handleResizeChatColumn = useCallback((side: 'left' | 'right', dx: number) => {
+    const availableWidth = mainCanvasRef.current
+      ? Math.max(540, mainCanvasRef.current.clientWidth - 48)
+      : 1320;
+    const maxAllowed = Math.min(1320, availableWidth);
+    const deltaWidth = side === 'right' ? dx * 2 : -dx * 2;
+    setLayoutWidths((prev) => {
+      const base = Math.min(prev.chatWidth, maxAllowed);
+      return {
+        ...prev,
+        chatWidth: Math.min(maxAllowed, Math.max(520, Math.round(base + deltaWidth))),
+      };
+    });
+  }, []);
+
+  const handleResizeRightDrawer = useCallback((dx: number) => {
+    setLayoutWidths((prev) => ({
+      ...prev,
+      rightDrawerWidth: Math.min(600, Math.max(280, Math.round(prev.rightDrawerWidth - dx))),
+    }));
+  }, []);
+
+  const activeResizeBadgeText =
+    activeResizeZone === 'sidebar'
+      ? `侧边栏 ${layoutWidths.sidebarWidth} px`
+      : activeResizeZone === 'chat'
+        ? `对话区 ${layoutWidths.chatWidth} px`
+        : activeResizeZone === 'right'
+          ? `右侧面板 ${layoutWidths.rightDrawerWidth} px`
+          : null;
+
   return (
     <div className="h-screen w-screen overflow-hidden flex bg-white text-[#18181B]">
-      {/* 1. 左侧通顶 Antigravity 风格工作区与会话导航栏 */}
+      {/* 1. 左侧通顶 Antigravity 风格工作区与会话导航栏（支持右侧边拖拽调宽） */}
       <SessionSidebar
         runtime={runtime}
         workspaces={workspaces}
@@ -1010,6 +1202,7 @@ export function App() {
         activeSessionId={sessionState?.sessionId}
         showSettingsDot={models.length === 0 || hasAnyUpdate}
         collapsed={isSidebarCollapsed}
+        width={layoutWidths.sidebarWidth}
         showAllWorkspaces={showAllWorkspaces}
         onToggleShowAll={(all) => {
           setShowAllWorkspaces(all);
@@ -1027,26 +1220,93 @@ export function App() {
         onOpenSettings={handleOpenSettings}
       />
 
-      {/* 2. 右侧主画布：一体化 40px 顶栏 + 自适应居中/沉底对话区（彻底无独立底栏） */}
+      {/* 左侧栏右边界拖拽调宽把手 */}
+      {!isSidebarCollapsed && (
+        <ResizeHandle
+          className="-ml-[4px] -mr-[4px]"
+          title="左右拖动调整侧边栏宽度（双击恢复默认）"
+          onDelta={handleResizeSidebar}
+          onDragStateChange={(dragging) => setActiveResizeZone(dragging ? 'sidebar' : null)}
+          onReset={() =>
+            setLayoutWidths((prev) => ({ ...prev, sidebarWidth: DEFAULT_SIDEBAR_WIDTH }))
+          }
+        />
+      )}
+
+      {/* 2. 右侧主画布：一体化 40px 顶栏 + 可自由拖拽调宽对话区 + 右侧可折叠轨迹/分支树面板 */}
       <div className="flex-1 min-w-0 h-full flex flex-col bg-white">
         <TopHeader
           sessionTitle={activeSessionTitle}
           isSidebarCollapsed={isSidebarCollapsed}
-          isTreeOpen={isTreeOpen}
+          isTreeOpen={rightPanel === 'tree'}
+          isTraceOpen={rightPanel === 'trace'}
+          traceStepCount={liveTraceStepCount}
+          isStreaming={Boolean(sessionState?.isStreaming)}
           hasMessages={hasConversation}
           hasUpdate={hasAnyUpdate}
           onToggleSidebar={() => setIsSidebarCollapsed((v) => !v)}
+          onToggleTrace={() => {
+            setRightPanel((cur) => {
+              const next = cur === 'trace' ? 'none' : 'trace';
+              if (next === 'trace') {
+                void refreshEnvironmentSnapshot();
+              }
+              return next;
+            });
+          }}
           onToggleTree={() => {
-            const next = !isTreeOpen;
-            setIsTreeOpen(next);
-            if (next) void syncFullSessionFromPi();
+            setRightPanel((cur) => {
+              const next = cur === 'tree' ? 'none' : 'tree';
+              if (next === 'tree') void syncFullSessionFromPi();
+              return next;
+            });
           }}
           onExportHtml={() => void handleExportHtml()}
           onOpenSettings={handleOpenSettings}
         />
 
-        <div className="flex-1 min-h-0 flex overflow-hidden">
-          <main className="flex-1 min-w-0 h-full flex flex-col overflow-hidden bg-white">
+        <div className="flex-1 min-h-0 flex overflow-hidden relative">
+          <main
+            ref={mainCanvasRef}
+            className="relative flex-1 min-w-0 h-full flex flex-col overflow-hidden bg-white"
+          >
+            {/* 拖拽过程中仅在主画布顶部正中悬浮展示极简像素尺寸指示，松开立即消失，绝不遮挡右侧面板 */}
+            {activeResizeBadgeText && (
+              <div className="pointer-events-none absolute top-2 left-1/2 -translate-x-1/2 z-40 px-2.5 py-1 rounded-full bg-zinc-900/85 text-white text-[11px] font-mono shadow-sm">
+                {activeResizeBadgeText}
+              </div>
+            )}
+            {/* 中间聊天对话与输入框区域的左右隐形拖拽调宽轨（悬停边界时轻巧浮现，平时零视觉噪音） */}
+            <div className="pointer-events-none absolute inset-0 flex justify-center px-6 z-10">
+              <div
+                style={{ width: `${layoutWidths.chatWidth}px`, maxWidth: '100%' }}
+                className="relative h-full"
+              >
+                <div className="pointer-events-auto absolute top-4 bottom-4 -left-[10px] flex items-stretch">
+                  <ResizeHandle
+                    showCenterPill
+                    title="左右拖动收紧或拉宽聊天对话区（双击恢复默认）"
+                    onDelta={(dx) => handleResizeChatColumn('left', dx)}
+                    onDragStateChange={(dragging) => setActiveResizeZone(dragging ? 'chat' : null)}
+                    onReset={() =>
+                      setLayoutWidths((prev) => ({ ...prev, chatWidth: DEFAULT_CHAT_WIDTH }))
+                    }
+                  />
+                </div>
+                <div className="pointer-events-auto absolute top-4 bottom-4 -right-[10px] flex items-stretch">
+                  <ResizeHandle
+                    showCenterPill
+                    title="左右拖动收紧或拉宽聊天对话区（双击恢复默认）"
+                    onDelta={(dx) => handleResizeChatColumn('right', dx)}
+                    onDragStateChange={(dragging) => setActiveResizeZone(dragging ? 'chat' : null)}
+                    onReset={() =>
+                      setLayoutWidths((prev) => ({ ...prev, chatWidth: DEFAULT_CHAT_WIDTH }))
+                    }
+                  />
+                </div>
+              </div>
+            </div>
+
             {/* 对话消息阅读流（空对话时为上方弹性留白） */}
             {hasConversation ? (
               <MessageList
@@ -1054,13 +1314,15 @@ export function App() {
                 streamingMessage={streamingMessage}
                 liveTools={liveTools}
                 forkableMessages={forkableMessages}
+                chatMaxWidth={layoutWidths.chatWidth}
+                jumpTarget={jumpTarget}
                 onForkEntry={(entryId) => void handleForkEntry(entryId)}
               />
             ) : (
               <div className="flex-1 min-h-0" />
             )}
 
-            {/* 空会话居中标题 + 永不卸载的内聚型 Composer 对话框 */}
+            {/* 空会话居中标题 + 永不卸载的内聚型 Composer 对话框（与对话区同步可拖拽调宽） */}
             <div
               className={
                 hasConversation
@@ -1086,9 +1348,8 @@ export function App() {
               )}
 
               <div
-                className={
-                  hasConversation ? 'max-w-[740px] w-full mx-auto' : 'max-w-[680px] w-full'
-                }
+                style={{ maxWidth: `${layoutWidths.chatWidth}px` }}
+                className="w-full mx-auto transition-[max-width] duration-75"
               >
                 {/* 复杂多步骤任务流程灯（简单单轮问答自动隐藏，零视觉打扰） */}
                 {hasConversation && (
@@ -1138,12 +1399,50 @@ export function App() {
             {!hasConversation && <div className="flex-[1.25] min-h-0" />}
           </main>
 
+          {/* 右侧抽屉左边界拖拽调宽把手 */}
+          {rightPanel !== 'none' && (
+            <ResizeHandle
+              className="-ml-[4px] -mr-[4px]"
+              title="左右拖动调整右侧面板宽度（双击恢复默认）"
+              onDelta={handleResizeRightDrawer}
+              onDragStateChange={(dragging) => setActiveResizeZone(dragging ? 'right' : null)}
+              onReset={() =>
+                setLayoutWidths((prev) => ({
+                  ...prev,
+                  rightDrawerWidth: DEFAULT_RIGHT_DRAWER_WIDTH,
+                }))
+              }
+            />
+          )}
+
+          {/* 右侧按需展开的「执行轨迹摘要」面板 */}
+          <ExecutionTraceDrawer
+            isOpen={rightPanel === 'trace'}
+            width={layoutWidths.rightDrawerWidth}
+            messages={messages}
+            streamingMessage={streamingMessage}
+            liveTools={liveTools}
+            tree={treeData.tree}
+            sessionState={sessionState}
+            envSnapshot={envSnapshot}
+            onClose={() => setRightPanel('none')}
+            onRefresh={() => {
+              void refreshEnvironmentSnapshot();
+              if (api) void syncFullSessionFromPi();
+            }}
+            onJumpToStep={(target) => {
+              setJumpTarget({ ...target, nonce: Date.now() });
+            }}
+            onOpenExtensionsSettings={() => handleOpenSettings('extensions')}
+          />
+
           {/* 右侧按需展开的原生树状会话分支抽屉 */}
           <TreeDrawer
-            isOpen={isTreeOpen}
+            isOpen={rightPanel === 'tree'}
+            width={layoutWidths.rightDrawerWidth}
             tree={treeData.tree}
             leafId={treeData.leafId}
-            onClose={() => setIsTreeOpen(false)}
+            onClose={() => setRightPanel('none')}
             onRefresh={() => void syncFullSessionFromPi()}
             onForkEntry={(entryId) => void handleForkEntry(entryId)}
           />

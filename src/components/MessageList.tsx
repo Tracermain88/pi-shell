@@ -45,6 +45,10 @@ export interface MessageListProps {
   forkableMessages: PiForkMessageItem[];
   /** 从指定历史节点执行原生 fork 分叉 */
   onForkEntry: (entryId: string) => void;
+  /** 中央对话阅读区最大宽度（像素，支持左右拖拽同步调宽） */
+  chatMaxWidth?: number;
+  /** 来自执行轨迹面板的定位跳转请求（滚动并短暂高亮目标消息或工具卡片） */
+  jumpTarget?: { messageIndex?: number; toolCallId?: string; nonce: number } | null;
 }
 
 /** 拆分我们发送给 Pi 的原生附件路径提示头，以便在气泡内优雅渲染文件胶囊 */
@@ -253,8 +257,12 @@ export const MessageList: React.FC<MessageListProps> = ({
   liveTools,
   forkableMessages,
   onForkEntry,
+  chatMaxWidth = 760,
+  jumpTarget = null,
 }) => {
   const bottomRef = useRef<HTMLDivElement>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const [highlightedKey, setHighlightedKey] = useState<string | null>(null);
 
   const toolResultById = useMemo(() => {
     const map = new Map<string, { text: string; isError: boolean }>();
@@ -269,19 +277,49 @@ export const MessageList: React.FC<MessageListProps> = ({
     return map;
   }, [messages]);
 
-  const visibleMessages = useMemo(() => {
-    const base = messages.filter((m) => {
-      if (m.role === 'system') return false;
-      if (m.role === 'toolResult') return false;
-      if (m.role === 'custom' && m.display === false) return false;
-      return true;
+  const visibleItems = useMemo(() => {
+    const items: Array<{ msg: PiAgentMessage; origIndex: number; isStreaming: boolean }> = [];
+    messages.forEach((m, idx) => {
+      if (m.role === 'system') return;
+      if (m.role === 'toolResult') return;
+      if (m.role === 'custom' && m.display === false) return;
+      items.push({ msg: m, origIndex: idx, isStreaming: false });
     });
-    return streamingMessage ? [...base, streamingMessage] : base;
+    if (streamingMessage) {
+      items.push({ msg: streamingMessage, origIndex: messages.length, isStreaming: true });
+    }
+    return items;
   }, [messages, streamingMessage]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [visibleMessages.length, streamingMessage]);
+  }, [visibleItems.length, streamingMessage]);
+
+  // 响应右上角执行轨迹面板的点击定位请求：滚动到指定工具卡片或消息并柔和闪烁提示
+  useEffect(() => {
+    if (!jumpTarget || !scrollContainerRef.current) return;
+    const root = scrollContainerRef.current;
+    let targetEl: HTMLElement | null = null;
+    let key: string | null = null;
+
+    if (jumpTarget.toolCallId) {
+      const escaped = jumpTarget.toolCallId.replace(/"/g, '\\"');
+      targetEl = root.querySelector(`[data-trace-tool-id="${escaped}"]`);
+      key = `tool:${jumpTarget.toolCallId}`;
+    }
+    if (!targetEl && typeof jumpTarget.messageIndex === 'number') {
+      targetEl = root.querySelector(`[data-trace-msg-index="${jumpTarget.messageIndex}"]`);
+      key = `msg:${jumpTarget.messageIndex}`;
+    }
+    if (targetEl) {
+      targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setHighlightedKey(key);
+      const timer = window.setTimeout(() => {
+        setHighlightedKey((cur) => (cur === key ? null : cur));
+      }, 1500);
+      return () => window.clearTimeout(timer);
+    }
+  }, [jumpTarget]);
 
   const findForkId = (userText: string): string | null => {
     const trimmed = userText.trim();
@@ -290,14 +328,18 @@ export const MessageList: React.FC<MessageListProps> = ({
     return hit ? hit.entryId : null;
   };
 
-  if (visibleMessages.length === 0) {
+  if (visibleItems.length === 0) {
     return null;
   }
 
   return (
-    <div className="flex-1 overflow-y-auto px-6 py-6 bg-white">
-      <div className="max-w-[740px] mx-auto space-y-6">
-        {visibleMessages.map((msg, index) => {
+    <div ref={scrollContainerRef} className="flex-1 overflow-y-auto px-6 py-6 bg-white">
+      <div
+        style={{ maxWidth: `${chatMaxWidth}px` }}
+        className="w-full mx-auto space-y-6 transition-[max-width] duration-75"
+      >
+        {visibleItems.map(({ msg, origIndex, isStreaming: isStreamingThis }, index) => {
+          const isMsgHighlighted = highlightedKey === `msg:${origIndex}`;
           // 1. 用户消息：右对齐柔和无框浅灰气泡 + 悬停左侧浮现分叉微图标
           if (msg.role === 'user') {
             const textBlocks: string[] = [];
@@ -315,7 +357,13 @@ export const MessageList: React.FC<MessageListProps> = ({
             const { attachedPaths, bodyText } = parseAttachedFilesHeader(fullUserText);
 
             return (
-              <div key={index} className="group flex items-center justify-end gap-2">
+              <div
+                key={index}
+                data-trace-msg-index={origIndex}
+                className={`group flex items-center justify-end gap-2 rounded-2xl transition-all duration-300 ${
+                  isMsgHighlighted ? 'ring-2 ring-blue-400/50 bg-blue-50/30 p-1 -m-1' : ''
+                }`}
+              >
                 {forkId && (
                   <button
                     type="button"
@@ -365,7 +413,6 @@ export const MessageList: React.FC<MessageListProps> = ({
           // 2. AI 回复：无黑底头像，纯净左对齐流式阅读体验
           if (msg.role === 'assistant') {
             const blocks = Array.isArray(msg.content) ? msg.content : [];
-            const isStreamingThis = msg === streamingMessage;
             const modelLabel =
               msg.model && msg.model !== 'unknown' ? msg.model : '';
 
@@ -389,7 +436,13 @@ export const MessageList: React.FC<MessageListProps> = ({
             }
 
             return (
-              <div key={index} className="space-y-1.5">
+              <div
+                key={index}
+                data-trace-msg-index={origIndex}
+                className={`space-y-1.5 rounded-xl transition-all duration-300 ${
+                  isMsgHighlighted ? 'ring-2 ring-blue-400/50 bg-blue-50/30 p-2 -m-2' : ''
+                }`}
+              >
                 {(modelLabel || isStreamingThis) && (
                   <div className="flex items-center gap-2 text-[11px] text-zinc-400 select-none min-w-0">
                     {modelLabel && <span className="shrink-0">{modelLabel}</span>}
@@ -430,15 +483,26 @@ export const MessageList: React.FC<MessageListProps> = ({
                             : 'done';
                       const resultText = live?.outputText || persisted?.text;
 
+                      const isToolHighlighted = Boolean(
+                        tc.id && highlightedKey === `tool:${tc.id}`
+                      );
+
                       return (
-                        <ToolCallCard
+                        <div
                           key={tc.id || bIdx}
-                          toolName={tc.name}
-                          args={tc.arguments || {}}
-                          status={status}
-                          resultText={resultText}
-                          durationMs={live?.durationMs}
-                        />
+                          data-trace-tool-id={tc.id || undefined}
+                          className={`rounded-xl transition-all duration-300 ${
+                            isToolHighlighted ? 'ring-2 ring-blue-500/60 bg-blue-50/40' : ''
+                          }`}
+                        >
+                          <ToolCallCard
+                            toolName={tc.name}
+                            args={tc.arguments || {}}
+                            status={status}
+                            resultText={resultText}
+                            durationMs={live?.durationMs}
+                          />
+                        </div>
                       );
                     }
                     if (block.type === 'text') {
@@ -468,7 +532,10 @@ export const MessageList: React.FC<MessageListProps> = ({
             return (
               <div
                 key={index}
-                className="p-3 rounded-lg border border-zinc-200/80 bg-zinc-50/70 text-xs text-zinc-600 space-y-1"
+                data-trace-msg-index={origIndex}
+                className={`p-3 rounded-lg border border-zinc-200/80 bg-zinc-50/70 text-xs text-zinc-600 space-y-1 transition-all duration-300 ${
+                  isMsgHighlighted ? 'ring-2 ring-blue-400/60' : ''
+                }`}
               >
                 <div className="flex items-center gap-1.5 font-medium text-zinc-800">
                   <Minimize2 className="w-3.5 h-3.5 text-zinc-500" />
@@ -497,7 +564,10 @@ export const MessageList: React.FC<MessageListProps> = ({
             return (
               <div
                 key={index}
-                className="rounded-lg border border-zinc-200/80 bg-zinc-50/70 overflow-hidden text-xs"
+                data-trace-msg-index={origIndex}
+                className={`rounded-lg border border-zinc-200/80 bg-zinc-50/70 overflow-hidden text-xs transition-all duration-300 ${
+                  isMsgHighlighted ? 'ring-2 ring-blue-400/60' : ''
+                }`}
               >
                 <div className="px-3 py-1.5 border-b border-zinc-200/60 flex items-center gap-2 font-mono text-zinc-800">
                   <Terminal className="w-3.5 h-3.5 text-zinc-500" />
