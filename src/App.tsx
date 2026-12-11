@@ -173,6 +173,10 @@ export function App() {
     isOpen: false,
     tab: 'providers',
   });
+  /** 待二次确认删除的会话（用极简 React 内嵌弹窗彻底替代 Electron Windows 下会锁死输入框焦点的 window.confirm） */
+  const [pendingDeleteSession, setPendingDeleteSession] = useState<NativeSessionSummary | null>(
+    null
+  );
 
   // 实时持久化各模块拖拽宽度偏好
   useEffect(() => {
@@ -391,6 +395,14 @@ export function App() {
     [api, pushToast, refreshNativeSessions, refreshWorkspaces, refreshEnvironmentSnapshot]
   );
 
+  // 持有最新同步函数引用，避免长驻 api.onEvent 闭包读到切换工作区之前的过时 cwd / showAllWorkspaces
+  const syncFullSessionRef = useRef(syncFullSessionFromPi);
+  const refreshNativeSessionsRef = useRef(refreshNativeSessions);
+  useEffect(() => {
+    syncFullSessionRef.current = syncFullSessionFromPi;
+    refreshNativeSessionsRef.current = refreshNativeSessions;
+  }, [syncFullSessionFromPi, refreshNativeSessions]);
+
   // 支持桌面端常用快捷键 Ctrl+, 快速呼出设置中心
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -411,10 +423,14 @@ export function App() {
       setRuntime(info);
     });
 
-    // 监听 Pi 内置浏览器扩展发起的打开页面指令：自动展开右侧「内置浏览器」并导航
+    // 监听 Pi 内置浏览器扩展发起的打开/关闭面板指令：用时自动弹出，不用时可随时关闭
     const unsubBrowserNav = api.onBrowserNavigateRequest?.(({ reqId, url }) => {
       setRightPanel('browser');
       setBrowserNavRequest({ url, reqId, nonce: Date.now() });
+    });
+    const unsubBrowserClose = api.onBrowserCloseRequest?.(() => {
+      setRightPanel((cur) => (cur === 'browser' ? 'none' : cur));
+      api.focusMainWindow?.();
     });
 
     const unsubEvent = api.onEvent((event) => {
@@ -475,7 +491,7 @@ export function App() {
         streamingBlocksRef.current = [];
         toolArgBuffersRef.current = {};
         setSessionState((prev) => (prev ? { ...prev, isStreaming: false } : prev));
-        void syncFullSessionFromPi();
+        void syncFullSessionRef.current();
         return;
       }
 
@@ -495,7 +511,7 @@ export function App() {
       if (type === 'session_info_changed') {
         const nextName = typeof event.name === 'string' ? event.name : undefined;
         setSessionState((prev) => (prev ? { ...prev, sessionName: nextName } : prev));
-        void refreshNativeSessions();
+        void refreshNativeSessionsRef.current();
         return;
       }
 
@@ -508,7 +524,7 @@ export function App() {
       if (type === 'compaction_end') {
         setSessionState((prev) => (prev ? { ...prev, isCompacting: false } : prev));
         pushToast('上下文压缩完成', 'info');
-        void syncFullSessionFromPi();
+        void syncFullSessionRef.current();
         return;
       }
 
@@ -738,6 +754,7 @@ export function App() {
       unsubEvent();
       unsubRuntime();
       unsubBrowserNav?.();
+      unsubBrowserClose?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -804,12 +821,16 @@ export function App() {
     }
   };
 
-  /** 删除原生会话（移入 Windows 回收站防误删，若正打开该会话则自动开启新对话） */
-  const handleDeleteSession = async (session: NativeSessionSummary) => {
-    const confirmed = window.confirm(
-      `确定删除会话「${session.title}」吗？\n文件将移入 Windows 回收站，误删后可从回收站恢复。`
-    );
-    if (!confirmed) return;
+  /** 触发会话删除二次确认（使用应用内弹窗，绝不调用会导致 Electron 输入焦点死锁的 window.confirm） */
+  const handleDeleteSession = (session: NativeSessionSummary) => {
+    setPendingDeleteSession(session);
+  };
+
+  /** 确认执行删除原生会话（移入 Windows 回收站防误删，若正打开该会话则自动开启新对话） */
+  const confirmDeleteSession = async () => {
+    const session = pendingDeleteSession;
+    setPendingDeleteSession(null);
+    if (!session) return;
 
     const isDeletingActive = session.sessionId === sessionState?.sessionId;
     if (!api?.deleteNativeSession) {
@@ -828,6 +849,7 @@ export function App() {
     } else {
       pushToast(res?.error || '删除会话失败', 'error');
     }
+    api.focusMainWindow?.();
   };
 
   /** 统一响应 8 个高频内置斜杠快捷命令（100% 映射到原生 RPC 指令） */
@@ -905,6 +927,10 @@ export function App() {
       }
       setLiveTools({});
       setStreamingMessage(null);
+      streamingBlocksRef.current = [];
+      toolArgBuffersRef.current = {};
+      setSteeringQueue([]);
+      setFollowUpQueue([]);
       setPerfMetrics({ tokensPerSecond: null, ttftMs: null, elapsedMs: null, cacheHitRate: null });
       await syncFullSessionFromPi();
     } catch (err) {
@@ -917,6 +943,11 @@ export function App() {
     try {
       setLiveTools({});
       setStreamingMessage(null);
+      streamingBlocksRef.current = [];
+      toolArgBuffersRef.current = {};
+      setSteeringQueue([]);
+      setFollowUpQueue([]);
+      setPerfMetrics({ tokensPerSecond: null, ttftMs: null, elapsedMs: null, cacheHitRate: null });
       if (session.cwd && session.cwd.toLowerCase() !== runtime.cwd.toLowerCase()) {
         const info = await api.startBridge(session.cwd, session.filePath);
         setRuntime(info);
@@ -1586,6 +1617,42 @@ export function App() {
         toasts={toasts}
         onDismissToast={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
       />
+
+      {/* 5. 极简会话删除确认弹窗（替代会锁死 Electron 输入焦点的原生 window.confirm） */}
+      {pendingDeleteSession && (
+        <div
+          className="fixed inset-0 z-[90] flex items-center justify-center p-4 bg-black/20 backdrop-blur-[2px]"
+          onClick={() => setPendingDeleteSession(null)}
+        >
+          <div
+            className="w-full max-w-[360px] rounded-2xl bg-white border border-[#ECECEE] shadow-[0_20px_48px_-12px_rgba(0,0,0,0.18)] p-5 space-y-4 select-none"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="space-y-1.5">
+              <h3 className="text-[14px] font-semibold text-zinc-900">删除会话</h3>
+              <p className="text-[12.5px] text-zinc-500 leading-relaxed">
+                确定删除「<span className="text-zinc-800 font-medium">{pendingDeleteSession.title}</span>」吗？文件将移入 Windows 回收站，误删可随时恢复。
+              </p>
+            </div>
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingDeleteSession(null)}
+                className="h-8 px-3 rounded-lg bg-white border border-zinc-200 hover:bg-zinc-50 text-[12px] font-medium text-zinc-700 cursor-pointer"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                onClick={() => void confirmDeleteSession()}
+                className="h-8 px-3.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[12px] font-medium cursor-pointer"
+              >
+                移入回收站
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

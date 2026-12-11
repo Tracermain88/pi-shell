@@ -488,9 +488,19 @@ function registerIpcHandlers(): void {
     return openFileExternal(filePath, cwd);
   });
 
-  // --- 8. 右侧内置浏览器 <webview> 控制桥握手回调 ---
+  // --- 8. 右侧内置浏览器 <webview> 控制桥握手回调与主窗口焦点恢复 ---
   ipcMain.on('pi:browser-wc-id', (_e, wcId: number) => {
-    builtinBrowserBridge.registerWebContentsId(wcId);
+    if (wcId > 0) {
+      builtinBrowserBridge.registerWebContentsId(wcId);
+    } else {
+      builtinBrowserBridge.clearWebContentsId();
+    }
+  });
+
+  ipcMain.on('pi:focus-main-window', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.focus();
+    }
   });
 
   ipcMain.on(

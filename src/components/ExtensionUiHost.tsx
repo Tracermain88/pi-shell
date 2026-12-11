@@ -43,17 +43,25 @@ export const ExtensionUiHost: React.FC<ExtensionUiHostProps> = ({
   // input / editor 弹窗的输入内容
   const [textValue, setTextValue] = useState('');
 
-  // 每当弹出一个新的输入/编辑弹窗，初始化默认值
+  // 每当弹出一个新的输入/编辑弹窗，初始化默认值，并支持按 Esc 优雅取消
   useEffect(() => {
     if (!activeDialog) return;
     setTextValue(activeDialog.prefill || '');
-  }, [activeDialog]);
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onRespond({ id: activeDialog.id, cancelled: true });
+      }
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, [activeDialog, onRespond]);
 
   return (
     <>
-      {/* 1. 右上角轻量扩展通知气泡栈（notify） */}
+      {/* 1. 右上角轻量扩展通知气泡栈（位于 40px 顶栏正下方，绝不遮挡顶栏与系统窗口按钮） */}
       {toasts.length > 0 && (
-        <div className="fixed top-4 right-4 z-50 space-y-2 max-w-sm">
+        <div className="pointer-events-none fixed top-12 right-4 z-50 space-y-2 max-w-sm">
           {toasts.map((t) => {
             const style =
               t.notifyType === 'error'
@@ -73,7 +81,7 @@ export const ExtensionUiHost: React.FC<ExtensionUiHostProps> = ({
             return (
               <div
                 key={t.id}
-                className={`px-3.5 py-2.5 rounded-xl border shadow-md flex items-start gap-2.5 text-xs ${style}`}
+                className={`pointer-events-auto px-3.5 py-2.5 rounded-xl border shadow-md flex items-start gap-2.5 text-xs ${style}`}
               >
                 {icon}
                 <span className="flex-1 leading-relaxed">{t.message}</span>

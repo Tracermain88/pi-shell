@@ -181,4 +181,16 @@ contextBridge.exposeInMainWorld('piShell', {
       ipcRenderer.removeListener('pi:browser-navigate', handler);
     };
   },
+
+  onBrowserCloseRequest: (listener: () => void) => {
+    const handler = () => listener();
+    ipcRenderer.on('pi:browser-close', handler);
+    return () => {
+      ipcRenderer.removeListener('pi:browser-close', handler);
+    };
+  },
+
+  focusMainWindow: () => {
+    ipcRenderer.send('pi:focus-main-window');
+  },
 });

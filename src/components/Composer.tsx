@@ -305,6 +305,23 @@ export const Composer: React.FC<ComposerProps> = ({
   const anyFileInputRef = useRef<HTMLInputElement>(null);
   const dropdownHostRef = useRef<HTMLDivElement>(null);
 
+  // 兜底监听全局拖拽结束与窗口失焦，彻底杜绝文件拖拽半途离开窗口导致虚线蒙层卡死
+  useEffect(() => {
+    if (!isDragging) return;
+    const resetDrag = () => {
+      dragDepthRef.current = 0;
+      setIsDragging(false);
+    };
+    window.addEventListener('dragend', resetDrag);
+    window.addEventListener('drop', resetDrag);
+    window.addEventListener('blur', resetDrag);
+    return () => {
+      window.removeEventListener('dragend', resetDrag);
+      window.removeEventListener('drop', resetDrag);
+      window.removeEventListener('blur', resetDrag);
+    };
+  }, [isDragging]);
+
   // 点击外部自动收起模型/思考微下拉菜单
   useEffect(() => {
     if (!openDropdown) return;
@@ -665,6 +682,11 @@ export const Composer: React.FC<ComposerProps> = ({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    // 中文/日文等 IME 输入法选词确认期间按回车，绝不误触发发送或补全！
+    if (e.nativeEvent.isComposing || e.keyCode === 229) {
+      return;
+    }
+
     if (activeAtToken && workspaceMatches.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();

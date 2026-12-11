@@ -107,6 +107,10 @@
   - 自动分发 `builtin-browser.ts` 扩展，向模型注册 `builtin_browser_open` / `builtin_browser_eval` / `builtin_browser_screenshot` / `builtin_browser_console` 四大原生工具，直接驱动 Pi Shell 右侧 `<webview>` 内置浏览器（完全支持本地 HTML `file://` 与实时截图查看，不再误弹外部 Chrome）；
   - 同步为 `mcp.json` 里的 `playwright` 补齐 `--allow-unrestricted-file-access` 并澄清外部 Chrome 适用边界。
 - [x] **v1.0.0 开源发布整理**：新增 MIT `LICENSE`、升级 `package.json` 至 `1.0.0`、移除未使用的旧版 `StatusFooter.tsx`、增强任意 Windows 电脑默认工作区兜底并内置 `templates/` 扩展与 Skill 模板、全面重写 `README.md`。
+- [x] **全应用深度体检与 10 项关键稳定性修复**：
+  - 彻底移除会触发 Electron Windows 输入焦点死锁的 `window.confirm()`，改用极简应用内删除确认弹窗；
+  - 内置浏览器关闭时真正卸载 `<webview>` 释放内存并显式归还主窗口焦点，并新增 `builtin_browser_close` 原生工具支持用时自动弹出、不用时随时关闭；
+  - 修复中文 IME 拼音选词按回车误发送消息、拖拽边界离开窗口导致 `userSelect` 残留、文件拖拽遮罩偶发卡死、右上角通知气泡遮挡顶栏按钮、`api.onEvent` 切换工作区后闭包过时、切换会话遥测状态残留、带附件会话标题含英文前缀以及弹窗 `Esc` 快捷键支持。
 
 ---
 

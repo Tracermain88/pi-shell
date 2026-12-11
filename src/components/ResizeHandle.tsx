@@ -35,6 +35,7 @@ export const ResizeHandle: React.FC<ResizeHandleProps> = ({
 }) => {
   const [isDragging, setIsDragging] = useState(false);
   const lastXRef = useRef<number>(0);
+  const cleanupDragRef = useRef<(() => void) | null>(null);
   const onDeltaRef = useRef(onDelta);
   const onDragStateChangeRef = useRef(onDragStateChange);
 
@@ -43,12 +44,20 @@ export const ResizeHandle: React.FC<ResizeHandleProps> = ({
     onDragStateChangeRef.current = onDragStateChange;
   }, [onDelta, onDragStateChange]);
 
+  // 组件意外卸载时兜底恢复全局光标与选中状态
+  useEffect(() => {
+    return () => {
+      cleanupDragRef.current?.();
+    };
+  }, []);
+
   const handleMouseDown = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
     // 仅响应鼠标左键
     if (e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
 
+    cleanupDragRef.current?.();
     lastXRef.current = e.clientX;
     setIsDragging(true);
     onDragStateChangeRef.current?.(true);
@@ -67,17 +76,21 @@ export const ResizeHandle: React.FC<ResizeHandleProps> = ({
       }
     };
 
-    const onMouseUp = () => {
+    const cleanup = () => {
       window.removeEventListener('mousemove', onMouseMove);
-      window.removeEventListener('mouseup', onMouseUp);
+      window.removeEventListener('mouseup', cleanup);
+      window.removeEventListener('blur', cleanup);
       document.body.style.cursor = prevCursor;
       document.body.style.userSelect = prevUserSelect;
+      cleanupDragRef.current = null;
       setIsDragging(false);
       onDragStateChangeRef.current?.(false);
     };
 
+    cleanupDragRef.current = cleanup;
     window.addEventListener('mousemove', onMouseMove);
-    window.addEventListener('mouseup', onMouseUp);
+    window.addEventListener('mouseup', cleanup);
+    window.addEventListener('blur', cleanup);
   }, []);
 
   return (

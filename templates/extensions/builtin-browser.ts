@@ -156,4 +156,20 @@ export default function (pi: ExtensionAPI) {
       };
     },
   });
+
+  // 5. 关闭右侧内置浏览器面板
+  pi.registerTool({
+    name: "builtin_browser_close",
+    label: "关闭内置浏览器",
+    description:
+      "关闭 Pi Shell 客户端右侧的「内置浏览器」面板并释放页面资源。当不需要再展示页面、或用户要求关闭内置浏览器时调用。",
+    parameters: Type.Object({}),
+    async execute() {
+      await callBridge("/close", {});
+      return {
+        content: [{ type: "text", text: "已关闭 Pi Shell 右侧内置浏览器面板。" }],
+        details: { closed: true },
+      };
+    },
+  });
 }

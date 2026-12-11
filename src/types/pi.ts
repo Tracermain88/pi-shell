@@ -628,6 +628,10 @@ export interface PiShellApi {
   onBrowserNavigateRequest?: (
     listener: (payload: { reqId: string; url: string }) => void
   ) => () => void;
+  /** 订阅由 Pi 扩展发起的关闭内置浏览器面板请求 */
+  onBrowserCloseRequest?: (listener: () => void) => () => void;
+  /** 将原生键盘焦点显式归还给主渲染进程（防止关闭 webview 后焦点丢失无法打字） */
+  focusMainWindow?: () => void;
 }
 
 /** 右侧文件预览抽屉加载结果 */

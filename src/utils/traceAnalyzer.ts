@@ -819,6 +819,8 @@ export function buildExecutionTrace(params: {
             summary = '截取内置浏览器画面';
           } else if (name === 'builtin_browser_console') {
             summary = '读取内置浏览器控制台';
+          } else if (name === 'builtin_browser_close') {
+            summary = '关闭右侧内置浏览器';
           }
           step = {
             id: tc.id || `tc-${origIndex}-${flatSteps.length}`,

@@ -88,8 +88,11 @@ function parseSessionFile(filePath: string): NativeSessionSummary | null {
       }
     }
 
-    const fallbackTitle = firstUserPrompt
-      ? firstUserPrompt.replace(/\s+/g, ' ').slice(0, 48)
+    const cleanedPrompt = firstUserPrompt
+      .replace(/^Attached files in workspace \(read as needed\):[\s\S]*?\n\n/, '')
+      .trim();
+    const fallbackTitle = cleanedPrompt
+      ? cleanedPrompt.replace(/\s+/g, ' ').slice(0, 48)
       : '空白会话';
 
     return {

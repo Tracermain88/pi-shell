@@ -87,7 +87,6 @@ export const BrowserDrawer: React.FC<BrowserDrawerProps> = ({
   onOpenExternal,
 }) => {
   const isElectron = typeof window !== 'undefined' && Boolean(window.piShell);
-  const [hasBeenOpened, setHasBeenOpened] = useState(isOpen);
   const [currentUrl, setCurrentUrl] = useState<string>('');
   const [urlInput, setUrlInput] = useState<string>('');
   const [pageTitle, setPageTitle] = useState<string>('内置浏览器');
@@ -104,18 +103,26 @@ export const BrowserDrawer: React.FC<BrowserDrawerProps> = ({
   const webviewReadyRef = useRef<boolean>(false);
 
   currentUrlRef.current = currentUrl;
-  const hasWebview = Boolean(currentUrl);
+  // 仅在面板打开且存在网址时真正挂载 <webview>；关闭后立刻卸载释放内存并归还主窗口输入焦点
+  const hasWebview = isOpen && Boolean(currentUrl);
   if (hasWebview && !initialWebviewSrcRef.current) {
     initialWebviewSrcRef.current = currentUrl;
   } else if (!hasWebview) {
     initialWebviewSrcRef.current = '';
   }
 
+  // 当内置浏览器关闭或卸载时，清理主进程记录的 webContentsId 并将焦点显式归还给主渲染进程（杜绝隐藏 webview 抢占输入框焦点）
+  const prevOpenRef = useRef<boolean>(isOpen);
   useEffect(() => {
-    if (isOpen && !hasBeenOpened) {
-      setHasBeenOpened(true);
+    if (prevOpenRef.current && !isOpen) {
+      webviewReadyRef.current = false;
+      webviewRef.current = null;
+      setIsLoading(false);
+      window.piShell?.reportBrowserWebContentsId?.(0);
+      window.piShell?.focusMainWindow?.();
     }
-  }, [isOpen, hasBeenOpened]);
+    prevOpenRef.current = isOpen;
+  }, [isOpen]);
 
   /** 导航到指定网址（若已在该地址则强制刷新以呈现最新修改的本地 HTML） */
   const navigateTo = useCallback(
@@ -152,7 +159,6 @@ export const BrowserDrawer: React.FC<BrowserDrawerProps> = ({
   // 响应外部点击链接或 Pi 扩展触发的导航请求
   useEffect(() => {
     if (!requestedNavigation?.url) return;
-    setHasBeenOpened(true);
     navigateTo(requestedNavigation.url, requestedNavigation.reqId);
   }, [requestedNavigation, navigateTo]);
 
@@ -276,8 +282,8 @@ export const BrowserDrawer: React.FC<BrowserDrawerProps> = ({
     };
   }, [isElectron, hasWebview]);
 
-  // 尚未打开过时完全不渲染，打开过一次后用 hidden 驻留保活页面状态
-  if (!hasBeenOpened) return null;
+  // 收起时真正卸载面板与 <webview>，不占用内存也不再劫持对话框键盘焦点（地址记忆仍保留，再次打开可无缝恢复）
+  if (!isOpen) return null;
 
   const handleSubmitUrl = (e: React.FormEvent) => {
     e.preventDefault();
@@ -287,9 +293,7 @@ export const BrowserDrawer: React.FC<BrowserDrawerProps> = ({
   return (
     <aside
       style={{ width: `${width}px` }}
-      className={`${
-        isOpen ? 'flex' : 'hidden'
-      } shrink-0 h-full border-l border-[#ECECEE] bg-white flex-col overflow-hidden`}
+      className="flex shrink-0 h-full border-l border-[#ECECEE] bg-white flex-col overflow-hidden"
     >
       {/* 1. 极简浏览器导航栏 */}
       <div className="px-2.5 py-2 border-b border-[#ECECEE] bg-[#FBFBFB] flex items-center gap-1.5 shrink-0 select-none">

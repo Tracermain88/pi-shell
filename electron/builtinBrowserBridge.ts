@@ -146,6 +146,17 @@ export class BuiltinBrowserBridge {
     });
   }
 
+  /** 渲染进程在 <webview> 卸载关闭时清空句柄，防止悬空引用 */
+  clearWebContentsId(): void {
+    this.browserWebContentsId = null;
+    this.hookedWebContentsId = null;
+    for (const [id, waiter] of this.pendingNavs.entries()) {
+      clearTimeout(waiter.timer);
+      waiter.resolve({ ok: false, url: '', title: '', error: '内置浏览器已被关闭' });
+      this.pendingNavs.delete(id);
+    }
+  }
+
   /** 渲染进程通知某次导航请求已加载完成（或失败） */
   notifyNavigationDone(payload: {
     reqId: string;
@@ -327,6 +338,18 @@ export class BuiltinBrowserBridge {
           title: wc?.getTitle() || '',
           messages: this.consoleLogs.slice(-50),
         });
+        return;
+      }
+
+      // 5. 关闭客户端右侧内置浏览器面板（释放资源并将焦点还给对话框）
+      if (endpoint === '/close') {
+        const win = this.getWindow();
+        this.clearWebContentsId();
+        if (win && !win.isDestroyed()) {
+          win.webContents.send('pi:browser-close');
+          win.webContents.focus();
+        }
+        sendJson(200, { ok: true });
         return;
       }
 
