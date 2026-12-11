@@ -1,0 +1,58 @@
+/**
+ * ============================================================
+ * 【模块说明】Pi Shell 全局样式表（现代极简原生桌面质感）
+ * 【设计思路】
+ *   干净、克制、低干扰——让用户的注意力始终聚焦在代码、Diff 和 Pi 的思考过程上。
+ * ============================================================
+ */
+@import "tailwindcss";
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    font-family:
+      "Inter",
+      "PingFang SC",
+      "Microsoft YaHei UI",
+      "Microsoft YaHei",
+      -apple-system,
+      BlinkMacSystemFont,
+      sans-serif;
+    background-color: #ffffff;
+    color: #1f2328;
+  }
+
+  code,
+  pre,
+  kbd {
+    font-family:
+      "Cascadia Code",
+      "JetBrains Mono",
+      "Consolas",
+      monospace;
+  }
+}
+
+/* 细窄极简滚动条，还原原生桌面软件的克制美感 */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: rgba(31, 35, 40, 0.16);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(31, 35, 40, 0.3);
+}

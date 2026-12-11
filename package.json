@@ -1,0 +1,34 @@
+{
+  "name": "pi-shell",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Pi Shell — 极简纯原生 Pi (pi-coding-agent) Electron 桌面壳子",
+  "main": "dist-electron/main.js",
+  "scripts": {
+    "dev:renderer": "vite",
+    "build:electron": "tsc -p tsconfig.electron.json",
+    "dev": "concurrently -k -n VITE,ELECTRON \"npm run dev:renderer\" \"npm run build:electron && wait-on http://127.0.0.1:5174 && electron .\"",
+    "build": "tsc -p tsconfig.json && tsc -p tsconfig.electron.json && vite build",
+    "start": "npm run build && electron ."
+  },
+  "dependencies": {
+    "diff": "^7.0.0",
+    "lucide-react": "^0.469.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.0.9",
+    "@types/diff": "^7.0.0",
+    "@types/node": "^22.10.0",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.2",
+    "electron": "^35.0.0",
+    "tailwindcss": "^4.0.9",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.0",
+    "wait-on": "^8.0.2"
+  }
+}
