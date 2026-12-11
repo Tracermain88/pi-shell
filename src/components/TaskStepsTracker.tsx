@@ -47,6 +47,10 @@ export function describeToolStep(toolName: string, args: Record<string, unknown>
   if (toolName === 'update_steps' || toolName === 'update_plan') {
     return '更新任务拆解清单';
   }
+  if (toolName === 'builtin_browser_open') return '在右侧内置浏览器打开页面';
+  if (toolName === 'builtin_browser_eval') return '在内置浏览器执行交互脚本';
+  if (toolName === 'builtin_browser_screenshot') return '截取右侧内置浏览器画面';
+  if (toolName === 'builtin_browser_console') return '检查内置浏览器控制台';
   if (toolName === 'tool_search') {
     return '按需检索扩展工具';
   }

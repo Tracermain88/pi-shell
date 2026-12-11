@@ -3,8 +3,8 @@
 > 新开对话时只需发：`先读 @README.md 和 @PROGRESS.md，接着往下开发` 即可无感续接。
 
 ## 📍 当前所处阶段
-- **当前版本**：`v0.2.0`
-- **阶段状态**：✅ **第七阶段（Pi 原生 `update_steps` 任务拆解扩展、任务计划面板彻底去假存真与「执行轨迹」两级竖线分层重塑）** 全部完成、验收（`ConsoleErrors: 0`）并热重启桌面窗口！
+- **当前版本**：`v1.0.0`
+- **阶段状态**：✅ **第八阶段（Pi 原生直连控制右侧内置浏览器 + v1.0.0 公开库清理与 Windows 安装包打包发布）** 推进中！
 
 ---
 
@@ -100,6 +100,13 @@
 - [x] **「执行轨迹」面板去冗分层重塑（`traceAnalyzer.ts` / `ExecutionTraceDrawer.tsx`）**：
   - 移除重复的大字 KPI 卡片与重复罗列的环境框，顶部浓缩为单行能力点亮胶囊条 + 32px 可折叠环境微条；
   - 主体升级为两级竖线时间轴（第一层按本轮思考意图/阶段分组，第二层单行紧凑动作行 + 自动折叠连续同类重试 `×N` + 同步捕捉模型 API 限流异常），底部浓缩为单行折叠「涉及文件」条。
+
+### 第八阶段：AI 原生操控右侧内置浏览器与 v1.0.0 Windows 发行版打包
+- [x] **Pi 原生直连右侧内置浏览器（`electron/builtinBrowserBridge.ts` / `templates/extensions/builtin-browser.ts` / `BrowserDrawer.tsx`）**：
+  - 主进程建立仅监听 `127.0.0.1:0` 且带一次性 32 字节随机 Bearer Token 鉴权的回环控制桥；
+  - 自动分发 `builtin-browser.ts` 扩展，向模型注册 `builtin_browser_open` / `builtin_browser_eval` / `builtin_browser_screenshot` / `builtin_browser_console` 四大原生工具，直接驱动 Pi Shell 右侧 `<webview>` 内置浏览器（完全支持本地 HTML `file://` 与实时截图查看，不再误弹外部 Chrome）；
+  - 同步为 `mcp.json` 里的 `playwright` 补齐 `--allow-unrestricted-file-access` 并澄清外部 Chrome 适用边界。
+- [x] **v1.0.0 开源发布整理**：新增 MIT `LICENSE`、升级 `package.json` 至 `1.0.0`、移除未使用的旧版 `StatusFooter.tsx`、增强任意 Windows 电脑默认工作区兜底并内置 `templates/` 扩展与 Skill 模板、全面重写 `README.md`。
 
 ---
 

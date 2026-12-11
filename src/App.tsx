@@ -145,6 +145,7 @@ export function App() {
   );
   const [browserNavRequest, setBrowserNavRequest] = useState<{
     url: string;
+    reqId?: string;
     nonce: number;
   } | null>(null);
   const [filePreviewRequest, setFilePreviewRequest] = useState<{
@@ -408,6 +409,12 @@ export function App() {
 
     const unsubRuntime = api.onRuntimeChange((info) => {
       setRuntime(info);
+    });
+
+    // 监听 Pi 内置浏览器扩展发起的打开页面指令：自动展开右侧「内置浏览器」并导航
+    const unsubBrowserNav = api.onBrowserNavigateRequest?.(({ reqId, url }) => {
+      setRightPanel('browser');
+      setBrowserNavRequest({ url, reqId, nonce: Date.now() });
     });
 
     const unsubEvent = api.onEvent((event) => {
@@ -730,6 +737,7 @@ export function App() {
     return () => {
       unsubEvent();
       unsubRuntime();
+      unsubBrowserNav?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

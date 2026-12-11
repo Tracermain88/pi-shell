@@ -151,4 +151,34 @@ contextBridge.exposeInMainWorld('piShell', {
 
   openFileExternal: (filePath: string) =>
     ipcRenderer.invoke('pi:open-file-external', filePath),
+
+  // --- 新增：Pi 扩展直连控制客户端右侧内置浏览器 ---
+  reportBrowserWebContentsId: (wcId: number) => {
+    ipcRenderer.send('pi:browser-wc-id', wcId);
+  },
+
+  reportBrowserLoadDone: (payload: {
+    reqId: string;
+    ok: boolean;
+    url: string;
+    title: string;
+    error?: string;
+  }) => {
+    ipcRenderer.send('pi:browser-nav-done', payload);
+  },
+
+  onBrowserNavigateRequest: (
+    listener: (payload: { reqId: string; url: string }) => void
+  ) => {
+    const handler = (
+      _e: Electron.IpcRendererEvent,
+      payload: { reqId: string; url: string }
+    ) => {
+      listener(payload);
+    };
+    ipcRenderer.on('pi:browser-navigate', handler);
+    return () => {
+      ipcRenderer.removeListener('pi:browser-navigate', handler);
+    };
+  },
 });

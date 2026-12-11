@@ -803,6 +803,39 @@ export function buildExecutionTrace(params: {
             toolCallId: tc.id,
             timestamp: msg.timestamp,
           };
+        } else if (name.startsWith('builtin_browser_')) {
+          // 4e-2. Pi Shell 客户端右侧内置浏览器原生工具
+          extensionCount += 1;
+          let summary = '操作右侧内置浏览器';
+          if (name === 'builtin_browser_open') {
+            const target =
+              (typeof args.filePath === 'string' && getBaseName(args.filePath)) ||
+              (typeof args.url === 'string' && args.url) ||
+              '页面';
+            summary = `在右侧内置浏览器打开 ${target}`;
+          } else if (name === 'builtin_browser_eval') {
+            summary = '在内置浏览器执行脚本';
+          } else if (name === 'builtin_browser_screenshot') {
+            summary = '截取内置浏览器画面';
+          } else if (name === 'builtin_browser_console') {
+            summary = '读取内置浏览器控制台';
+          }
+          step = {
+            id: tc.id || `tc-${origIndex}-${flatSteps.length}`,
+            stepNo: flatSteps.length + 1,
+            category: 'extension',
+            originTag: '内置浏览器',
+            actionBadge: '内置浏览器',
+            sourceLabel: `Pi Shell · ${name}`,
+            summary,
+            status,
+            durationMs: live?.durationMs,
+            repeatCount: 1,
+            errorSnippet,
+            messageIndex: origIndex,
+            toolCallId: tc.id,
+            timestamp: msg.timestamp,
+          };
         } else {
           // 4f. 自定义扩展工具
           extensionCount += 1;

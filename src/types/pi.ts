@@ -614,6 +614,20 @@ export interface PiShellApi {
   revealFileInExplorer: (filePath: string) => Promise<{ success: boolean; error?: string }>;
   /** 使用系统默认应用程序打开指定本地文件 */
   openFileExternal: (filePath: string) => Promise<{ success: boolean; error?: string }>;
+  /** 上报右侧内置浏览器 <webview> 的 webContentsId 供主进程直连执行 JS 与截图 */
+  reportBrowserWebContentsId?: (wcId: number) => void;
+  /** 通知主进程某次由 Pi 发起的内置浏览器导航已加载完成 */
+  reportBrowserLoadDone?: (payload: {
+    reqId: string;
+    ok: boolean;
+    url: string;
+    title: string;
+    error?: string;
+  }) => void;
+  /** 订阅由 Pi 扩展发起的内置浏览器自动展开与跳转请求 */
+  onBrowserNavigateRequest?: (
+    listener: (payload: { reqId: string; url: string }) => void
+  ) => () => void;
 }
 
 /** 右侧文件预览抽屉加载结果 */

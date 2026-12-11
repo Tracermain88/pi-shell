@@ -32,6 +32,7 @@ interface ElectronWebViewElement extends HTMLElement {
   stop: () => void;
   getURL: () => string;
   getTitle: () => string;
+  getWebContentsId: () => number;
   loadURL: (url: string) => Promise<void> | void;
 }
 
@@ -40,8 +41,8 @@ export interface BrowserDrawerProps {
   isOpen: boolean;
   /** 右侧面板宽度（像素，支持左右拖拽调宽） */
   width?: number;
-  /** 外部请求打开的网址（每次 nonce 递增时立即导航） */
-  requestedNavigation: { url: string; nonce: number } | null;
+  /** 外部（或 Pi 内置浏览器扩展）请求打开的网址，每次 nonce 递增时立即导航 */
+  requestedNavigation: { url: string; reqId?: string; nonce: number } | null;
   /** 当前是否正处于拖拽边界调宽过程中（为 true 时盖上透明防穿透层确保丝滑拖动） */
   isResizing?: boolean;
   /** 收起浏览器面板 */
@@ -96,7 +97,19 @@ export const BrowserDrawer: React.FC<BrowserDrawerProps> = ({
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const webviewRef = useRef<ElectronWebViewElement | null>(null);
+  const initialWebviewSrcRef = useRef<string>('');
+  const currentUrlRef = useRef<string>('');
   const pendingUrlRef = useRef<string | null>(null);
+  const pendingReqIdRef = useRef<string | null>(null);
+  const webviewReadyRef = useRef<boolean>(false);
+
+  currentUrlRef.current = currentUrl;
+  const hasWebview = Boolean(currentUrl);
+  if (hasWebview && !initialWebviewSrcRef.current) {
+    initialWebviewSrcRef.current = currentUrl;
+  } else if (!hasWebview) {
+    initialWebviewSrcRef.current = '';
+  }
 
   useEffect(() => {
     if (isOpen && !hasBeenOpened) {
@@ -104,40 +117,83 @@ export const BrowserDrawer: React.FC<BrowserDrawerProps> = ({
     }
   }, [isOpen, hasBeenOpened]);
 
-  /** 导航到指定网址 */
+  /** 导航到指定网址（若已在该地址则强制刷新以呈现最新修改的本地 HTML） */
   const navigateTo = useCallback(
-    (rawUrl: string) => {
+    (rawUrl: string, reqId?: string) => {
       const normalized = normalizeBrowserInput(rawUrl);
       if (!normalized) return;
       setLoadError(null);
       setUrlInput(normalized);
-      setCurrentUrl(normalized);
+      if (reqId) {
+        pendingReqIdRef.current = reqId;
+      }
 
-      if (isElectron && webviewRef.current) {
+      if (isElectron && webviewRef.current && webviewReadyRef.current) {
         try {
-          void webviewRef.current.loadURL(normalized);
+          const cur = webviewRef.current.getURL?.() || '';
+          if (cur === normalized) {
+            webviewRef.current.reload();
+          } else {
+            setCurrentUrl(normalized);
+            void webviewRef.current.loadURL(normalized);
+          }
         } catch {
+          setCurrentUrl(normalized);
           pendingUrlRef.current = normalized;
         }
       } else {
+        setCurrentUrl(normalized);
         pendingUrlRef.current = normalized;
       }
     },
     [isElectron]
   );
 
-  // 响应外部点击链接触发的导航请求
+  // 响应外部点击链接或 Pi 扩展触发的导航请求
   useEffect(() => {
     if (!requestedNavigation?.url) return;
     setHasBeenOpened(true);
-    navigateTo(requestedNavigation.url);
+    navigateTo(requestedNavigation.url, requestedNavigation.reqId);
   }, [requestedNavigation, navigateTo]);
 
-  // 绑定 Electron 原生 <webview> 生命周期事件
+  // 绑定 Electron 原生 <webview> 生命周期事件并向主进程回报 webContentsId 与加载完成态
   useEffect(() => {
-    if (!isElectron || !currentUrl) return;
+    if (!isElectron || !hasWebview) return;
     const wv = webviewRef.current;
     if (!wv) return;
+    webviewReadyRef.current = false;
+
+    const reportWcId = () => {
+      try {
+        const wcId = wv.getWebContentsId?.();
+        if (typeof wcId === 'number' && wcId > 0) {
+          window.piShell?.reportBrowserWebContentsId?.(wcId);
+        }
+      } catch {
+        // 忽略尚未初始化的调用
+      }
+    };
+
+    const resolvePendingReq = (ok: boolean, error?: string) => {
+      const reqId = pendingReqIdRef.current;
+      if (!reqId) return;
+      pendingReqIdRef.current = null;
+      let finalUrl = currentUrlRef.current;
+      let finalTitle = '';
+      try {
+        finalUrl = wv.getURL?.() || currentUrlRef.current;
+        finalTitle = wv.getTitle?.() || '';
+      } catch {
+        // 忽略
+      }
+      window.piShell?.reportBrowserLoadDone?.({
+        reqId,
+        ok,
+        url: finalUrl,
+        title: finalTitle,
+        error,
+      });
+    };
 
     const syncNavFlags = () => {
       try {
@@ -154,7 +210,9 @@ export const BrowserDrawer: React.FC<BrowserDrawerProps> = ({
     };
     const handleStopLoading = () => {
       setIsLoading(false);
+      reportWcId();
       syncNavFlags();
+      resolvePendingReq(true);
     };
     const handleNavigate = (e: Event) => {
       const navUrl = (e as Event & { url?: string }).url;
@@ -177,16 +235,22 @@ export const BrowserDrawer: React.FC<BrowserDrawerProps> = ({
       // -3 (ERR_ABORTED) 属于用户主动中断或重定向，无需报错
       if (errEvt.isMainFrame && errEvt.errorCode !== -3) {
         setIsLoading(false);
-        setLoadError(errEvt.errorDescription || '页面加载失败，可尝试使用外部浏览器打开');
+        const msg = errEvt.errorDescription || '页面加载失败，可尝试使用外部浏览器打开';
+        setLoadError(msg);
+        resolvePendingReq(false, msg);
       }
     };
     const handleDomReady = () => {
+      webviewReadyRef.current = true;
+      reportWcId();
       syncNavFlags();
-      if (pendingUrlRef.current && pendingUrlRef.current !== wv.getURL()) {
+      if (pendingUrlRef.current) {
         const next = pendingUrlRef.current;
         pendingUrlRef.current = null;
         try {
-          void wv.loadURL(next);
+          if (wv.getURL() !== next) {
+            void wv.loadURL(next);
+          }
         } catch {
           // 忽略
         }
@@ -210,7 +274,7 @@ export const BrowserDrawer: React.FC<BrowserDrawerProps> = ({
       wv.removeEventListener('did-fail-load', handleFailLoad);
       wv.removeEventListener('dom-ready', handleDomReady);
     };
-  }, [isElectron, currentUrl]);
+  }, [isElectron, hasWebview]);
 
   // 尚未打开过时完全不渲染，打开过一次后用 hidden 驻留保活页面状态
   if (!hasBeenOpened) return null;
@@ -377,12 +441,12 @@ export const BrowserDrawer: React.FC<BrowserDrawerProps> = ({
             )}
 
             {isElectron ? (
-              /* Electron 原生 Chromium <webview>：无跨域限制，完整支持现代网页与应用 */
+              /* Electron 原生 Chromium <webview>：无跨域限制，完整支持现代网页与本地 file:// HTML */
               React.createElement('webview', {
                 ref: (el: ElectronWebViewElement | null) => {
                   webviewRef.current = el;
                 },
-                src: currentUrl,
+                src: initialWebviewSrcRef.current || currentUrl,
                 partition: 'persist:pishell-browser',
                 allowpopups: 'true',
                 className: 'w-full h-full flex-1 border-0 bg-white',

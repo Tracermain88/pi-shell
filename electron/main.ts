@@ -14,8 +14,10 @@
  */
 import { app, BrowserWindow, dialog, ipcMain } from 'electron';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { PiRpcBridge, resolvePiAgentDir } from './piRpcBridge';
+import { BuiltinBrowserBridge } from './builtinBrowserBridge';
 import { scanNativeSessions } from './sessionScanner';
 import {
   addWorkspace,
@@ -73,12 +75,41 @@ if (fs.existsSync('D:\\aiwork\\dev-env')) {
 
 let mainWindow: BrowserWindow | null = null;
 const bridge = new PiRpcBridge();
+const builtinBrowserBridge = new BuiltinBrowserBridge(
+  () => mainWindow,
+  () => bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir()
+);
 
-/** 决定启动时的默认工作目录（优先打开用户的 D:\aiwork 目录） */
+/** 决定启动时的默认工作目录（兼容所有 Windows 电脑：优先 D:\aiwork，其次用户文档目录/主目录，绝不落到只读 Program Files） */
 function getDefaultWorkspaceDir(): string {
   const preferred = 'D:\\aiwork';
   if (fs.existsSync(preferred)) return preferred;
-  return process.cwd();
+  try {
+    const docs = app.getPath('documents');
+    if (docs && fs.existsSync(docs)) return docs;
+  } catch {
+    // 忽略
+  }
+  return os.homedir() || process.cwd();
+}
+
+/** 首次运行自动补齐 Pi 原生扩展模板（task-steps.ts 与 builtin-browser.ts；若用户已有自定义版本则不覆盖） */
+function ensureBundledExtensions(): void {
+  const names = ['task-steps.ts', 'builtin-browser.ts'];
+  try {
+    const agentDir = resolvePiAgentDir();
+    const extDir = path.join(agentDir, 'extensions');
+    for (const fileName of names) {
+      const targetPath = path.join(extDir, fileName);
+      if (fs.existsSync(targetPath)) continue;
+      const templatePath = path.join(__dirname, '..', 'templates', 'extensions', fileName);
+      if (!fs.existsSync(templatePath)) continue;
+      fs.mkdirSync(extDir, { recursive: true });
+      fs.copyFileSync(templatePath, targetPath);
+    }
+  } catch {
+    // 静默容错，不影响主进程启动
+  }
 }
 
 /**
@@ -437,12 +468,36 @@ function registerIpcHandlers(): void {
     const cwd = bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
     return openFileExternal(filePath, cwd);
   });
+
+  // --- 8. 右侧内置浏览器 <webview> 控制桥握手回调 ---
+  ipcMain.on('pi:browser-wc-id', (_e, wcId: number) => {
+    builtinBrowserBridge.registerWebContentsId(wcId);
+  });
+
+  ipcMain.on(
+    'pi:browser-nav-done',
+    (
+      _e,
+      payload: { reqId: string; ok: boolean; url: string; title: string; error?: string }
+    ) => {
+      builtinBrowserBridge.notifyNavigationDone(payload);
+    }
+  );
 }
 
 // ============================================================================
 // Electron 应用生命周期管理
 // ============================================================================
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
+  ensureBundledExtensions();
+  // 先启动仅监听 127.0.0.1 的内置浏览器控制桥，并将端口与随机密钥写入当前进程环境供 Pi 扩展直连
+  try {
+    const { apiUrl, token } = await builtinBrowserBridge.start();
+    process.env.PI_SHELL_BROWSER_API = apiUrl;
+    process.env.PI_SHELL_BROWSER_TOKEN = token;
+  } catch {
+    // 忽略启动失败，不阻塞主窗口
+  }
   registerIpcHandlers();
   createMainWindow();
 
@@ -459,6 +514,7 @@ app.on('before-quit', async (event) => {
   event.preventDefault();
   isQuitting = true;
   await bridge.stop();
+  await builtinBrowserBridge.stop();
   app.quit();
 });
 
