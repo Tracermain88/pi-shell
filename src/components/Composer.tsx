@@ -32,12 +32,15 @@ import {
 } from 'lucide-react';
 import type {
   ComposerAttachment,
+  PiAgentMessage,
   PiImageContent,
   PiModel,
   PiSessionStats,
   PiSlashCommand,
   PiThinkingLevel,
+  TurnPerformanceMetrics,
 } from '../types/pi';
+import { ContextTelemetryPopover } from './ContextTelemetryPopover';
 
 export interface ComposerProps {
   /** 布局姿态：空会话居中 ('centered') 或 对话中沉底 ('bottom') */
@@ -61,6 +64,10 @@ export interface ComposerProps {
   thinkingLevels: PiThinkingLevel[];
   /** 会话 Token 与上下文窗口统计 */
   sessionStats: PiSessionStats | null;
+  /** 实时计算的输出速度与缓存命中率 */
+  perfMetrics: TurnPerformanceMetrics;
+  /** 当前会话消息（供遥测浮卡展示上下文构成） */
+  messages: PiAgentMessage[];
   /** 原生斜杠命令与 Skills 列表 */
   commands: PiSlashCommand[];
   /** 运行中待执行队列 */
@@ -80,7 +87,28 @@ export interface ComposerProps {
   onSelectThinking: (level: PiThinkingLevel) => void;
   onCompact: () => void;
   onOpenModelSettings: () => void;
+  /** 执行桌面壳子映射到原生 RPC 的高频内置斜杠命令（/new /compact /name /tree /clone /export /copy /settings） */
+  onRunBuiltinSlash?: (cmdName: string, argText: string) => void;
 }
+
+/**
+ * 对应 Pi 官方 docs/slash-commands.md 的 8 个高频原生客户端快捷命令
+ * （Pi 在 RPC 模式下 get_commands 仅返回扩展/Skills，此处把官方高频控制指令无缝补全到 / 菜单）
+ */
+const BUILTIN_RPC_SLASH_COMMANDS: PiSlashCommand[] = [
+  { name: 'new', description: '开始一段全新对话', source: 'builtin' },
+  { name: 'compact', description: '压缩当前上下文，可后接压缩重点', source: 'builtin' },
+  { name: 'name', description: '重命名当前会话（如 /name 重构登录）', source: 'builtin' },
+  { name: 'tree', description: '展开或收起原生会话分支树', source: 'builtin' },
+  { name: 'clone', description: '克隆当前活跃分支为新会话', source: 'builtin' },
+  { name: 'export', description: '导出当前会话为 HTML 文件', source: 'builtin' },
+  { name: 'copy', description: '复制最后一条 AI 回复内容', source: 'builtin' },
+  { name: 'settings', description: '打开模型账号与软件更新设置', source: 'builtin' },
+];
+
+const BUILTIN_SLASH_NAME_SET = new Set(BUILTIN_RPC_SLASH_COMMANDS.map((c) => c.name));
+/** 无需额外参数、点选即可直接触发执行的快捷斜杠命令 */
+const INSTANT_BUILTIN_SLASH_SET = new Set(['new', 'tree', 'clone', 'export', 'copy', 'settings']);
 
 /** 浏览器纯视觉预览态下的工作区示例文件列表，确保 @ 搜索在无 Electron 时同样可用 */
 const PREVIEW_WORKSPACE_FILES: string[] = [
@@ -238,6 +266,8 @@ export const Composer: React.FC<ComposerProps> = ({
   thinkingLevel,
   thinkingLevels,
   sessionStats,
+  perfMetrics,
+  messages,
   commands,
   steeringQueue,
   followUpQueue,
@@ -253,6 +283,7 @@ export const Composer: React.FC<ComposerProps> = ({
   onSelectThinking,
   onCompact,
   onOpenModelSettings,
+  onRunBuiltinSlash,
 }) => {
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [isDragging, setIsDragging] = useState(false);
@@ -315,14 +346,46 @@ export const Composer: React.FC<ComposerProps> = ({
     el.style.height = `${nextHeight}px`;
   }, [value, variant]);
 
-  // ========== A. `/` 斜杠命令匹配 ==========
+  // ========== A. `/` 斜杠命令匹配（合并 Pi get_commands 扩展/Skills + 8 个官方高频原生控制命令） ==========
+  const allSlashCommands = useMemo(() => {
+    const merged: PiSlashCommand[] = [];
+    const seen = new Set<string>();
+    // 优先展示 Pi 原生扩展与 Skills 命令（如 /mcp、/llama、/skill:xxx）
+    for (const c of commands) {
+      const cleanName = c.name.replace(/^\/+/, '');
+      if (!seen.has(cleanName)) {
+        seen.add(cleanName);
+        merged.push({ ...c, name: cleanName });
+      }
+    }
+    // 补充 Pi 官方 docs/slash-commands.md 中高频且直接对应 RPC 的快捷命令
+    for (const b of BUILTIN_RPC_SLASH_COMMANDS) {
+      if (!seen.has(b.name)) {
+        seen.add(b.name);
+        merged.push(b);
+      }
+    }
+    return merged;
+  }, [commands]);
+
   const slashMatches = useMemo(() => {
     if (!value.startsWith('/') || value.includes('\n') || value.includes(' ')) {
       return [];
     }
     const query = value.slice(1).toLowerCase();
-    return commands.filter((c) => c.name.toLowerCase().includes(query)).slice(0, 8);
-  }, [value, commands]);
+    return allSlashCommands.filter((c) => c.name.toLowerCase().includes(query)).slice(0, 10);
+  }, [value, allSlashCommands]);
+
+  /** 点击或键盘确认一条斜杠命令候选 */
+  const handleSelectSlashCommand = (cmd: PiSlashCommand) => {
+    if (cmd.source === 'builtin' && INSTANT_BUILTIN_SLASH_SET.has(cmd.name) && onRunBuiltinSlash) {
+      onChange('');
+      onRunBuiltinSlash(cmd.name, '');
+      return;
+    }
+    onChange(`/${cmd.name} `);
+    requestAnimationFrame(() => textareaRef.current?.focus());
+  };
 
   // ========== B. `@` 工作区文件检索 ==========
   const activeAtToken = useMemo(() => {
@@ -554,6 +617,18 @@ export const Composer: React.FC<ComposerProps> = ({
     const rawText = value.trim();
     if (!rawText && attachments.length === 0) return;
 
+    // 拦截并执行 8 个客户端内置快捷斜杠命令（映射到原生 Pi RPC 指令，绝不把 /new 当聊天发给模型）
+    if (rawText.startsWith('/') && attachments.length === 0 && onRunBuiltinSlash) {
+      const match = /^\/([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/.exec(rawText);
+      if (match && BUILTIN_SLASH_NAME_SET.has(match[1].toLowerCase())) {
+        const cmdName = match[1].toLowerCase();
+        const argText = (match[2] || '').trim();
+        onChange('');
+        onRunBuiltinSlash(cmdName, argText);
+        return;
+      }
+    }
+
     const piImages: PiImageContent[] = attachments
       .filter((a) => a.kind === 'image' && Boolean(a.base64Data))
       .map((a) => ({
@@ -625,8 +700,17 @@ export const Composer: React.FC<ComposerProps> = ({
       if (e.key === 'Tab') {
         e.preventDefault();
         const cmd = slashMatches[activeMenuIdx] || slashMatches[0];
-        if (cmd) onChange(`/${cmd.name} `);
+        if (cmd) handleSelectSlashCommand(cmd);
         return;
+      }
+      if (e.key === 'Enter' && !e.shiftKey) {
+        const exact = slashMatches.find((c) => `/${c.name}` === value.trim());
+        const target = exact || slashMatches[activeMenuIdx];
+        if (target && target.source === 'builtin' && INSTANT_BUILTIN_SLASH_SET.has(target.name)) {
+          e.preventDefault();
+          handleSelectSlashCommand(target);
+          return;
+        }
       }
     }
 
@@ -650,12 +734,6 @@ export const Composer: React.FC<ComposerProps> = ({
     }
     return '';
   }, [activeModel, models]);
-
-  const contextPercent = useMemo(() => {
-    const raw = sessionStats?.contextUsage?.percent;
-    if (typeof raw !== 'number' || Number.isNaN(raw)) return 0;
-    return Math.min(Math.max(Math.round(raw), 0), 100);
-  }, [sessionStats]);
 
   const effectiveThinkingLevels: PiThinkingLevel[] =
     thinkingLevels.length > 0 ? thinkingLevels : ['off'];
@@ -785,22 +863,33 @@ export const Composer: React.FC<ComposerProps> = ({
             </span>
             <span className="font-mono text-[10px] text-zinc-400">Tab 补全</span>
           </div>
-          <div className="max-h-52 overflow-y-auto py-1">
+          <div className="max-h-60 overflow-y-auto py-1">
             {slashMatches.map((cmd, idx) => (
               <button
                 key={cmd.name}
                 type="button"
                 onMouseEnter={() => setActiveMenuIdx(idx)}
-                onClick={() => onChange(`/${cmd.name} `)}
+                onClick={() => handleSelectSlashCommand(cmd)}
                 className={`w-full px-3 py-1.5 text-left flex items-center justify-between gap-3 transition-colors cursor-pointer ${
                   idx === activeMenuIdx ? 'bg-zinc-100 text-zinc-900' : 'hover:bg-zinc-50'
                 }`}
               >
-                <span className="font-mono text-[12px] font-medium text-zinc-900">
-                  /{cmd.name}
-                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="font-mono text-[12px] font-medium text-zinc-900">
+                    /{cmd.name}
+                  </span>
+                  <span
+                    className={`px-1.5 py-0.2 rounded text-[10px] ${
+                      cmd.source === 'builtin'
+                        ? 'bg-zinc-100 text-zinc-500'
+                        : 'bg-blue-50 text-blue-600'
+                    }`}
+                  >
+                    {cmd.source === 'builtin' ? '快捷' : cmd.source === 'skill' ? 'Skill' : '扩展'}
+                  </span>
+                </div>
                 <span className="text-[11.5px] text-zinc-400 truncate">
-                  {cmd.description || cmd.source || ''}
+                  {cmd.description || ''}
                 </span>
               </button>
             ))}
@@ -1085,26 +1174,18 @@ export const Composer: React.FC<ComposerProps> = ({
             </div>
           </div>
 
-          {/* 右侧一组：按需显示的上下文百分比微标 + 32x32 圆形发送/运行控制按钮 */}
-          <div className="flex items-center gap-1.5 shrink-0">
-            {/* 1. 上下文百分比微标（仅在 contextPercent > 0 或正在压缩时展示，空会话 0% 完全隐藏） */}
-            {(contextPercent > 0 || isCompacting) && (
-              <button
-                type="button"
-                disabled={!connected || isCompacting}
-                onClick={onCompact}
-                className={`h-6 px-1.5 rounded-md font-mono text-[11px] tabular-nums transition-colors cursor-pointer ${
-                  contextPercent >= 85
-                    ? 'text-rose-600 hover:bg-rose-50'
-                    : contextPercent >= 65
-                      ? 'text-amber-600 hover:bg-amber-50'
-                      : 'text-zinc-400 hover:text-zinc-700 hover:bg-zinc-200/60'
-                }`}
-                title={`上下文已用 ${contextPercent}%（累计 ${sessionStats?.tokens.total ?? 0} tokens）\n点击执行 /compact 压缩上下文`}
-              >
-                {isCompacting ? '压缩中…' : `${contextPercent}%`}
-              </button>
-            )}
+          {/* 右侧一组：速度/缓存命中/上下文遥测微标 + 32x32 圆形发送/运行控制按钮 */}
+          <div className="flex items-center gap-2 shrink-0">
+            {/* 1. 上下文余量、生成速率与缓存命中率遥测微标（点击弹出详情浮卡） */}
+            <ContextTelemetryPopover
+              popoverPositionClass={microDropdownPositionClass}
+              connected={connected}
+              isCompacting={isCompacting}
+              sessionStats={sessionStats}
+              perfMetrics={perfMetrics}
+              messages={messages}
+              onCompact={onCompact}
+            />
 
             {/* 2. 发送 / 运行中控制按钮 */}
             {isStreaming ? (

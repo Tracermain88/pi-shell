@@ -261,6 +261,27 @@ export interface NativeSessionSummary {
   updatedAt: number;
   /** 粗略条目数 */
   entryCount: number;
+  /** 是否已被用户在客户端归档（仅隐藏到归档折叠区，不破坏原始 .jsonl 文件） */
+  archived?: boolean;
+}
+
+/** 单轮 AI 回复的实时性能遥测指标（用于计算 tok/s 速度与缓存命中率） */
+export interface TurnPerformanceMetrics {
+  /** 最近一轮或当前正在生成的输出速率（tokens / 秒） */
+  tokensPerSecond: number | null;
+  /** 最近一轮首字延迟（毫秒） */
+  ttftMs: number | null;
+  /** 最近一轮生成总耗时（毫秒） */
+  elapsedMs: number | null;
+  /** 本轮或会话级 Prompt 缓存命中率（0~100，若无缓存数据则为 null） */
+  cacheHitRate: number | null;
+  /** 最近一轮单次明细 */
+  lastTurnTokens?: {
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+  };
 }
 
 /** Pi 原生 Extension UI 请求（来自 extension_ui_request） */
@@ -553,6 +574,21 @@ export interface PiShellApi {
   listWorkspaceFiles: (query?: string) => Promise<string[]>;
   /** Electron 32+ WebUtils 辅助方法：从拖拽的浏览器 File 对象提取本地磁盘真实路径（可选） */
   getPathForFile?: (file: File) => string;
+
+  // -------------------- 多工作区管理与会话删除/归档 --------------------
+  /** 读取已保存的多工作区目录列表 */
+  getWorkspaces: () => Promise<string[]>;
+  /** 新增一个工作区目录到收藏列表（返回更新后的完整列表） */
+  addWorkspace: (dirPath: string) => Promise<string[]>;
+  /** 从多工作区列表中移除指定目录（不删除硬盘文件，返回更新后的完整列表） */
+  removeWorkspace: (dirPath: string) => Promise<string[]>;
+  /** 归档或取消归档指定原生会话（写入轻量壳子元数据，不修改原始 .jsonl 文件） */
+  setSessionArchived: (sessionId: string, archived: boolean) => Promise<{ success: boolean }>;
+  /** 删除指定原生会话文件（优先移入 Windows 回收站防误删） */
+  deleteNativeSession: (
+    filePath: string,
+    sessionId: string
+  ) => Promise<{ success: boolean; error?: string }>;
 }
 
 declare global {

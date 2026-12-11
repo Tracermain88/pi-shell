@@ -18,21 +18,27 @@ import path from 'path';
 import { PiRpcBridge, resolvePiAgentDir } from './piRpcBridge';
 import { scanNativeSessions } from './sessionScanner';
 import {
+  addWorkspace,
   checkPiUpdate,
   checkShellUpdate,
   createDesktopShortcut,
+  deleteNativeSession,
+  getArchivedSessionIdSet,
   getProviderStatuses,
+  getWorkspaces,
   listWorkspaceFiles,
   loginProviderOAuth,
   openPathInExplorer,
   pickAttachments,
   readDroppedFilePaths,
   removeProviderAuth,
+  removeWorkspace,
   runPiUpdate,
   runShellUpdate,
   saveLocalProviderEndpoint,
   saveProviderApiKey,
   saveShellRepoConfig,
+  setSessionArchived,
 } from './updaterAndAuth';
 
 // 设置 Windows 原生 AppUserModelID，确保任务栏与桌面快捷方式正确绑定专属 π 图标
@@ -162,6 +168,7 @@ function registerIpcHandlers(): void {
   // --- 1. 核心 Pi RPC 进程桥与会话控制 ---
   ipcMain.handle('pi:start-bridge', async (_e, cwd?: string, sessionPath?: string) => {
     const dir = cwd || getDefaultWorkspaceDir();
+    addWorkspace(dir, dir);
     return bridge.start(dir, sessionPath);
   });
 
@@ -184,7 +191,7 @@ function registerIpcHandlers(): void {
   );
 
   ipcMain.handle('pi:list-sessions', async (_e, filterCwd?: string) => {
-    return scanNativeSessions(resolvePiAgentDir(), filterCwd);
+    return scanNativeSessions(resolvePiAgentDir(), filterCwd, getArchivedSessionIdSet());
   });
 
   ipcMain.handle('pi:pick-folder', async () => {
@@ -318,6 +325,27 @@ function registerIpcHandlers(): void {
   ipcMain.handle('pi:list-workspace-files', async (_e, query?: string) => {
     const cwd = bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
     return listWorkspaceFiles(query, cwd);
+  });
+
+  // --- 5. 多工作区管理与原生会话删除 / 归档 ---
+  ipcMain.handle('pi:get-workspaces', async () => {
+    return getWorkspaces(bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir());
+  });
+
+  ipcMain.handle('pi:add-workspace', async (_e, dirPath: string) => {
+    return addWorkspace(dirPath, bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir());
+  });
+
+  ipcMain.handle('pi:remove-workspace', async (_e, dirPath: string) => {
+    return removeWorkspace(dirPath, bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir());
+  });
+
+  ipcMain.handle('pi:set-session-archived', async (_e, sessionId: string, archived: boolean) => {
+    return setSessionArchived(sessionId, archived);
+  });
+
+  ipcMain.handle('pi:delete-native-session', async (_e, filePath: string, sessionId: string) => {
+    return deleteNativeSession(filePath, sessionId);
   });
 }
 

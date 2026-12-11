@@ -1,44 +1,60 @@
 /**
  * ============================================================
  * 【模块说明】Antigravity 2.0 风格左侧导航栏（src/components/SessionSidebar.tsx）
- * 【设计规范】
- *   1. 通顶式 248px 极淡暖冷灰侧边栏（#F8F9FA），细微分割线（#ECECEE）。
- *   2. 顶部 40px（h-10）区域具备 .app-drag 原生窗口拖拽能力，仅放置精致小号 π 标识与“Pi Shell”字样。
- *   3. 主操作区采用轻盈单行“+ 新建对话”按钮与清爽的工作区文件夹选择器。
- *   4. 历史会话列表采用无边框纯净单行条目，悬停时右侧浮现极轻的“重命名”与“克隆”小图标；
- *      空列表仅保留极淡的一行“暂无历史对话”。
- *   5. 底部仅保留干净利落的一行“设置”按钮（未配置模型或有更新时亮起极小圆点，无冗余说明文字）。
+ * 【核心升级】
+ *   1. 多工作区下拉切换面板：支持保存多个常用项目目录、一键切换、添加新目录与移出收藏。
+ *   2. 会话删除与归档管理：
+ *      - 每条会话悬停显示极简 `···` 菜单（重命名 / 克隆分支 / 归档 / 删除移入回收站），避免按钮堆砌；
+ *      - 已归档会话自动收纳至底部极轻的 `▸ 已归档 (N)` 折叠区（不改动原始 .jsonl，随时可恢复或继续打开）。
+ *   3. 保持 Antigravity 极简通顶美学与纯净单行底部「设置」入口。
  * ============================================================
  */
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Archive,
+  ArchiveRestore,
   Check,
   ChevronDown,
+  ChevronRight,
   CopyPlus,
   Folder,
+  FolderPlus,
+  MoreHorizontal,
   Pencil,
   Plus,
   Settings,
+  Trash2,
   X,
 } from 'lucide-react';
 import type { BridgeRuntimeInfo, NativeSessionSummary } from '../types/pi';
 
 export interface SessionSidebarProps {
   runtime: BridgeRuntimeInfo;
+  /** 用户保存的多个工作区目录 */
+  workspaces: string[];
   sessions: NativeSessionSummary[];
   activeSessionId?: string;
-  /** 是否在底部“设置”按钮右侧亮起提示小圆点（如尚未配置可用模型或检测到软件更新） */
+  /** 是否在底部“设置”按钮右侧亮起提示小圆点 */
   showSettingsDot: boolean;
   /** 是否收起隐藏侧边栏 */
   collapsed: boolean;
   /** 是否展示所有工作区的历史会话 */
   showAllWorkspaces: boolean;
   onToggleShowAll: (all: boolean) => void;
-  onPickWorkspace: () => void;
+  /** 切换到列表中已有的工作区 */
+  onSelectWorkspace: (dirPath: string) => void;
+  /** 弹出系统选择框添加并切换到新工作区 */
+  onAddWorkspace: () => void;
+  /** 从多工作区收藏中移除目录（不删除本地文件夹） */
+  onRemoveWorkspace: (dirPath: string) => void;
   onNewSession: () => void;
   onSelectSession: (session: NativeSessionSummary) => void;
   onCloneSession: (targetSession?: NativeSessionSummary) => void;
   onRenameSession: (name: string, targetSession?: NativeSessionSummary) => void;
+  /** 归档或恢复会话 */
+  onArchiveSession: (session: NativeSessionSummary, archived: boolean) => void;
+  /** 删除会话（移入回收站） */
+  onDeleteSession: (session: NativeSessionSummary) => void;
   onOpenSettings: (tab?: 'providers' | 'updater' | 'about') => void;
 }
 
@@ -53,29 +69,82 @@ function formatShortWorkspace(fullPath: string): string {
 
 export const SessionSidebar: React.FC<SessionSidebarProps> = ({
   runtime,
+  workspaces,
   sessions,
   activeSessionId,
   showSettingsDot,
   collapsed,
   showAllWorkspaces,
   onToggleShowAll,
-  onPickWorkspace,
+  onSelectWorkspace,
+  onAddWorkspace,
+  onRemoveWorkspace,
   onNewSession,
   onSelectSession,
   onCloneSession,
   onRenameSession,
+  onArchiveSession,
+  onDeleteSession,
   onOpenSettings,
 }) => {
-  // 当前正在行内重命名的会话 ID 与草稿文字
+  // 行内重命名状态
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState<string>('');
+
+  // 多工作区下拉开关
+  const [isWorkspaceMenuOpen, setIsWorkspaceMenuOpen] = useState<boolean>(false);
+  const workspaceMenuRef = useRef<HTMLDivElement | null>(null);
+
+  // 当前展开“更多操作 (`···`)”菜单的会话 ID
+  const [openMenuSessionId, setOpenMenuSessionId] = useState<string | null>(null);
+  const sessionListRef = useRef<HTMLDivElement | null>(null);
+
+  // 是否展开底部“已归档”会话折叠区
+  const [showArchivedGroup, setShowArchivedGroup] = useState<boolean>(false);
+
+  // 将会话拆分为“活跃会话”与“已归档会话”
+  const { activeSessions, archivedSessions } = useMemo(() => {
+    const active: NativeSessionSummary[] = [];
+    const archived: NativeSessionSummary[] = [];
+    for (const s of sessions) {
+      if (s.archived) {
+        archived.push(s);
+      } else {
+        active.push(s);
+      }
+    }
+    return { activeSessions: active, archivedSessions: archived };
+  }, [sessions]);
+
+  // 点击外部自动收起工作区下拉与会话操作菜单
+  useEffect(() => {
+    if (!isWorkspaceMenuOpen && !openMenuSessionId) return;
+    const handleOutside = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (
+        isWorkspaceMenuOpen &&
+        workspaceMenuRef.current &&
+        !workspaceMenuRef.current.contains(target)
+      ) {
+        setIsWorkspaceMenuOpen(false);
+      }
+      if (openMenuSessionId) {
+        const el = e.target as HTMLElement | null;
+        if (!el?.closest('[data-session-menu-root="true"]')) {
+          setOpenMenuSessionId(null);
+        }
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [isWorkspaceMenuOpen, openMenuSessionId]);
 
   if (collapsed) {
     return null;
   }
 
-  const startRowRename = (e: React.MouseEvent, item: NativeSessionSummary) => {
-    e.stopPropagation();
+  const startRowRename = (item: NativeSessionSummary) => {
+    setOpenMenuSessionId(null);
     setRenamingId(item.sessionId);
     setRenameDraft(item.title || '');
   };
@@ -88,14 +157,165 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
     setRenamingId(null);
   };
 
-  const handleRowClone = (e: React.MouseEvent, item: NativeSessionSummary) => {
-    e.stopPropagation();
-    onCloneSession(item);
+  /** 渲染单条无框极简会话项（供活跃区与归档区复用） */
+  const renderSessionRow = (item: NativeSessionSummary) => {
+    const isActive = item.sessionId === activeSessionId;
+    const isEditingThis = renamingId === item.sessionId;
+    const isMenuOpen = openMenuSessionId === item.sessionId;
+
+    if (isEditingThis) {
+      return (
+        <div
+          key={item.filePath}
+          className="h-8 px-2 rounded-lg bg-white border border-zinc-300 flex items-center gap-1"
+        >
+          <input
+            type="text"
+            value={renameDraft}
+            autoFocus
+            onChange={(e) => setRenameDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') commitRowRename(item);
+              if (e.key === 'Escape') setRenamingId(null);
+            }}
+            className="flex-1 min-w-0 text-[12px] text-zinc-900 bg-transparent focus:outline-none"
+          />
+          <button
+            type="button"
+            onClick={() => commitRowRename(item)}
+            className="p-0.5 rounded text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 cursor-pointer"
+            title="确认"
+          >
+            <Check className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setRenamingId(null)}
+            className="p-0.5 rounded text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 cursor-pointer"
+            title="取消"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      );
+    }
+
+    return (
+      <div
+        key={item.filePath}
+        data-session-menu-root="true"
+        className="relative"
+      >
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => onSelectSession(item)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              onSelectSession(item);
+            }
+          }}
+          title={item.title}
+          className={`group w-full h-8 px-2.5 rounded-lg flex items-center justify-between gap-1.5 text-[12.5px] transition-colors cursor-pointer ${
+            isActive
+              ? 'bg-zinc-200/65 text-zinc-900 font-medium'
+              : item.archived
+                ? 'text-zinc-400 hover:bg-zinc-200/35 hover:text-zinc-700'
+                : 'text-zinc-600 hover:bg-zinc-200/35 hover:text-zinc-900'
+          }`}
+        >
+          <span className="truncate flex-1 text-left">{item.title || '新对话'}</span>
+
+          {/* 悬停或菜单展开时显示的极简 ··· 触发图标 */}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              setOpenMenuSessionId((cur) => (cur === item.sessionId ? null : item.sessionId));
+            }}
+            className={`p-1 rounded text-zinc-400 hover:text-zinc-800 hover:bg-zinc-300/50 transition-opacity cursor-pointer shrink-0 ${
+              isMenuOpen ? 'opacity-100 bg-zinc-300/50 text-zinc-800' : 'opacity-0 group-hover:opacity-100'
+            }`}
+            title="更多操作"
+          >
+            <MoreHorizontal className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        {/* 悬浮操作菜单：重命名 / 克隆分支 / 归档(或恢复) / 删除 */}
+        {isMenuOpen && (
+          <div className="pi-popover-enter absolute right-1 top-full mt-1 w-36 rounded-xl bg-white border border-zinc-200/90 shadow-lg py-1 z-40">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                startRowRename(item);
+              }}
+              className="w-full px-3 py-1.5 text-left text-[12px] text-zinc-700 hover:bg-zinc-50 hover:text-zinc-900 flex items-center gap-2 cursor-pointer"
+            >
+              <Pencil className="w-3.5 h-3.5 text-zinc-400" />
+              <span>重命名</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setOpenMenuSessionId(null);
+                onCloneSession(item);
+              }}
+              className="w-full px-3 py-1.5 text-left text-[12px] text-zinc-700 hover:bg-zinc-50 hover:text-zinc-900 flex items-center gap-2 cursor-pointer"
+            >
+              <CopyPlus className="w-3.5 h-3.5 text-zinc-400" />
+              <span>克隆分支</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setOpenMenuSessionId(null);
+                onArchiveSession(item, !item.archived);
+              }}
+              className="w-full px-3 py-1.5 text-left text-[12px] text-zinc-700 hover:bg-zinc-50 hover:text-zinc-900 flex items-center gap-2 cursor-pointer"
+            >
+              {item.archived ? (
+                <>
+                  <ArchiveRestore className="w-3.5 h-3.5 text-zinc-400" />
+                  <span>取消归档</span>
+                </>
+              ) : (
+                <>
+                  <Archive className="w-3.5 h-3.5 text-zinc-400" />
+                  <span>归档会话</span>
+                </>
+              )}
+            </button>
+
+            <div className="my-1 border-t border-zinc-100" />
+
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setOpenMenuSessionId(null);
+                onDeleteSession(item);
+              }}
+              className="w-full px-3 py-1.5 text-left text-[12px] text-red-600 hover:bg-red-50 flex items-center gap-2 cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>删除会话</span>
+            </button>
+          </div>
+        )}
+      </div>
+    );
   };
 
   return (
     <aside className="w-[248px] shrink-0 h-full bg-[#F8F9FA] border-r border-[#ECECEE] flex flex-col select-none">
-      {/* 1. 通顶 40px 拖拽品牌栏：精致小号 π + Pi Shell 纯净字样 */}
+      {/* 1. 通顶 40px 拖拽品牌栏 */}
       <div className="app-drag h-10 shrink-0 px-3.5 flex items-center">
         <div className="flex items-center gap-2">
           <div className="w-5 h-5 rounded-md bg-[#18181B] text-white flex items-center justify-center font-mono text-[11px] font-semibold">
@@ -107,7 +327,7 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
         </div>
       </div>
 
-      {/* 2. 主操作区：轻盈的“+ 新建对话”按钮 + 清爽单行工作区选择器 */}
+      {/* 2. 主操作区：新建对话 + 多工作区下拉切换器 */}
       <div className="px-3 pt-1 pb-2 space-y-1.5">
         <button
           type="button"
@@ -118,21 +338,99 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
           <span>新建对话</span>
         </button>
 
-        <button
-          type="button"
-          onClick={onPickWorkspace}
-          className="w-full h-7 px-2 rounded-md text-zinc-600 hover:bg-[#F1F2F4] hover:text-zinc-900 text-[12px] flex items-center gap-2 transition-colors cursor-pointer"
-          title={`当前工作区：${runtime.cwd}\n点击切换工作区文件夹`}
-        >
-          <Folder className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-          <span className="truncate flex-1 text-left font-mono text-[11.5px]">
-            {formatShortWorkspace(runtime.cwd)}
-          </span>
-          <ChevronDown className="w-3 h-3 text-zinc-400 shrink-0" />
-        </button>
+        {/* 多工作区选择器与下拉浮层 */}
+        <div ref={workspaceMenuRef} className="relative">
+          <button
+            type="button"
+            onClick={() => setIsWorkspaceMenuOpen((v) => !v)}
+            className={`w-full h-7 px-2 rounded-md text-[12px] flex items-center gap-2 transition-colors cursor-pointer ${
+              isWorkspaceMenuOpen
+                ? 'bg-[#ECEEF0] text-zinc-900'
+                : 'text-zinc-600 hover:bg-[#F1F2F4] hover:text-zinc-900'
+            }`}
+            title={`当前工作区：${runtime.cwd}\n点击切换或管理多个工作区`}
+          >
+            <Folder className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+            <span className="truncate flex-1 text-left font-mono text-[11.5px]">
+              {formatShortWorkspace(runtime.cwd)}
+            </span>
+            <ChevronDown
+              className={`w-3 h-3 text-zinc-400 shrink-0 transition-transform ${
+                isWorkspaceMenuOpen ? 'rotate-180' : ''
+              }`}
+            />
+          </button>
+
+          {isWorkspaceMenuOpen && (
+            <div className="pi-popover-enter absolute left-0 right-0 top-full mt-1 rounded-xl bg-white border border-zinc-200/90 shadow-lg py-1 z-40">
+              <div className="px-2.5 py-1 text-[10.5px] font-medium text-zinc-400">
+                工作区 ({workspaces.length})
+              </div>
+
+              <div className="max-h-48 overflow-y-auto py-0.5">
+                {workspaces.map((dir) => {
+                  const isCurrent = dir.toLowerCase() === (runtime.cwd || '').toLowerCase();
+                  return (
+                    <div
+                      key={dir}
+                      className={`group flex items-center gap-1.5 px-2.5 py-1.5 text-[12px] transition-colors ${
+                        isCurrent ? 'bg-zinc-100/90 text-zinc-900 font-medium' : 'text-zinc-600 hover:bg-zinc-50'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsWorkspaceMenuOpen(false);
+                          if (!isCurrent) onSelectWorkspace(dir);
+                        }}
+                        className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer"
+                        title={dir}
+                      >
+                        <Folder className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                        <span className="truncate font-mono text-[11.5px]">
+                          {formatShortWorkspace(dir)}
+                        </span>
+                      </button>
+
+                      {isCurrent ? (
+                        <Check className="w-3.5 h-3.5 text-zinc-900 shrink-0" />
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onRemoveWorkspace(dir);
+                          }}
+                          className="opacity-0 group-hover:opacity-100 p-0.5 rounded text-zinc-400 hover:text-red-600 hover:bg-red-50 transition-opacity cursor-pointer shrink-0"
+                          title="从工作区列表移除"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="mt-1 pt-1 border-t border-zinc-100 px-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsWorkspaceMenuOpen(false);
+                    onAddWorkspace();
+                  }}
+                  className="w-full px-2 py-1.5 rounded-lg text-left text-[11.5px] text-zinc-600 hover:text-zinc-900 hover:bg-zinc-50 flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  <FolderPlus className="w-3.5 h-3.5 text-zinc-400" />
+                  <span>添加工作区文件夹…</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
       </div>
 
-      {/* 3. 会话列表区：极简小标题 + 无框单行历史对话条目 */}
+      {/* 3. 会话列表区：活跃会话 + 按需折叠的已归档区 */}
       <div className="flex-1 min-h-0 flex flex-col pt-2">
         <div className="px-3.5 pb-1.5 flex items-center justify-between">
           <span className="text-[11px] font-medium text-zinc-400">会话</span>
@@ -163,94 +461,36 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
           </div>
         </div>
 
-        <div className="flex-1 overflow-y-auto px-2 pb-2 space-y-0.5">
-          {sessions.length === 0 ? (
+        <div ref={sessionListRef} className="flex-1 overflow-y-auto px-2 pb-2 space-y-0.5">
+          {activeSessions.length === 0 ? (
             <div className="px-2 py-2.5 text-[12px] text-zinc-400">暂无历史对话</div>
           ) : (
-            sessions.map((item) => {
-              const isActive = item.sessionId === activeSessionId;
-              const isEditingThis = renamingId === item.sessionId;
+            activeSessions.map(renderSessionRow)
+          )}
 
-              if (isEditingThis) {
-                return (
-                  <div
-                    key={item.filePath}
-                    className="h-8 px-2 rounded-lg bg-white border border-zinc-300 flex items-center gap-1"
-                  >
-                    <input
-                      type="text"
-                      value={renameDraft}
-                      autoFocus
-                      onChange={(e) => setRenameDraft(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') commitRowRename(item);
-                        if (e.key === 'Escape') setRenamingId(null);
-                      }}
-                      className="flex-1 min-w-0 text-[12px] text-zinc-900 bg-transparent focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => commitRowRename(item)}
-                      className="p-0.5 rounded text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 cursor-pointer"
-                      title="确认"
-                    >
-                      <Check className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setRenamingId(null)}
-                      className="p-0.5 rounded text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 cursor-pointer"
-                      title="取消"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                );
-              }
+          {/* 仅当存在已归档会话时，展示极简轻盈的归档折叠区 */}
+          {archivedSessions.length > 0 && (
+            <div className="pt-3 mt-2 border-t border-[#ECECEE]/80">
+              <button
+                type="button"
+                onClick={() => setShowArchivedGroup((v) => !v)}
+                className="w-full px-2 py-1 flex items-center gap-1.5 text-[11px] text-zinc-400 hover:text-zinc-600 transition-colors cursor-pointer"
+              >
+                {showArchivedGroup ? (
+                  <ChevronDown className="w-3 h-3" />
+                ) : (
+                  <ChevronRight className="w-3 h-3" />
+                )}
+                <Archive className="w-3 h-3" />
+                <span>已归档 ({archivedSessions.length})</span>
+              </button>
 
-              return (
-                <div
-                  key={item.filePath}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => onSelectSession(item)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      onSelectSession(item);
-                    }
-                  }}
-                  title={item.title}
-                  className={`group w-full h-8 px-2.5 rounded-lg flex items-center justify-between gap-1.5 text-[12.5px] transition-colors cursor-pointer ${
-                    isActive
-                      ? 'bg-zinc-200/65 text-zinc-900 font-medium'
-                      : 'text-zinc-600 hover:bg-zinc-200/35 hover:text-zinc-900'
-                  }`}
-                >
-                  <span className="truncate flex-1 text-left">{item.title || '新对话'}</span>
-
-                  {/* 鼠标悬停时右侧轻巧浮现的“重命名”与“克隆”微图标 */}
-                  <div className="opacity-0 group-hover:opacity-100 flex items-center gap-0.5 shrink-0 transition-opacity">
-                    <button
-                      type="button"
-                      onClick={(e) => startRowRename(e, item)}
-                      className="p-1 rounded text-zinc-400 hover:text-zinc-800 hover:bg-zinc-300/50 transition-colors cursor-pointer"
-                      title="重命名"
-                    >
-                      <Pencil className="w-3 h-3" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => handleRowClone(e, item)}
-                      className="p-1 rounded text-zinc-400 hover:text-zinc-800 hover:bg-zinc-300/50 transition-colors cursor-pointer"
-                      title="克隆分支"
-                    >
-                      <CopyPlus className="w-3 h-3" />
-                    </button>
-                  </div>
+              {showArchivedGroup && (
+                <div className="mt-0.5 space-y-0.5">
+                  {archivedSessions.map(renderSessionRow)}
                 </div>
-              );
-            })
+              )}
+            </div>
           )}
         </div>
       </div>

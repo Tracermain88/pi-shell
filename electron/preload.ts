@@ -112,4 +112,17 @@ contextBridge.exposeInMainWorld('piShell', {
   getPathForFile: (file: File) => resolveDroppedFilePath(file),
 
   getFilePath: (file: File) => resolveDroppedFilePath(file),
+
+  // --- 新增：多工作区管理与会话归档 / 删除 ---
+  getWorkspaces: () => ipcRenderer.invoke('pi:get-workspaces'),
+
+  addWorkspace: (dirPath: string) => ipcRenderer.invoke('pi:add-workspace', dirPath),
+
+  removeWorkspace: (dirPath: string) => ipcRenderer.invoke('pi:remove-workspace', dirPath),
+
+  setSessionArchived: (sessionId: string, archived: boolean) =>
+    ipcRenderer.invoke('pi:set-session-archived', sessionId, archived),
+
+  deleteNativeSession: (filePath: string, sessionId: string) =>
+    ipcRenderer.invoke('pi:delete-native-session', filePath, sessionId),
 });

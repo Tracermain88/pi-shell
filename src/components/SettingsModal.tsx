@@ -25,6 +25,7 @@ import {
   Eye,
   EyeOff,
   FolderOpen,
+  FolderPlus,
   KeyRound,
   Loader2,
   Monitor,
@@ -59,6 +60,14 @@ export interface SettingsModalProps {
   onClose: () => void;
   /** 当前后台 RPC 桥接运行信息 */
   runtime: BridgeRuntimeInfo;
+  /** 已保存的多工作区路径列表 */
+  workspaces: string[];
+  /** 切换到指定工作区回调 */
+  onSelectWorkspace: (dirPath: string) => void;
+  /** 弹出系统目录选择框新增并切换到新工作区 */
+  onAddWorkspace: () => void;
+  /** 从多工作区收藏列表中移除目录（不删本地文件） */
+  onRemoveWorkspace: (dirPath: string) => void;
   /** 当模型凭证或 Pi 内核变更后通知主界面热刷新模型列表 */
   onProvidersChanged: () => void;
 }
@@ -134,6 +143,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   initialTab = 'providers',
   onClose,
   runtime,
+  workspaces,
+  onSelectWorkspace,
+  onAddWorkspace,
+  onRemoveWorkspace,
   onProvidersChanged,
 }) => {
   // 当前左侧选中的导航页签
@@ -178,17 +191,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [piUpdateResult, setPiUpdateResult] = useState<PiUpdateRunResult | null>(null);
   const [showPiOutput, setShowPiOutput] = useState(false);
 
-  // -------------------- 页签 3：常规设置（桌面快捷方式）状态 --------------------
+  // -------------------- 页签 3：常规设置（桌面快捷方式 & 工作区操作菜单）状态 --------------------
   const [isCreatingShortcut, setIsCreatingShortcut] = useState(false);
   const [shortcutFeedback, setShortcutFeedback] = useState<{
     type: 'success' | 'error';
     text: string;
   } | null>(null);
+  const [isWorkspaceActionOpen, setIsWorkspaceActionOpen] = useState(false);
+  const workspaceActionRef = useRef<HTMLDivElement | null>(null);
 
   // 记录本次打开弹窗周期内是否已完成首次双轨版本检查
   const hasCheckedOnOpenRef = useRef(false);
   // 指向当前展开的内联配置面板 DOM，便于自动平滑滚动进可视区
   const inlineDrawerRef = useRef<HTMLDivElement | null>(null);
+
+  // 点击常规页工作区操作菜单外部时自动收起
+  useEffect(() => {
+    if (!isWorkspaceActionOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (
+        workspaceActionRef.current &&
+        !workspaceActionRef.current.contains(e.target as Node)
+      ) {
+        setIsWorkspaceActionOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [isWorkspaceActionOpen]);
 
   // 每次打开弹窗或外部指定 initialTab 变化时，自动切到目标页签
   useEffect(() => {
@@ -1637,7 +1667,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </button>
                 </div>
 
-                {/* 3. 当前工作区位置 */}
+                {/* 3. 当前工作区位置（右侧为可选下拉操作框：打开文件夹 / 更换工作区） */}
                 <div className="px-4 py-3.5 flex items-center justify-between gap-4">
                   <div className="min-w-0 space-y-0.5">
                     <div className="text-[13px] font-medium text-[#18181B]">当前工作区位置</div>
@@ -1646,14 +1676,126 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   </div>
 
+                  {/* 可选操作框：打开文件夹 / 更换工作区 */}
+                  <div ref={workspaceActionRef} className="relative shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setIsWorkspaceActionOpen((v) => !v)}
+                      className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-white border border-zinc-200 hover:bg-zinc-50 text-[12px] font-medium text-zinc-800 cursor-pointer transition-colors"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5 text-zinc-500" />
+                      <span>操作</span>
+                      <ChevronDown className="w-3.5 h-3.5 text-zinc-400" />
+                    </button>
+
+                    {isWorkspaceActionOpen && (
+                      <div className="pi-popover-enter absolute right-0 top-full mt-1.5 w-36 rounded-xl bg-white border border-zinc-200/90 shadow-lg py-1 z-30">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsWorkspaceActionOpen(false);
+                            void handleOpenFolder(cwdPath);
+                          }}
+                          className="w-full px-3 py-1.5 text-left text-[12px] text-zinc-700 hover:bg-zinc-50 hover:text-zinc-900 flex items-center gap-2 cursor-pointer"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5 text-zinc-400" />
+                          <span>打开文件夹</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setIsWorkspaceActionOpen(false);
+                            onAddWorkspace();
+                          }}
+                          className="w-full px-3 py-1.5 text-left text-[12px] text-zinc-700 hover:bg-zinc-50 hover:text-zinc-900 flex items-center gap-2 cursor-pointer"
+                        >
+                          <FolderPlus className="w-3.5 h-3.5 text-zinc-400" />
+                          <span>更换工作区</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* 4. 多工作区管理列表（支持添加、一键切换、打开与移出收藏） */}
+              <div className="mt-4 rounded-xl border border-[#ECECEE] bg-white overflow-hidden">
+                <div className="px-4 py-3 border-b border-[#F1F2F4] flex items-center justify-between gap-3">
+                  <div className="text-[13px] font-medium text-[#18181B]">
+                    工作区列表 ({workspaces.length})
+                  </div>
                   <button
                     type="button"
-                    onClick={() => void handleOpenFolder(cwdPath)}
-                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-white border border-zinc-200 hover:bg-zinc-50 text-[12px] font-medium text-zinc-800 shrink-0 cursor-pointer transition-colors"
+                    onClick={onAddWorkspace}
+                    className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg bg-[#18181B] hover:bg-zinc-800 text-white text-[11.5px] font-medium cursor-pointer transition-colors"
                   >
-                    <FolderOpen className="w-3.5 h-3.5 text-zinc-500" />
-                    <span>打开文件夹</span>
+                    <FolderPlus className="w-3.5 h-3.5" />
+                    <span>添加工作区</span>
                   </button>
+                </div>
+
+                <div className="divide-y divide-[#F1F2F4]">
+                  {workspaces.map((dir) => {
+                    const isCurrent = dir.toLowerCase() === cwdPath.toLowerCase();
+                    return (
+                      <div
+                        key={dir}
+                        className="px-4 py-2.5 flex items-center justify-between gap-3 hover:bg-[#FAFAFA] transition-colors"
+                      >
+                        <div className="min-w-0 flex items-center gap-2">
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                              isCurrent ? 'bg-emerald-500' : 'bg-zinc-300'
+                            }`}
+                          />
+                          <span
+                            className={`text-[12px] font-mono truncate ${
+                              isCurrent ? 'text-zinc-900 font-medium' : 'text-zinc-600'
+                            }`}
+                            title={dir}
+                          >
+                            {dir}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {isCurrent ? (
+                            <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 text-[11px] font-medium">
+                              当前
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => onSelectWorkspace(dir)}
+                              className="h-7 px-2.5 rounded-md bg-white border border-zinc-200 hover:bg-zinc-50 text-[11.5px] text-zinc-700 cursor-pointer"
+                            >
+                              切换
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={() => void handleOpenFolder(dir)}
+                            className="p-1.5 rounded-md text-zinc-400 hover:text-zinc-800 hover:bg-zinc-100 cursor-pointer"
+                            title="在资源管理器中打开"
+                          >
+                            <FolderOpen className="w-3.5 h-3.5" />
+                          </button>
+
+                          {!isCurrent && (
+                            <button
+                              type="button"
+                              onClick={() => onRemoveWorkspace(dir)}
+                              className="p-1.5 rounded-md text-zinc-400 hover:text-red-600 hover:bg-red-50 cursor-pointer"
+                              title="从列表中移除（不会删除电脑上的文件夹）"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             </div>

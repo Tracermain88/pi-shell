@@ -1159,9 +1159,179 @@ export function parseGitHubRepoSlug(rawInput: string): string {
   return '';
 }
 
-/** 获取 `<agent-dir>/pi-shell-meta.json` 配置文件路径（仅存 repoSlug 字段） */
+/** 获取 `<agent-dir>/pi-shell-meta.json` 壳子轻量元数据路径（存 repoSlug / workspaces / archivedSessionIds） */
 function getShellMetaFilePath(): string {
   return path.join(resolvePiAgentDir(), 'pi-shell-meta.json');
+}
+
+/** 壳子轻量持久化元数据结构（严禁在此存放任何聊天记录或密钥，100% 不干扰原生 Pi） */
+interface ShellMetaDoc {
+  repoSlug?: string;
+  workspaces?: string[];
+  archivedSessionIds?: string[];
+}
+
+/** 安全读取壳子元数据 */
+function readShellMeta(): ShellMetaDoc {
+  const raw = readJsonObjectSafe(getShellMetaFilePath());
+  return {
+    repoSlug: typeof raw.repoSlug === 'string' ? raw.repoSlug : '',
+    workspaces: Array.isArray(raw.workspaces)
+      ? raw.workspaces.filter((w): w is string => typeof w === 'string' && w.trim().length > 0)
+      : [],
+    archivedSessionIds: Array.isArray(raw.archivedSessionIds)
+      ? raw.archivedSessionIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+      : [],
+  };
+}
+
+/** 合并更新壳子元数据并原子落盘，避免不同功能互相覆盖字段 */
+function updateShellMeta(patch: Partial<ShellMetaDoc>): ShellMetaDoc {
+  const current = readShellMeta();
+  const next: ShellMetaDoc = {
+    repoSlug: patch.repoSlug !== undefined ? patch.repoSlug : current.repoSlug || '',
+    workspaces: patch.workspaces !== undefined ? patch.workspaces : current.workspaces || [],
+    archivedSessionIds:
+      patch.archivedSessionIds !== undefined
+        ? patch.archivedSessionIds
+        : current.archivedSessionIds || [],
+  };
+  writeJsonObjectAtomic(getShellMetaFilePath(), next as unknown as Record<string, unknown>);
+  return next;
+}
+
+/** 规范化磁盘路径用于多工作区去重 */
+function normalizeFsPathKey(p: string): string {
+  return path.resolve(p).toLowerCase();
+}
+
+/** 获取用户已收藏的多工作区目录列表（自动确保当前活动目录在内并过滤已失效路径） */
+export function getWorkspaces(activeCwd?: string): string[] {
+  const meta = readShellMeta();
+  const seen = new Set<string>();
+  const result: string[] = [];
+
+  const appendIfValid = (rawDir?: string) => {
+    if (!rawDir || !rawDir.trim()) return;
+    const resolved = path.resolve(rawDir.trim());
+    const key = normalizeFsPathKey(resolved);
+    if (seen.has(key)) return;
+    if (fs.existsSync(resolved)) {
+      seen.add(key);
+      result.push(resolved);
+    }
+  };
+
+  for (const w of meta.workspaces || []) {
+    appendIfValid(w);
+  }
+  appendIfValid(activeCwd);
+
+  // 如果列表为空，兜底加入默认 D:\aiwork 或当前进程目录
+  if (result.length === 0) {
+    appendIfValid('D:\\aiwork');
+    if (result.length === 0) appendIfValid(process.cwd());
+  }
+
+  // 若列表有自动补齐变化，顺手写回保持一致
+  const savedKeys = (meta.workspaces || []).map(normalizeFsPathKey).join('|');
+  const nextKeys = result.map(normalizeFsPathKey).join('|');
+  if (savedKeys !== nextKeys) {
+    updateShellMeta({ workspaces: result });
+  }
+
+  return result;
+}
+
+/** 添加一个新的工作区目录到收藏列表并去重返回 */
+export function addWorkspace(dirPath: string, activeCwd?: string): string[] {
+  const current = getWorkspaces(activeCwd);
+  if (!dirPath || !dirPath.trim()) return current;
+  const resolved = path.resolve(dirPath.trim());
+  if (!fs.existsSync(resolved)) return current;
+
+  const key = normalizeFsPathKey(resolved);
+  const exists = current.some((w) => normalizeFsPathKey(w) === key);
+  const next = exists ? current : [resolved, ...current];
+  updateShellMeta({ workspaces: next });
+  return next;
+}
+
+/** 从多工作区收藏列表中移除指定目录（不删除硬盘上的真实文件夹） */
+export function removeWorkspace(dirPath: string, activeCwd?: string): string[] {
+  const current = getWorkspaces(activeCwd);
+  if (!dirPath || !dirPath.trim()) return current;
+  const targetKey = normalizeFsPathKey(dirPath.trim());
+  const next = current.filter((w) => normalizeFsPathKey(w) !== targetKey);
+  updateShellMeta({ workspaces: next });
+  return next;
+}
+
+/** 读取当前已归档的原生会话 ID 集合 */
+export function getArchivedSessionIdSet(): Set<string> {
+  return new Set(readShellMeta().archivedSessionIds || []);
+}
+
+/** 归档或取消归档某条原生会话（仅在壳子元数据里记录 ID，绝不破坏原始 .jsonl 文件） */
+export function setSessionArchived(sessionId: string, archived: boolean): { success: boolean } {
+  const cleanId = (sessionId || '').trim();
+  if (!cleanId) return { success: false };
+  const set = getArchivedSessionIdSet();
+  if (archived) {
+    set.add(cleanId);
+  } else {
+    set.delete(cleanId);
+  }
+  updateShellMeta({ archivedSessionIds: Array.from(set) });
+  return { success: true };
+}
+
+/**
+ * 删除一条原生会话 .jsonl 文件：
+ * - 安全校验：只允许删除 `<agent-dir>/sessions/` 内部的 `.jsonl` 文件，杜绝误删其他文件；
+ * - 优先调用 Electron `shell.trashItem` 移入 Windows 回收站（手滑可一键恢复），失败再回退直接删除；
+ * - 同步从归档 ID 列表中清理。
+ */
+export async function deleteNativeSession(
+  filePath: string,
+  sessionId: string
+): Promise<{ success: boolean; error?: string }> {
+  const cleanPath = (filePath || '').trim();
+  if (!cleanPath) {
+    return { success: false, error: '无效的会话文件路径' };
+  }
+
+  const resolvedFile = path.resolve(cleanPath);
+  const sessionsRoot = path.resolve(path.join(resolvePiAgentDir(), 'sessions'));
+  const rel = path.relative(sessionsRoot, resolvedFile);
+
+  if (!resolvedFile.endsWith('.jsonl') || rel.startsWith('..') || path.isAbsolute(rel)) {
+    return { success: false, error: '出于安全限制，只能删除 Pi 原生 sessions 目录下的 .jsonl 会话文件' };
+  }
+
+  try {
+    if (fs.existsSync(resolvedFile)) {
+      const electron = getElectronModule();
+      if (electron?.shell?.trashItem) {
+        try {
+          await electron.shell.trashItem(resolvedFile);
+        } catch {
+          await fs.promises.unlink(resolvedFile);
+        }
+      } else {
+        await fs.promises.unlink(resolvedFile);
+      }
+    }
+    if (sessionId) {
+      setSessionArchived(sessionId, false);
+    }
+    return { success: true };
+  } catch (err) {
+    return {
+      success: false,
+      error: `删除会话失败：${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
 }
 
 /** 探测当前项目目录是否存在 `.git` 以及 `git remote get-url origin` 对应的 GitHub 仓库标识 */
@@ -1272,9 +1442,9 @@ export async function saveShellRepoConfig(repoSlug: string): Promise<ShellUpdate
   const trimmed = (repoSlug || '').trim();
   const metaPath = getShellMetaFilePath();
 
-  // 允许清空仓库绑定
+  // 允许清空仓库绑定（合并更新，不覆盖已保存的多工作区与归档列表）
   if (!trimmed) {
-    writeJsonObjectAtomic(metaPath, { repoSlug: '' });
+    updateShellMeta({ repoSlug: '' });
     return checkShellUpdate();
   }
 
@@ -1290,8 +1460,7 @@ export async function saveShellRepoConfig(repoSlug: string): Promise<ShellUpdate
     };
   }
 
-  // 严格按契约仅持久化唯一字段 repoSlug
-  writeJsonObjectAtomic(metaPath, { repoSlug: normalized });
+  updateShellMeta({ repoSlug: normalized });
   return checkShellUpdate();
 }
 

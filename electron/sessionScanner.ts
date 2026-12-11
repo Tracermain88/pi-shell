@@ -21,6 +21,7 @@ export interface NativeSessionSummary {
   title: string;
   updatedAt: number;
   entryCount: number;
+  archived?: boolean;
 }
 
 /** 从 user 消息的 content 字段提取纯文本预览 */
@@ -106,12 +107,14 @@ function parseSessionFile(filePath: string): NativeSessionSummary | null {
 
 /**
  * 扫描 PI_CODING_AGENT_DIR/sessions/ 下的所有原生会话文件
- * @param agentDir  Pi 数据目录（如 D:\aiwork\piwork\pi-agent）
- * @param filterCwd 可选：若传入则仅返回匹配该工作目录的会话
+ * @param agentDir            Pi 数据目录（如 D:\aiwork\piwork\pi-agent）
+ * @param filterCwd           可选：若传入则仅返回匹配该工作目录的会话
+ * @param archivedSessionIds  可选：用户已归档的会话 ID 集合（仅打标不修改原始 .jsonl）
  */
 export function scanNativeSessions(
   agentDir: string,
-  filterCwd?: string
+  filterCwd?: string,
+  archivedSessionIds?: Set<string>
 ): NativeSessionSummary[] {
   const sessionsRoot = path.join(agentDir, 'sessions');
   if (!fs.existsSync(sessionsRoot)) {
@@ -139,6 +142,7 @@ export function scanNativeSessions(
         if (targetNorm && parsed.cwd && normalizeDir(parsed.cwd) !== targetNorm) {
           continue;
         }
+        parsed.archived = Boolean(archivedSessionIds?.has(parsed.sessionId));
         results.push(parsed);
       }
     }

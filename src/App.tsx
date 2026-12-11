@@ -18,6 +18,7 @@ import { SessionSidebar } from './components/SessionSidebar';
 import { TopHeader } from './components/TopHeader';
 import { MessageList } from './components/MessageList';
 import { Composer } from './components/Composer';
+import { TaskStepsTracker } from './components/TaskStepsTracker';
 import { TreeDrawer } from './components/TreeDrawer';
 import { SettingsModal } from './components/SettingsModal';
 import { ExtensionUiHost, type NotifyToast } from './components/ExtensionUiHost';
@@ -39,6 +40,7 @@ import type {
   PiToolCallContent,
   PiTreeNode,
   PiUpdateStatus,
+  TurnPerformanceMetrics,
 } from './types/pi';
 
 /** 在流式吐字过程中按 contentIndex 暂存各内容块 */
@@ -91,9 +93,21 @@ export function App() {
     tab: 'providers',
   });
 
-  // 磁盘原生会话列表 & 树状分支数据
+  // 磁盘原生会话列表、多工作区列表 & 树状分支数据
+  const [workspaces, setWorkspaces] = useState<string[]>(['D:\\aiwork']);
   const [sessions, setSessions] = useState<NativeSessionSummary[]>([]);
   const [showAllWorkspaces, setShowAllWorkspaces] = useState<boolean>(false);
+
+  // 实时性能遥测（输出速度 tok/s 与 Prompt 缓存命中率）
+  const [perfMetrics, setPerfMetrics] = useState<TurnPerformanceMetrics>({
+    tokensPerSecond: null,
+    ttftMs: null,
+    elapsedMs: null,
+    cacheHitRate: null,
+  });
+  const turnStartMsRef = useRef<number | null>(null);
+  const firstDeltaMsRef = useRef<number | null>(null);
+  const streamCharCountRef = useRef<number>(0);
   const [treeData, setTreeData] = useState<{ tree: PiTreeNode[]; leafId: string | null }>({
     tree: [],
     leafId: null,
@@ -160,6 +174,19 @@ export function App() {
     }
   }, [api]);
 
+  /** 同步多工作区收藏列表 */
+  const refreshWorkspaces = useCallback(async () => {
+    if (!api?.getWorkspaces) return;
+    try {
+      const list = await api.getWorkspaces();
+      if (Array.isArray(list) && list.length > 0) {
+        setWorkspaces(list);
+      }
+    } catch {
+      // 忽略
+    }
+  }, [api]);
+
   /** 扫描磁盘原生 .jsonl 会话列表 */
   const refreshNativeSessions = useCallback(
     async (cwdOverride?: string, includeAllOverride?: boolean) => {
@@ -203,12 +230,23 @@ export function App() {
         setSessionStats(statsRes || null);
         setForkableMessages(forkRes?.messages || []);
         setTreeData(treeRes || { tree: [], leafId: null });
+        // 当整场会话已有缓存读取记录且本轮尚未覆写缓存命中率时，同步会话级缓存命中率
+        if (statsRes?.tokens) {
+          const { input, cacheRead } = statsRes.tokens;
+          if (cacheRead > 0 && input + cacheRead > 0) {
+            const sessionRate = Math.round((cacheRead / (input + cacheRead)) * 100);
+            setPerfMetrics((prev) =>
+              prev.cacheHitRate !== null ? prev : { ...prev, cacheHitRate: sessionRate }
+            );
+          }
+        }
+        await refreshWorkspaces();
         await refreshNativeSessions(cwdForScan);
       } catch (err) {
         pushToast(err instanceof Error ? err.message : '同步 Pi 状态失败', 'error');
       }
     },
-    [api, pushToast, refreshNativeSessions]
+    [api, pushToast, refreshNativeSessions, refreshWorkspaces]
   );
 
   // 支持桌面端常用快捷键 Ctrl+, 快速呼出设置中心
@@ -339,12 +377,15 @@ export function App() {
         return;
       }
 
-      // ---------- C. 流式消息增量重构 ----------
+      // ---------- C. 流式消息增量重构 + 实时 Token 速度与缓存命中率计算 ----------
       if (type === 'message_start') {
         const msg = event.message as PiAgentMessage | undefined;
         if (msg?.role === 'assistant') {
           streamingBlocksRef.current = [];
           toolArgBuffersRef.current = {};
+          turnStartMsRef.current = performance.now();
+          firstDeltaMsRef.current = null;
+          streamCharCountRef.current = 0;
           setStreamingMessage(createEmptyStreamingAssistant(msg));
         }
         return;
@@ -359,18 +400,22 @@ export function App() {
         if (ame.type === 'text_start') {
           blocks[idx] = { type: 'text', text: '' };
         } else if (ame.type === 'text_delta') {
+          const deltaStr = String(ame.delta || '');
           const cur = (blocks[idx] as PiTextContent | undefined) || { type: 'text', text: '' };
-          blocks[idx] = { type: 'text', text: cur.text + String(ame.delta || '') };
+          blocks[idx] = { type: 'text', text: cur.text + deltaStr };
+          streamCharCountRef.current += deltaStr.length;
         } else if (ame.type === 'text_end') {
           blocks[idx] = { type: 'text', text: String(ame.content || '') };
         } else if (ame.type === 'thinking_start') {
           blocks[idx] = { type: 'thinking', thinking: '' };
         } else if (ame.type === 'thinking_delta') {
+          const deltaStr = String(ame.delta || '');
           const cur = (blocks[idx] as PiThinkingContent | undefined) || {
             type: 'thinking',
             thinking: '',
           };
-          blocks[idx] = { type: 'thinking', thinking: cur.thinking + String(ame.delta || '') };
+          blocks[idx] = { type: 'thinking', thinking: cur.thinking + deltaStr };
+          streamCharCountRef.current += deltaStr.length;
         } else if (ame.type === 'thinking_end') {
           blocks[idx] = { type: 'thinking', thinking: String(ame.content || '') };
         } else if (ame.type === 'toolcall_start') {
@@ -382,10 +427,44 @@ export function App() {
             arguments: {},
           };
         } else if (ame.type === 'toolcall_delta') {
-          toolArgBuffersRef.current[idx] =
-            (toolArgBuffersRef.current[idx] || '') + String(ame.delta || '');
+          const deltaStr = String(ame.delta || '');
+          toolArgBuffersRef.current[idx] = (toolArgBuffersRef.current[idx] || '') + deltaStr;
+          streamCharCountRef.current += deltaStr.length;
         } else if (ame.type === 'toolcall_end' && ame.toolCall) {
           blocks[idx] = ame.toolCall as PiToolCallContent;
+        }
+
+        // 记录首字时间并计算实时 tok/s（优先使用厂商实时 usage.output，否则按字符数平滑估算）
+        const nowMs = performance.now();
+        if (firstDeltaMsRef.current === null && streamCharCountRef.current > 0) {
+          firstDeltaMsRef.current = nowMs;
+        }
+        const usageObj = event.usage as
+          | { input?: number; output?: number; cacheRead?: number; cacheWrite?: number }
+          | undefined;
+        const startAnchor = firstDeltaMsRef.current ?? turnStartMsRef.current;
+        if (startAnchor !== null) {
+          const elapsedSec = Math.max((nowMs - startAnchor) / 1000, 0.25);
+          const reportedOut = typeof usageObj?.output === 'number' ? usageObj.output : 0;
+          const approxOut = Math.round(streamCharCountRef.current / 2.6);
+          const effectiveOut = reportedOut > 0 ? reportedOut : approxOut;
+          if (effectiveOut >= 4) {
+            const tps = Math.max(1, Math.round(effectiveOut / elapsedSec));
+            const inTok = typeof usageObj?.input === 'number' ? usageObj.input : 0;
+            const cRead = typeof usageObj?.cacheRead === 'number' ? usageObj.cacheRead : 0;
+            const liveCacheRate =
+              cRead > 0 && inTok + cRead > 0 ? Math.round((cRead / (inTok + cRead)) * 100) : null;
+            setPerfMetrics((prev) => ({
+              ...prev,
+              tokensPerSecond: tps,
+              ttftMs:
+                turnStartMsRef.current && firstDeltaMsRef.current
+                  ? Math.round(firstDeltaMsRef.current - turnStartMsRef.current)
+                  : prev.ttftMs,
+              elapsedMs: turnStartMsRef.current ? Math.round(nowMs - turnStartMsRef.current) : null,
+              cacheHitRate: liveCacheRate ?? prev.cacheHitRate,
+            }));
+          }
         }
 
         streamingBlocksRef.current = blocks;
@@ -397,9 +476,35 @@ export function App() {
       }
 
       if (type === 'message_end') {
-        const finalMsg = event.message as PiAgentMessage | undefined;
+        const finalMsg = event.message as (PiAgentMessage & {
+          usage?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number };
+        }) | undefined;
         if (!finalMsg) return;
         if (finalMsg.role === 'assistant') {
+          const nowMs = performance.now();
+          const u = finalMsg.usage;
+          const startAnchor = firstDeltaMsRef.current ?? turnStartMsRef.current;
+          if (u && startAnchor !== null) {
+            const elapsedSec = Math.max((nowMs - startAnchor) / 1000, 0.2);
+            const outTok = typeof u.output === 'number' ? u.output : 0;
+            const inTok = typeof u.input === 'number' ? u.input : 0;
+            const cRead = typeof u.cacheRead === 'number' ? u.cacheRead : 0;
+            const cWrite = typeof u.cacheWrite === 'number' ? u.cacheWrite : 0;
+            const finalTps = outTok > 0 ? Math.max(1, Math.round(outTok / elapsedSec)) : null;
+            const finalCacheRate =
+              cRead > 0 && inTok + cRead > 0 ? Math.round((cRead / (inTok + cRead)) * 100) : null;
+
+            setPerfMetrics((prev) => ({
+              tokensPerSecond: finalTps ?? prev.tokensPerSecond,
+              ttftMs:
+                turnStartMsRef.current && firstDeltaMsRef.current
+                  ? Math.round(firstDeltaMsRef.current - turnStartMsRef.current)
+                  : prev.ttftMs,
+              elapsedMs: turnStartMsRef.current ? Math.round(nowMs - turnStartMsRef.current) : null,
+              cacheHitRate: finalCacheRate ?? prev.cacheHitRate,
+              lastTurnTokens: { input: inTok, output: outTok, cacheRead: cRead, cacheWrite: cWrite },
+            }));
+          }
           setStreamingMessage(null);
           streamingBlocksRef.current = [];
         }
@@ -482,17 +587,153 @@ export function App() {
 
   // ========== 3. 用户交互动作处理（透传原生 RPC） ==========
 
-  const handlePickWorkspace = async () => {
-    if (!api) return;
-    const chosen = await api.pickWorkspaceFolder();
-    if (!chosen) return;
+  /** 切换到指定工作区目录并重启原生 Pi RPC 进程 */
+  const handleSelectWorkspace = async (targetDir: string) => {
+    if (!targetDir) return;
+    if (!api) {
+      setRuntime((prev) => ({ ...prev, cwd: targetDir }));
+      setWorkspaces((prev) => (prev.includes(targetDir) ? prev : [targetDir, ...prev]));
+      return;
+    }
     setMessages([]);
     setStreamingMessage(null);
     setLiveTools({});
-    const info = await api.startBridge(chosen);
+    setPerfMetrics({ tokensPerSecond: null, ttftMs: null, elapsedMs: null, cacheHitRate: null });
+    const updatedList = await api.addWorkspace(targetDir);
+    if (Array.isArray(updatedList) && updatedList.length > 0) {
+      setWorkspaces(updatedList);
+    }
+    const info = await api.startBridge(targetDir);
     setRuntime(info);
     await syncFullSessionFromPi(info.cwd);
-    pushToast(`已切换工作区至 ${chosen}`);
+    pushToast(`已切换工作区至 ${targetDir}`);
+  };
+
+  /** 弹出系统目录选择器新增工作区并立刻切换过去 */
+  const handleAddWorkspace = async () => {
+    if (!api) {
+      pushToast('桌面端将弹出系统文件夹选择框以添加新工作区', 'info');
+      return;
+    }
+    const chosen = await api.pickWorkspaceFolder();
+    if (!chosen) return;
+    await handleSelectWorkspace(chosen);
+  };
+
+  /** 从多工作区收藏列表移除某个非当前目录（不删除硬盘真实文件夹） */
+  const handleRemoveWorkspace = async (dirPath: string) => {
+    if (!api?.removeWorkspace) {
+      setWorkspaces((prev) => prev.filter((w) => w.toLowerCase() !== dirPath.toLowerCase()));
+      return;
+    }
+    const next = await api.removeWorkspace(dirPath);
+    if (Array.isArray(next)) {
+      setWorkspaces(next);
+    }
+  };
+
+  /** 归档或恢复指定原生会话 */
+  const handleArchiveSession = async (session: NativeSessionSummary, archived: boolean) => {
+    if (!api?.setSessionArchived) {
+      setSessions((prev) =>
+        prev.map((s) => (s.sessionId === session.sessionId ? { ...s, archived } : s))
+      );
+      return;
+    }
+    const res = await api.setSessionArchived(session.sessionId, archived);
+    if (res?.success) {
+      await refreshNativeSessions();
+      pushToast(archived ? `已归档会话「${session.title}」` : `已恢复会话「${session.title}」`);
+    }
+  };
+
+  /** 删除原生会话（移入 Windows 回收站防误删，若正打开该会话则自动开启新对话） */
+  const handleDeleteSession = async (session: NativeSessionSummary) => {
+    const confirmed = window.confirm(
+      `确定删除会话「${session.title}」吗？\n文件将移入 Windows 回收站，误删后可从回收站恢复。`
+    );
+    if (!confirmed) return;
+
+    const isDeletingActive = session.sessionId === sessionState?.sessionId;
+    if (!api?.deleteNativeSession) {
+      setSessions((prev) => prev.filter((s) => s.sessionId !== session.sessionId));
+      return;
+    }
+
+    if (isDeletingActive) {
+      await handleNewSession();
+    }
+
+    const res = await api.deleteNativeSession(session.filePath, session.sessionId);
+    if (res?.success) {
+      await refreshNativeSessions();
+      pushToast('会话已移入回收站');
+    } else {
+      pushToast(res?.error || '删除会话失败', 'error');
+    }
+  };
+
+  /** 统一响应 8 个高频内置斜杠快捷命令（100% 映射到原生 RPC 指令） */
+  const handleRunBuiltinSlash = async (cmdName: string, argText: string) => {
+    if (cmdName === 'new') {
+      await handleNewSession();
+      return;
+    }
+    if (cmdName === 'tree') {
+      const next = !isTreeOpen;
+      setIsTreeOpen(next);
+      if (next) void syncFullSessionFromPi();
+      return;
+    }
+    if (cmdName === 'clone') {
+      await handleCloneSession();
+      return;
+    }
+    if (cmdName === 'export') {
+      await handleExportHtml();
+      return;
+    }
+    if (cmdName === 'settings') {
+      handleOpenSettings('providers');
+      return;
+    }
+    if (cmdName === 'name') {
+      if (!argText) {
+        pushToast('用法：/name 新的会话标题', 'info');
+        return;
+      }
+      await handleRenameSession(argText);
+      pushToast(`会话已重命名为「${argText}」`);
+      return;
+    }
+    if (cmdName === 'compact') {
+      if (!api) return;
+      try {
+        const payload: Record<string, unknown> = { type: 'compact' };
+        if (argText) payload.customInstructions = argText;
+        await api.sendCommand(payload);
+        await syncFullSessionFromPi();
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : '压缩上下文失败', 'error');
+      }
+      return;
+    }
+    if (cmdName === 'copy') {
+      if (!api) return;
+      try {
+        const res = await api.sendCommand<{ text: string | null }>({
+          type: 'get_last_assistant_text',
+        });
+        if (res?.text) {
+          await navigator.clipboard.writeText(res.text);
+          pushToast('已复制最后一条 AI 回复');
+        } else {
+          pushToast('当前对话暂无可复制的 AI 回复', 'info');
+        }
+      } catch {
+        pushToast('复制回复失败', 'error');
+      }
+    }
   };
 
   const handleNewSession = async () => {
@@ -505,6 +746,7 @@ export function App() {
       }
       setLiveTools({});
       setStreamingMessage(null);
+      setPerfMetrics({ tokensPerSecond: null, ttftMs: null, elapsedMs: null, cacheHitRate: null });
       await syncFullSessionFromPi();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '新建会话失败', 'error');
@@ -763,6 +1005,7 @@ export function App() {
       {/* 1. 左侧通顶 Antigravity 风格工作区与会话导航栏 */}
       <SessionSidebar
         runtime={runtime}
+        workspaces={workspaces}
         sessions={sessions}
         activeSessionId={sessionState?.sessionId}
         showSettingsDot={models.length === 0 || hasAnyUpdate}
@@ -772,11 +1015,15 @@ export function App() {
           setShowAllWorkspaces(all);
           void refreshNativeSessions(runtime.cwd, all);
         }}
-        onPickWorkspace={() => void handlePickWorkspace()}
+        onSelectWorkspace={(dir) => void handleSelectWorkspace(dir)}
+        onAddWorkspace={() => void handleAddWorkspace()}
+        onRemoveWorkspace={(dir) => void handleRemoveWorkspace(dir)}
         onNewSession={() => void handleNewSession()}
         onSelectSession={(s) => void handleSelectSession(s)}
         onCloneSession={(target) => void handleCloneSession(target)}
         onRenameSession={(name, target) => void handleRenameSession(name, target)}
+        onArchiveSession={(s, archived) => void handleArchiveSession(s, archived)}
+        onDeleteSession={(s) => void handleDeleteSession(s)}
         onOpenSettings={handleOpenSettings}
       />
 
@@ -843,6 +1090,16 @@ export function App() {
                   hasConversation ? 'max-w-[740px] w-full mx-auto' : 'max-w-[680px] w-full'
                 }
               >
+                {/* 复杂多步骤任务流程灯（简单单轮问答自动隐藏，零视觉打扰） */}
+                {hasConversation && (
+                  <TaskStepsTracker
+                    messages={messages}
+                    streamingMessage={streamingMessage}
+                    liveTools={liveTools}
+                    isStreaming={Boolean(sessionState?.isStreaming)}
+                  />
+                )}
+
                 <Composer
                   variant={hasConversation ? 'bottom' : 'centered'}
                   value={editorText}
@@ -855,6 +1112,8 @@ export function App() {
                   thinkingLevel={sessionState?.thinkingLevel || 'off'}
                   thinkingLevels={thinkingLevels}
                   sessionStats={sessionStats}
+                  perfMetrics={perfMetrics}
+                  messages={messages}
                   commands={commands}
                   steeringQueue={steeringQueue}
                   followUpQueue={followUpQueue}
@@ -870,6 +1129,7 @@ export function App() {
                   onSelectThinking={(lv) => void handleSelectThinking(lv)}
                   onCompact={() => void handleCompact()}
                   onOpenModelSettings={() => handleOpenSettings('providers')}
+                  onRunBuiltinSlash={(cmd, arg) => void handleRunBuiltinSlash(cmd, arg)}
                 />
               </div>
             </div>
@@ -896,6 +1156,10 @@ export function App() {
         initialTab={settingsModal.tab}
         onClose={() => setSettingsModal((prev) => ({ ...prev, isOpen: false }))}
         runtime={runtime}
+        workspaces={workspaces}
+        onSelectWorkspace={(dir) => void handleSelectWorkspace(dir)}
+        onAddWorkspace={() => void handleAddWorkspace()}
+        onRemoveWorkspace={(dir) => void handleRemoveWorkspace(dir)}
         onProvidersChanged={() => void handleReconnectAndRefreshProviders()}
       />
 

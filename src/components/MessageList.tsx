@@ -20,6 +20,7 @@ import {
   Copy,
   FileText,
   GitFork,
+  Loader2,
   Minimize2,
   Terminal,
 } from 'lucide-react';
@@ -32,6 +33,7 @@ import type {
   PiToolCallContent,
 } from '../types/pi';
 import { ToolCallCard } from './ToolCallCard';
+import { describeToolStep } from './TaskStepsTracker';
 
 export interface MessageListProps {
   messages: PiAgentMessage[];
@@ -168,27 +170,61 @@ const SimpleMarkdownText: React.FC<{ text: string }> = ({ text }) => {
   );
 };
 
-/** Antigravity 同款极简无框 Thinking 思考过程折叠行（展开后左侧 2px 浅灰竖线缩进） */
-const ThinkingBlock: React.FC<{ thinking: string; defaultOpen?: boolean }> = ({
-  thinking,
-  defaultOpen = false,
-}) => {
+/**
+ * 从流式或完整思考文本中提炼一句干净可读的“实时思考摘要（Thinking Summary）”
+ * - 优先取最新的 Markdown 加粗小标题（如 **正在检查多工作区配置**）或标题行
+ * - 否则取最后一条有实质意义的短句并裁剪到 38 字以内
+ */
+function extractThinkingSummary(thinking: string): string {
+  const cleaned = (thinking || '').trim();
+  if (!cleaned) return '';
+
+  // 1. 优先提取思考流中最新的 **小标题**
+  const boldMatches = Array.from(cleaned.matchAll(/\*\*([^*\n]{2,48})\*\*/g));
+  if (boldMatches.length > 0) {
+    const latest = boldMatches[boldMatches.length - 1][1].trim();
+    if (latest) return latest.length > 38 ? `${latest.slice(0, 38)}…` : latest;
+  }
+
+  // 2. 回退提取最新一行非空思考句
+  const lines = cleaned
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^#+\s*/, '').replace(/^[-*]\s*/, '').trim())
+    .filter((l) => l.length >= 2);
+  if (lines.length === 0) return '';
+
+  const candidate = lines[lines.length - 1];
+  return candidate.length > 38 ? `${candidate.slice(0, 38)}…` : candidate;
+}
+
+/** Antigravity 同款极简无框 Thinking 思考摘要折叠行（折叠态直接展示实时一句话思考摘要） */
+const ThinkingBlock: React.FC<{
+  thinking: string;
+  isStreaming?: boolean;
+  defaultOpen?: boolean;
+}> = ({ thinking, isStreaming = false, defaultOpen = false }) => {
   const [open, setOpen] = useState(defaultOpen);
   if (!thinking.trim()) return null;
+
+  const summary = extractThinkingSummary(thinking);
 
   return (
     <div className="my-1">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className="inline-flex items-center gap-1 py-0.5 text-[12px] text-zinc-400 hover:text-zinc-600 transition-colors cursor-pointer select-none"
+        className="max-w-full inline-flex items-center gap-1.5 py-0.5 text-[12px] text-zinc-400 hover:text-zinc-600 transition-colors cursor-pointer select-none"
       >
         {open ? (
           <ChevronDown className="w-3.5 h-3.5 shrink-0" />
         ) : (
           <ChevronRight className="w-3.5 h-3.5 shrink-0" />
         )}
-        <span>思考过程</span>
+        {isStreaming && <Loader2 className="w-3 h-3 animate-spin text-zinc-400 shrink-0" />}
+        <span className="shrink-0">{isStreaming ? '正在思考' : '思考过程'}</span>
+        {summary && !open && (
+          <span className="text-zinc-400/90 truncate max-w-[460px]">· {summary}</span>
+        )}
       </button>
 
       {open && (
@@ -333,13 +369,35 @@ export const MessageList: React.FC<MessageListProps> = ({
             const modelLabel =
               msg.model && msg.model !== 'unknown' ? msg.model : '';
 
+            // 实时提炼本条流式回复当前的 Live Focus（正在执行的工具动作或最新思考摘要）
+            let liveFocusText = '';
+            if (isStreamingThis) {
+              const runningTool = Object.values(liveTools).find((t) => t.status === 'running');
+              if (runningTool) {
+                liveFocusText = describeToolStep(runningTool.toolName, runningTool.args || {});
+              } else {
+                const lastBlock = blocks[blocks.length - 1];
+                if (lastBlock?.type === 'thinking') {
+                  const sum = extractThinkingSummary((lastBlock as PiThinkingContent).thinking);
+                  liveFocusText = sum ? `思考中 · ${sum}` : '思考中…';
+                } else if (lastBlock?.type === 'text') {
+                  liveFocusText = '正在回复…';
+                } else {
+                  liveFocusText = '正在准备回复…';
+                }
+              }
+            }
+
             return (
               <div key={index} className="space-y-1.5">
                 {(modelLabel || isStreamingThis) && (
-                  <div className="flex items-center gap-1.5 text-[11px] text-zinc-400 select-none">
-                    {modelLabel && <span>{modelLabel}</span>}
+                  <div className="flex items-center gap-2 text-[11px] text-zinc-400 select-none min-w-0">
+                    {modelLabel && <span className="shrink-0">{modelLabel}</span>}
                     {isStreamingThis && (
-                      <span className="w-1.5 h-1.5 rounded-full bg-zinc-400 animate-pulse" />
+                      <span className="inline-flex items-center gap-1.5 text-zinc-500 min-w-0">
+                        <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-pulse shrink-0" />
+                        <span className="truncate">{liveFocusText}</span>
+                      </span>
                     )}
                   </div>
                 )}
@@ -347,11 +405,13 @@ export const MessageList: React.FC<MessageListProps> = ({
                 <div className="space-y-2">
                   {blocks.map((block, bIdx) => {
                     if (block.type === 'thinking') {
+                      const isLatestThinking = isStreamingThis && bIdx === blocks.length - 1;
                       return (
                         <ThinkingBlock
                           key={bIdx}
                           thinking={(block as PiThinkingContent).thinking}
-                          defaultOpen={isStreamingThis}
+                          isStreaming={isLatestThinking}
+                          defaultOpen={false}
                         />
                       );
                     }
