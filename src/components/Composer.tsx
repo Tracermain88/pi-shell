@@ -1,72 +1,88 @@
 /**
  * ============================================================
- * 【模块说明】原生多模态输入、附件胶囊与运行中插话区（src/components/Composer.tsx）
- * 【核心设计与原生无损策略】
- *   1. 四维一体添加附件与图片：
- *      - 左下角「附件（回形针）」：Electron 下调用系统原生多选框 `pickAttachments()`，
- *        浏览器预览态平滑回退至 `<input type="file" multiple>`；
- *      - 左下角「图片」按钮 + `Ctrl+V` 直接粘贴剪贴板截图；
- *      - 整块输入区支持文件/图片拖拽（Drag & Drop），拖入时浮现虚线高亮提示层，
- *        优先通过 Electron `getPathForFile` + `readDroppedFilePaths` 解析真实磁盘路径；
- *      - 输入 `@`（或点击左下角 `@` 按钮）即时弹出当前工作区文件快速搜索菜单（`listWorkspaceFiles`），
- *        支持键盘上下键与回车秒选，自动转化为精致的文件附件胶囊。
- *   2. 100% 尊重 Pi 原生能力的发送编码策略（绝不硬塞几万字文件内容撑爆上下文！）：
- *      - 图片附件：原样封装进 Pi RPC 原生 `images: PiImageContent[]` 数组透传给多模态模型；
- *      - 文件附件：将文件路径以规范清爽的原生提示头拼在用户消息最前面：
- *        `Attached files in workspace (read as needed):\n- src/App.tsx\n\n<用户提问>`
- *        （若用户只挂了文件没打字，自动补上 `请查看上述附加文件。`），交由 Pi 最擅长的原生 `read` 工具按需精准读取！
- *   3. 完整保留 `/` 原生斜杠命令与 Skills 菜单、运行中 Steer 纠偏 / FollowUp 排队 / 优雅停止，
- *      以及扩展 `setWidget` 上下方挂载块。
+ * 【模块说明】Antigravity 2.0 同款内聚型对话框（src/components/Composer.tsx）
+ * 【核心设计规范】
+ *   1. 消灭底部独立状态栏，将附件、@工作区引用、模型选择、思考强度、上下文水位百分比与圆形发送按钮
+ *      全部优雅内聚进圆润输入容器（rounded-2xl bg-[#F8F9FA] focus-within:bg-white）底部工具行。
+ *   2. 同时适配两种布局姿态（variant）：
+ *      - 'centered'：空对话首屏居中展示，浮层自然向下展开；
+ *      - 'bottom'：对话进行中沉底展示，浮层自动向上展开避免遮挡。
+ *   3. 100% 尊重 Pi 原生能力的无损附件策略：
+ *      - 图片原样放入 Pi RPC 原生 images 数组；
+ *      - 代码/文档文件仅拼接清爽路径头交由 Pi 原生 read 工具按需读取，绝不硬塞大文本撑爆上下文。
  * ============================================================
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowUp,
   AtSign,
-  Clock,
-  CornerDownRight,
+  Check,
+  ChevronDown,
   FileCode2,
   FileText,
   FolderSearch,
-  ImagePlus,
   Paperclip,
-  ArrowUp,
+  Settings,
   Slash,
+  Sparkles,
   Square,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
-import type { ComposerAttachment, PiImageContent, PiSlashCommand } from '../types/pi';
+import type {
+  ComposerAttachment,
+  PiImageContent,
+  PiModel,
+  PiSessionStats,
+  PiSlashCommand,
+  PiThinkingLevel,
+} from '../types/pi';
 
 export interface ComposerProps {
-  /** 输入框文本（由父组件受控，方便扩展通过 set_editor_text 预填内容） */
+  /** 布局姿态：空会话居中 ('centered') 或 对话中沉底 ('bottom') */
+  variant?: 'centered' | 'bottom';
+  /** 受控输入文本（便于扩展 set_editor_text 预填内容） */
   value: string;
   onChange: (next: string) => void;
-  /** Pi 当前是否正在流式运行 */
+  /** 当前是否处于流式生成或工具执行中 */
   isStreaming: boolean;
-  /** 后台 RPC 进程是否已连接 */
+  /** 是否正在执行 /compact 上下文压缩 */
+  isCompacting?: boolean;
+  /** 后台 Pi RPC 是否已连接 */
   connected: boolean;
-  /** Pi 原生可发现命令与 Skills（来自 get_commands） */
+  /** 当前活动模型 */
+  activeModel?: PiModel;
+  /** 可用模型列表 */
+  models: PiModel[];
+  /** 当前思考深度等级 */
+  thinkingLevel: PiThinkingLevel;
+  /** 可用思考深度等级列表 */
+  thinkingLevels: PiThinkingLevel[];
+  /** 会话 Token 与上下文窗口统计 */
+  sessionStats: PiSessionStats | null;
+  /** 原生斜杠命令与 Skills 列表 */
   commands: PiSlashCommand[];
-  /** 来自 queue_update 的当前待执行排队消息 */
+  /** 运行中待执行队列 */
   steeringQueue: string[];
   followUpQueue: string[];
-  /** 来自扩展 setWidget 的上方/下方提示块 */
+  /** 扩展动态状态与编辑器挂件（无数据时零 DOM 占用） */
+  extensionStatuses?: Record<string, string>;
   aboveWidgets: Array<{ key: string; lines: string[] }>;
   belowWidgets: Array<{ key: string; lines: string[] }>;
-  /** 普通发送 */
+  /** 消息与控制回调 */
   onSendPrompt: (message: string, images: PiImageContent[]) => void;
-  /** 运行中插话纠偏 */
   onSendSteer: (message: string, images: PiImageContent[]) => void;
-  /** 运行中排队后续任务 */
   onSendFollowUp: (message: string, images: PiImageContent[]) => void;
-  /** 停止当前运行（先 clear_queue 恢复排队文字，再 abort） */
   onAbort: () => void;
-  /** 清空排队 */
   onClearQueue: () => void;
+  onSelectModel: (provider: string, modelId: string) => void;
+  onSelectThinking: (level: PiThinkingLevel) => void;
+  onCompact: () => void;
+  onOpenModelSettings: () => void;
 }
 
-/** 浏览器预览模式（无 Electron IPC）下的工作区示例文件列表，确保 @ 搜索在纯网页预览时同样丝滑可用 */
+/** 浏览器纯视觉预览态下的工作区示例文件列表，确保 @ 搜索在无 Electron 时同样可用 */
 const PREVIEW_WORKSPACE_FILES: string[] = [
   'src/App.tsx',
   'src/components/TopHeader.tsx',
@@ -74,16 +90,12 @@ const PREVIEW_WORKSPACE_FILES: string[] = [
   'src/components/SettingsModal.tsx',
   'src/components/MessageList.tsx',
   'src/components/SessionSidebar.tsx',
-  'src/components/StatusFooter.tsx',
   'src/types/pi.ts',
-  'src/constants/providers.ts',
   'electron/main.ts',
   'electron/piRpcBridge.ts',
   'package.json',
-  'PRD.md',
 ];
 
-/** 代码后缀集合：用来给文件胶囊匹配更贴切的代码图标 */
 const CODE_EXTENSIONS = new Set([
   'ts',
   'tsx',
@@ -105,7 +117,7 @@ const CODE_EXTENSIONS = new Set([
   'toml',
 ]);
 
-/** 将字节数格式化为人类易读的体积字符串（如 840 B / 4.2 KB / 1.8 MB） */
+/** 格式化文件字节体积 */
 function formatFileSize(bytes: number): string {
   if (!bytes || bytes <= 0) return '';
   if (bytes < 1024) return `${bytes} B`;
@@ -113,13 +125,12 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-/** 判断文件名是否属于代码类文件 */
 function isCodeFileName(name: string): boolean {
   const ext = name.split('.').pop()?.toLowerCase() || '';
   return CODE_EXTENSIONS.has(ext);
 }
 
-/** 为发送给 Pi 的提示头挑选最清晰准确的路径标识（工作区内优先相对路径，工作区外用绝对路径） */
+/** 挑选发送给 Pi 的清爽文件路径标识（工作区内优先相对路径） */
 function resolveAttachmentPromptPath(item: ComposerAttachment): string {
   const normalizedRel = item.relativePath?.replace(/\\/g, '/').trim();
   if (normalizedRel && !normalizedRel.startsWith('..')) {
@@ -128,14 +139,18 @@ function resolveAttachmentPromptPath(item: ComposerAttachment): string {
   return item.filePath || normalizedRel || item.name;
 }
 
-/** 生成本地唯一附件 ID */
 function makeAttachmentId(): string {
   return `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-/**
- * 浏览器端兜底读取器：当处于浏览器预览态或剪贴板无磁盘路径时，使用 FileReader 将 File 转为 ComposerAttachment
- */
+/** 将思考强度枚举格式化为首字母大写的清爽标签（如 Off / Medium / High） */
+function formatThinkingLabel(level: PiThinkingLevel): string {
+  if (!level) return 'Off';
+  if (level === 'xhigh') return 'XHigh';
+  return level.charAt(0).toUpperCase() + level.slice(1);
+}
+
+/** 浏览器端兜底读取 File 为 ComposerAttachment */
 function readFileViaBrowser(file: File): Promise<ComposerAttachment> {
   return new Promise((resolve) => {
     const isImage = file.type.startsWith('image/');
@@ -148,7 +163,7 @@ function readFileViaBrowser(file: File): Promise<ComposerAttachment> {
         resolve({
           id: makeAttachmentId(),
           kind: 'image',
-          name: file.name || '粘贴图片.png',
+          name: file.name || 'image.png',
           sizeBytes: file.size,
           mimeType: file.type || 'image/png',
           base64Data,
@@ -168,7 +183,6 @@ function readFileViaBrowser(file: File): Promise<ComposerAttachment> {
       return;
     }
 
-    // 普通非图片文件：绝不塞入大文本，仅对 < 4KB 的小文本附带 200 字悬停预览
     const rawElectronPath = (file as unknown as { path?: string }).path;
     if (file.size > 0 && file.size <= 4096) {
       const reader = new FileReader();
@@ -213,13 +227,21 @@ function readFileViaBrowser(file: File): Promise<ComposerAttachment> {
 }
 
 export const Composer: React.FC<ComposerProps> = ({
+  variant = 'bottom',
   value,
   onChange,
   isStreaming,
+  isCompacting = false,
   connected,
+  activeModel,
+  models,
+  thinkingLevel,
+  thinkingLevels,
+  sessionStats,
   commands,
   steeringQueue,
   followUpQueue,
+  extensionStatuses,
   aboveWidgets,
   belowWidgets,
   onSendPrompt,
@@ -227,25 +249,41 @@ export const Composer: React.FC<ComposerProps> = ({
   onSendFollowUp,
   onAbort,
   onClearQueue,
+  onSelectModel,
+  onSelectThinking,
+  onCompact,
+  onOpenModelSettings,
 }) => {
-  // 统一管理的待发送附件列表（同时包含 kind: 'image' 与 kind: 'file'）
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
-
-  // 拖拽高亮状态与嵌套计数器（防止滑过子元素时闪烁）
   const [isDragging, setIsDragging] = useState(false);
   const dragDepthRef = useRef(0);
 
-  // 光标位置追踪（用于精准识别光标前的 `@查询词`）
+  // 光标追踪与 @ / 斜杠弹层状态
   const [cursorPos, setCursorPos] = useState<number>(0);
   const [dismissedAtToken, setDismissedAtToken] = useState<string | null>(null);
   const [workspaceMatches, setWorkspaceMatches] = useState<string[]>([]);
   const [activeMenuIdx, setActiveMenuIdx] = useState<number>(0);
 
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const imageInputRef = useRef<HTMLInputElement>(null);
-  const anyFileInputRef = useRef<HTMLInputElement>(null);
+  // 底部内聚微下拉菜单开关（'model' | 'thinking' | null）
+  const [openDropdown, setOpenDropdown] = useState<'model' | 'thinking' | null>(null);
 
-  /** 向附件列表安全合并新项（按文件路径去重，粘贴图片除外） */
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const anyFileInputRef = useRef<HTMLInputElement>(null);
+  const dropdownHostRef = useRef<HTMLDivElement>(null);
+
+  // 点击外部自动收起模型/思考微下拉菜单
+  useEffect(() => {
+    if (!openDropdown) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (dropdownHostRef.current && !dropdownHostRef.current.contains(e.target as Node)) {
+        setOpenDropdown(null);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [openDropdown]);
+
+  /** 安全去重合并附件列表 */
   const mergeAttachments = useCallback((incoming: ComposerAttachment[]) => {
     if (!incoming || incoming.length === 0) return;
     setAttachments((prev) => {
@@ -267,16 +305,17 @@ export const Composer: React.FC<ComposerProps> = ({
     });
   }, []);
 
-  // 自适应调整输入框高度（保持克制优雅，最高不超过 176px）
+  // 自适应调整输入框高度（单行起步清爽克制，最高不超过 180px）
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
-    const nextHeight = Math.min(Math.max(el.scrollHeight, 52), 176);
+    const minH = variant === 'centered' ? 52 : 44;
+    const nextHeight = Math.min(Math.max(el.scrollHeight, minH), 180);
     el.style.height = `${nextHeight}px`;
-  }, [value]);
+  }, [value, variant]);
 
-  // ========== A. 识别 `/` 原生斜杠命令菜单 ==========
+  // ========== A. `/` 斜杠命令匹配 ==========
   const slashMatches = useMemo(() => {
     if (!value.startsWith('/') || value.includes('\n') || value.includes(' ')) {
       return [];
@@ -285,15 +324,14 @@ export const Composer: React.FC<ComposerProps> = ({
     return commands.filter((c) => c.name.toLowerCase().includes(query)).slice(0, 8);
   }, [value, commands]);
 
-  // ========== B. 识别光标前的 `@` 工作区文件引用请求 ==========
+  // ========== B. `@` 工作区文件检索 ==========
   const activeAtToken = useMemo(() => {
     const safePos = Math.min(Math.max(cursorPos, 0), value.length);
     const beforeCursor = value.slice(0, safePos);
-    // 匹配行首或空白符之后的 `@xxx`
     const match = /(?:^|[\s\n])@([^\s@]*)$/.exec(beforeCursor);
     if (!match) return null;
     const query = match[1];
-    const tokenStart = safePos - query.length - 1; // `@` 符号所在的精确下标
+    const tokenStart = safePos - query.length - 1;
     const rawKey = `${tokenStart}:${query}`;
     if (dismissedAtToken === rawKey) return null;
     return {
@@ -304,7 +342,6 @@ export const Composer: React.FC<ComposerProps> = ({
     };
   }, [value, cursorPos, dismissedAtToken]);
 
-  // 当检测到活跃的 `@` 查询词时，异步拉取当前工作区匹配的文件列表
   useEffect(() => {
     if (!activeAtToken) {
       setWorkspaceMatches([]);
@@ -328,7 +365,6 @@ export const Composer: React.FC<ComposerProps> = ({
           if (!cancelled) setWorkspaceMatches([]);
         });
     } else {
-      // 浏览器预览模式降级过滤
       const lower = q.toLowerCase();
       const filtered = PREVIEW_WORKSPACE_FILES.filter((p) =>
         p.toLowerCase().includes(lower)
@@ -342,12 +378,10 @@ export const Composer: React.FC<ComposerProps> = ({
     };
   }, [activeAtToken]);
 
-  // 当斜杠菜单列表变化时重置高亮索引
   useEffect(() => {
     setActiveMenuIdx(0);
   }, [slashMatches.length]);
 
-  /** 点选 `@` 菜单中的某个工作区文件：将其转为精致文件胶囊并清理输入框里的 `@查询词` */
   const handlePickWorkspaceFile = (relPath: string) => {
     if (!activeAtToken) return;
     const cleanRel = relPath.replace(/\\/g, '/');
@@ -380,7 +414,6 @@ export const Composer: React.FC<ComposerProps> = ({
     });
   };
 
-  /** 点击左下角「@」快捷按钮：在光标处插入 `@` 并立即唤起工作区文件搜索弹层 */
   const handleTriggerAtButton = () => {
     const el = textareaRef.current;
     const pos = el ? el.selectionStart ?? value.length : value.length;
@@ -403,9 +436,7 @@ export const Composer: React.FC<ComposerProps> = ({
     });
   };
 
-  // ========== C. 添加附件（回形针 / 图片按钮 / 粘贴 / 拖拽） ==========
-
-  /** 点击左下角「回形针」添加任意附件 */
+  // ========== C. 添加附件（回形针 / 粘贴 / 拖拽） ==========
   const handlePickNativeAttachments = async () => {
     const api = window.piShell;
     if (api?.pickAttachments) {
@@ -414,20 +445,17 @@ export const Composer: React.FC<ComposerProps> = ({
         mergeAttachments(picked);
         return;
       } catch {
-        // 若 IPC 异常则平滑回退到浏览器文件框
+        // 回退浏览器选择器
       }
     }
     anyFileInputRef.current?.click();
   };
 
-  /** 处理浏览器 `<input type="file">` 选中的文件列表 */
   const handleBrowserFilesSelected = async (fileList: FileList | File[]) => {
     const arr = Array.from(fileList);
     if (arr.length === 0) return;
 
-    // 若在 Electron 环境内，优先尝试用 getPathForFile + readDroppedFilePaths 拿真实相对/绝对路径
     const api = window.piShell;
-
     if (api?.readDroppedFilePaths) {
       const diskPaths: string[] = [];
       const memoryOnlyFiles: File[] = [];
@@ -460,7 +488,6 @@ export const Composer: React.FC<ComposerProps> = ({
     mergeAttachments(parsedAll);
   };
 
-  /** 支持 Ctrl+V 直接粘贴剪贴板截图或复制的文件 */
   const handlePaste = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
     const items = e.clipboardData?.items;
     if (!items) return;
@@ -478,7 +505,6 @@ export const Composer: React.FC<ComposerProps> = ({
     }
   };
 
-  /** 整块输入区拖拽（Drag & Drop）事件处理 */
   const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
@@ -521,14 +547,13 @@ export const Composer: React.FC<ComposerProps> = ({
     setAttachments((prev) => prev.filter((item) => item.id !== id));
   };
 
-  // ========== D. 100% 原生无损编码发送逻辑 ==========
+  // ========== D. 原生无损发送逻辑 ==========
   const hasPayload = value.trim().length > 0 || attachments.length > 0;
 
   const dispatchMessage = (mode: 'prompt' | 'steer' | 'followUp') => {
     const rawText = value.trim();
     if (!rawText && attachments.length === 0) return;
 
-    // 1. 图片附件 -> 原样放入 Pi RPC 原生 images 数组
     const piImages: PiImageContent[] = attachments
       .filter((a) => a.kind === 'image' && Boolean(a.base64Data))
       .map((a) => ({
@@ -537,7 +562,6 @@ export const Composer: React.FC<ComposerProps> = ({
         mimeType: a.mimeType || 'image/png',
       }));
 
-    // 2. 文件附件 -> 绝不硬塞大段文件内容爆上下文！拼接清爽规范的原生路径提示头，让 Pi 按需调 read 工具读取
     const fileItems = attachments.filter((a) => a.kind === 'file');
     let finalMessage = rawText;
 
@@ -549,7 +573,6 @@ export const Composer: React.FC<ComposerProps> = ({
       finalMessage = '请查看附图。';
     }
 
-    // 清空输入框与已挂载附件
     onChange('');
     setAttachments([]);
     setWorkspaceMatches([]);
@@ -563,9 +586,7 @@ export const Composer: React.FC<ComposerProps> = ({
     }
   };
 
-  // 键盘快捷键：支持 `@` 文件菜单与 `/` 命令菜单上下选择，Enter 发送（Shift+Enter 换行），Esc 停止或收起弹层
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    // 1. 若 `@` 工作区文件菜单正打开
     if (activeAtToken && workspaceMatches.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -590,7 +611,6 @@ export const Composer: React.FC<ComposerProps> = ({
       }
     }
 
-    // 2. 若 `/` 原生命令菜单正打开
     if (slashMatches.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
@@ -610,7 +630,6 @@ export const Composer: React.FC<ComposerProps> = ({
       }
     }
 
-    // 3. 常规发送与运行中停止快捷键
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       if (!connected || !hasPayload) return;
@@ -621,380 +640,531 @@ export const Composer: React.FC<ComposerProps> = ({
     }
   };
 
+  // 计算当前模型展示文案与上下文百分比
+  const currentModelDisplay = useMemo(() => {
+    if (activeModel && activeModel.id && activeModel.id !== 'unknown') {
+      return activeModel.id;
+    }
+    if (models.length > 0) {
+      return models[0].id;
+    }
+    return '';
+  }, [activeModel, models]);
+
+  const contextPercent = useMemo(() => {
+    const raw = sessionStats?.contextUsage?.percent;
+    if (typeof raw !== 'number' || Number.isNaN(raw)) return 0;
+    return Math.min(Math.max(Math.round(raw), 0), 100);
+  }, [sessionStats]);
+
+  const effectiveThinkingLevels: PiThinkingLevel[] =
+    thinkingLevels.length > 0 ? thinkingLevels : ['off'];
+
   const hasQueue = steeringQueue.length > 0 || followUpQueue.length > 0;
   const imageAttachments = attachments.filter((a) => a.kind === 'image');
   const fileAttachments = attachments.filter((a) => a.kind === 'file');
+  const extStatusEntries = extensionStatuses ? Object.entries(extensionStatuses) : [];
+
+  // 弹层弹出方向：沉底时向上弹出避免溢出底边，居中首屏时向下自然展开
+  const popoverPositionClass =
+    variant === 'centered' ? 'top-full mt-2' : 'bottom-full mb-2';
+  const microDropdownPositionClass =
+    variant === 'centered' ? 'top-full mt-1.5' : 'bottom-full mb-1.5';
 
   return (
-    <div className="shrink-0 px-6 pb-4 pt-2 bg-white">
-      <div className="max-w-3xl mx-auto space-y-2 relative">
-        {/* 1. 扩展挂载在输入框上方的 Widget（aboveEditor） */}
-        {aboveWidgets.map((w) => (
-          <div
-            key={w.key}
-            className="px-3.5 py-2 rounded-xl bg-[#F8F8F6] border border-[#E6E6E2] font-mono text-[11px] text-[#57585A] whitespace-pre-wrap"
-          >
-            {w.lines.join('\n')}
-          </div>
-        ))}
+    <div className="w-full space-y-2 relative">
+      {/* 1. 扩展状态胶囊与上方挂载 Widget（平时为空，零空间占用） */}
+      {extStatusEntries.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 px-1">
+          {extStatusEntries.map(([k, text]) => (
+            <span
+              key={k}
+              className="px-2 py-0.5 rounded-md bg-zinc-100 text-[11px] text-zinc-600 truncate max-w-[220px]"
+              title={`${k}: ${text}`}
+            >
+              {text}
+            </span>
+          ))}
+        </div>
+      )}
 
-        {/* 2. 当前运行中的 Steer / FollowUp 待执行队列展示 */}
-        {hasQueue && (
-          <div className="px-3.5 py-2.5 rounded-xl bg-[#FAF9F7] border border-[#E6E6E2] space-y-1.5 text-xs">
-            <div className="flex items-center justify-between text-[11px] text-[#787774]">
-              <span>等待送达 Pi 的消息队列</span>
-              <button
-                type="button"
-                onClick={onClearQueue}
-                className="inline-flex items-center gap-1 hover:text-red-600 transition-colors cursor-pointer"
-              >
-                <Trash2 className="w-3 h-3" />
-                清空队列
-              </button>
-            </div>
-            {steeringQueue.map((q, i) => (
-              <div key={`s-${i}`} className="flex items-center gap-2 text-[#18181B]">
-                <span className="px-1.5 py-0.5 rounded-md bg-blue-100/80 text-blue-800 text-[10px] font-medium shrink-0">
-                  Steer 纠偏
-                </span>
-                <span className="truncate">{q}</span>
-              </div>
-            ))}
-            {followUpQueue.map((q, i) => (
-              <div key={`f-${i}`} className="flex items-center gap-2 text-[#18181B]">
-                <span className="px-1.5 py-0.5 rounded-md bg-[#EAEAE6] text-[#3F3F46] text-[10px] font-medium shrink-0">
-                  FollowUp 排队
-                </span>
-                <span className="truncate">{q}</span>
-              </div>
-            ))}
-          </div>
-        )}
+      {aboveWidgets.map((w) => (
+        <div
+          key={w.key}
+          className="px-3.5 py-2 rounded-xl bg-[#F8F9FA] border border-[#ECECEE] font-mono text-[11px] text-zinc-600 whitespace-pre-wrap"
+        >
+          {w.lines.join('\n')}
+        </div>
+      ))}
 
-        {/* 3. `@` 工作区文件快速搜索菜单 */}
-        {activeAtToken && workspaceMatches.length > 0 && (
-          <div className="pi-popover-enter absolute bottom-full left-0 right-0 mb-2 rounded-xl bg-white border border-[#E4E4E0] shadow-xl overflow-hidden z-30">
-            <div className="px-3.5 py-1.5 border-b border-[#EFEFED] bg-[#FAF9F7] text-[10.5px] text-[#787774] flex items-center justify-between">
-              <span className="inline-flex items-center gap-1.5">
-                <FolderSearch className="w-3.5 h-3.5 text-[#57585A]" />
-                引用当前工作区文件（按 ↑↓ 选择，Enter 添加为原生附件胶囊）
+      {/* 2. 运行中的 Steer / FollowUp 待执行队列 */}
+      {hasQueue && (
+        <div className="px-3.5 py-2 rounded-xl bg-[#F8F9FA] border border-[#ECECEE] space-y-1.5 text-xs">
+          <div className="flex items-center justify-between text-[11px] text-zinc-500">
+            <span>待发送队列</span>
+            <button
+              type="button"
+              onClick={onClearQueue}
+              className="inline-flex items-center gap-1 hover:text-red-600 transition-colors cursor-pointer"
+            >
+              <Trash2 className="w-3 h-3" />
+              <span>清空</span>
+            </button>
+          </div>
+          {steeringQueue.map((q, i) => (
+            <div key={`s-${i}`} className="flex items-center gap-2 text-zinc-900">
+              <span className="px-1.5 py-0.5 rounded bg-zinc-200/80 text-zinc-800 text-[10px] font-medium shrink-0">
+                Steer
               </span>
-              <span className="font-mono text-[10px] text-[#9B9A97]">Esc 关闭</span>
+              <span className="truncate">{q}</span>
             </div>
-            <div className="max-h-52 overflow-y-auto py-1">
-              {workspaceMatches.map((relPath, idx) => {
-                const isSelected = idx === activeMenuIdx;
-                const cleanPath = relPath.replace(/\\/g, '/');
-                const fileName = cleanPath.split('/').pop() || cleanPath;
-                return (
-                  <button
-                    key={relPath}
-                    type="button"
-                    onMouseEnter={() => setActiveMenuIdx(idx)}
-                    onClick={() => handlePickWorkspaceFile(relPath)}
-                    className={`w-full px-3.5 py-2 text-left flex items-center justify-between gap-3 transition-colors cursor-pointer ${
-                      isSelected ? 'bg-[#F3F3F0] text-[#18181B]' : 'text-[#3F3F46] hover:bg-[#F8F8F6]'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      {isCodeFileName(fileName) ? (
-                        <FileCode2 className="w-3.5 h-3.5 text-[#52525B] shrink-0" />
-                      ) : (
-                        <FileText className="w-3.5 h-3.5 text-[#787774] shrink-0" />
-                      )}
-                      <span className="text-xs font-medium truncate">{fileName}</span>
-                    </div>
-                    <span className="font-mono text-[11px] text-[#8E8E93] truncate">
-                      {cleanPath}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        )}
-
-        {/* 4. `/` 原生命令与 Skills 候选弹层 */}
-        {!activeAtToken && slashMatches.length > 0 && (
-          <div className="pi-popover-enter absolute bottom-full left-0 right-0 mb-2 rounded-xl bg-white border border-[#E4E4E0] shadow-xl overflow-hidden z-30">
-            <div className="px-3.5 py-1.5 border-b border-[#EFEFED] bg-[#FAF9F7] text-[10.5px] text-[#787774] flex items-center justify-between">
-              <span className="inline-flex items-center gap-1">
-                <Slash className="w-3 h-3" />
-                Pi 原生命令 / Skills / 扩展指令
+          ))}
+          {followUpQueue.map((q, i) => (
+            <div key={`f-${i}`} className="flex items-center gap-2 text-zinc-900">
+              <span className="px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-600 text-[10px] font-medium shrink-0">
+                排队
               </span>
-              <span className="font-mono text-[10px] text-[#9B9A97]">Tab 补全</span>
+              <span className="truncate">{q}</span>
             </div>
-            <div className="max-h-52 overflow-y-auto divide-y divide-[#F5F5F2]">
-              {slashMatches.map((cmd, idx) => (
+          ))}
+        </div>
+      )}
+
+      {/* 3. `@` 工作区文件搜索浮层 */}
+      {activeAtToken && workspaceMatches.length > 0 && (
+        <div
+          className={`pi-popover-enter absolute ${popoverPositionClass} left-0 right-0 rounded-xl bg-white border border-zinc-200/90 shadow-lg overflow-hidden z-30`}
+        >
+          <div className="px-3 py-1.5 border-b border-zinc-100 bg-[#F8F9FA] text-[11px] text-zinc-500 flex items-center justify-between">
+            <span className="inline-flex items-center gap-1.5">
+              <FolderSearch className="w-3.5 h-3.5 text-zinc-500" />
+              <span>引用工作区文件</span>
+            </span>
+            <span className="font-mono text-[10px] text-zinc-400">↑↓ 选择 · Enter 确认</span>
+          </div>
+          <div className="max-h-52 overflow-y-auto py-1">
+            {workspaceMatches.map((relPath, idx) => {
+              const isSelected = idx === activeMenuIdx;
+              const cleanPath = relPath.replace(/\\/g, '/');
+              const fileName = cleanPath.split('/').pop() || cleanPath;
+              return (
                 <button
-                  key={cmd.name}
+                  key={relPath}
                   type="button"
                   onMouseEnter={() => setActiveMenuIdx(idx)}
-                  onClick={() => onChange(`/${cmd.name} `)}
-                  className={`w-full px-3.5 py-2 text-left flex items-center justify-between gap-3 transition-colors cursor-pointer ${
-                    idx === activeMenuIdx ? 'bg-[#F3F3F0]' : 'hover:bg-[#F8F8F6]'
+                  onClick={() => handlePickWorkspaceFile(relPath)}
+                  className={`w-full px-3 py-1.5 text-left flex items-center justify-between gap-3 transition-colors cursor-pointer ${
+                    isSelected ? 'bg-zinc-100 text-zinc-900' : 'text-zinc-600 hover:bg-zinc-50'
                   }`}
                 >
-                  <span className="font-mono text-xs font-medium text-[#18181B]">
-                    /{cmd.name}
-                  </span>
-                  <span className="text-[11px] text-[#787774] truncate">
-                    {cmd.description || cmd.source || ''}
-                  </span>
+                  <div className="flex items-center gap-2 min-w-0">
+                    {isCodeFileName(fileName) ? (
+                      <FileCode2 className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                    ) : (
+                      <FileText className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                    )}
+                    <span className="text-[12.5px] font-medium truncate">{fileName}</span>
+                  </div>
+                  <span className="font-mono text-[11px] text-zinc-400 truncate">{cleanPath}</span>
                 </button>
-              ))}
-            </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* 4. `/` 斜杠命令候选浮层 */}
+      {!activeAtToken && slashMatches.length > 0 && (
+        <div
+          className={`pi-popover-enter absolute ${popoverPositionClass} left-0 right-0 rounded-xl bg-white border border-zinc-200/90 shadow-lg overflow-hidden z-30`}
+        >
+          <div className="px-3 py-1.5 border-b border-zinc-100 bg-[#F8F9FA] text-[11px] text-zinc-500 flex items-center justify-between">
+            <span className="inline-flex items-center gap-1">
+              <Slash className="w-3 h-3" />
+              <span>命令与 Skills</span>
+            </span>
+            <span className="font-mono text-[10px] text-zinc-400">Tab 补全</span>
+          </div>
+          <div className="max-h-52 overflow-y-auto py-1">
+            {slashMatches.map((cmd, idx) => (
+              <button
+                key={cmd.name}
+                type="button"
+                onMouseEnter={() => setActiveMenuIdx(idx)}
+                onClick={() => onChange(`/${cmd.name} `)}
+                className={`w-full px-3 py-1.5 text-left flex items-center justify-between gap-3 transition-colors cursor-pointer ${
+                  idx === activeMenuIdx ? 'bg-zinc-100 text-zinc-900' : 'hover:bg-zinc-50'
+                }`}
+              >
+                <span className="font-mono text-[12px] font-medium text-zinc-900">
+                  /{cmd.name}
+                </span>
+                <span className="text-[11.5px] text-zinc-400 truncate">
+                  {cmd.description || cmd.source || ''}
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* 5. Antigravity 2.0 圆润内聚主输入容器 */}
+      <div
+        onDragEnter={handleDragEnter}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+        className={`relative rounded-2xl bg-[#F8F9FA] border transition-all ${
+          isDragging
+            ? 'bg-white border-zinc-400 shadow-[0_2px_14px_rgba(0,0,0,0.06)]'
+            : 'border-zinc-200/90 focus-within:bg-white focus-within:border-zinc-300 focus-within:shadow-[0_2px_12px_rgba(0,0,0,0.04)]'
+        }`}
+      >
+        {/* 拖入文件时的虚线高亮提示层 */}
+        {isDragging && (
+          <div className="pointer-events-none absolute inset-1.5 z-20 rounded-xl border border-dashed border-zinc-400 bg-white/95 flex items-center justify-center gap-2 text-xs font-medium text-zinc-800">
+            <Upload className="w-4 h-4 text-zinc-700" />
+            <span>松开添加文件或图片附件</span>
           </div>
         )}
 
-        {/* 5. 主输入卡片容器（支持整块区域文件与图片拖拽） */}
-        <div
-          onDragEnter={handleDragEnter}
-          onDragOver={handleDragOver}
-          onDragLeave={handleDragLeave}
-          onDrop={handleDrop}
-          className={`relative rounded-2xl border bg-white transition-all ${
-            isDragging
-              ? 'border-[#18181B] ring-3 ring-[#18181B]/8 shadow-md'
-              : isStreaming
-                ? 'border-blue-300/90 shadow-xs'
-                : 'border-[#DFDFDB] focus-within:border-[#18181B]/65 focus-within:shadow-sm shadow-2xs'
-          }`}
-        >
-          {/* 拖入文件时的优雅虚线高亮覆盖提示层 */}
-          {isDragging && (
-            <div className="pointer-events-none absolute inset-1.5 z-20 rounded-xl border-2 border-dashed border-[#18181B]/35 bg-[#FAF9F7]/95 backdrop-blur-[2px] flex items-center justify-center gap-2 text-xs font-medium text-[#18181B]">
-              <Upload className="w-4 h-4 text-[#18181B]" />
-              <span>松开以添加文件或图片附件</span>
-            </div>
-          )}
-
-          {/* 精致的附件预览条（图片圆角缩略图 + 文件信息胶囊） */}
-          {attachments.length > 0 && (
-            <div className="px-3.5 pt-3 pb-1 flex flex-wrap items-center gap-2">
-              {/* 图片缩略图组 */}
-              {imageAttachments.map((img) => (
-                <div
-                  key={img.id}
-                  className="relative group w-14 h-14 rounded-xl border border-[#E5E5E2] overflow-hidden bg-[#F8F8F6] shadow-2xs shrink-0"
-                  title={`${img.name}${img.sizeBytes ? ` (${formatFileSize(img.sizeBytes)})` : ''}`}
+        {/* 已添加的图片缩略图与文件胶囊预览条 */}
+        {attachments.length > 0 && (
+          <div className="px-3.5 pt-3 pb-1 flex flex-wrap items-center gap-2">
+            {imageAttachments.map((img) => (
+              <div
+                key={img.id}
+                className="relative group w-12 h-12 rounded-xl border border-zinc-200 overflow-hidden bg-white shrink-0"
+                title={`${img.name}${img.sizeBytes ? ` (${formatFileSize(img.sizeBytes)})` : ''}`}
+              >
+                {img.base64Data && (
+                  <img
+                    src={`data:${img.mimeType};base64,${img.base64Data}`}
+                    alt={img.name}
+                    className="w-full h-full object-cover"
+                  />
+                )}
+                <button
+                  type="button"
+                  onClick={() => removeAttachment(img.id)}
+                  className="absolute top-0.5 right-0.5 p-0.5 rounded-full bg-black/70 text-white opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
+                  title="移除图片"
                 >
-                  {img.base64Data && (
-                    <img
-                      src={`data:${img.mimeType};base64,${img.base64Data}`}
-                      alt={img.name}
-                      className="w-full h-full object-cover"
-                    />
+                  <X className="w-2.5 h-2.5" />
+                </button>
+              </div>
+            ))}
+
+            {fileAttachments.map((file) => {
+              const sizeText = formatFileSize(file.sizeBytes);
+              const relHint = file.relativePath?.replace(/\\/g, '/');
+              return (
+                <div
+                  key={file.id}
+                  title={file.filePath || relHint || file.name}
+                  className="group inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-lg bg-white border border-zinc-200/90 text-xs max-w-[230px]"
+                >
+                  {isCodeFileName(file.name) ? (
+                    <FileCode2 className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                  ) : (
+                    <FileText className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                  )}
+                  <span className="font-medium text-zinc-800 truncate">{file.name}</span>
+                  {sizeText && (
+                    <span className="text-[10px] text-zinc-400 shrink-0 tabular-nums">
+                      {sizeText}
+                    </span>
                   )}
                   <button
                     type="button"
-                    onClick={() => removeAttachment(img.id)}
-                    className="absolute top-1 right-1 p-0.5 rounded-full bg-black/70 text-white opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer"
-                    title="移除此图片"
+                    onClick={() => removeAttachment(file.id)}
+                    className="p-0.5 rounded text-zinc-400 hover:text-zinc-800 hover:bg-zinc-100 transition-colors cursor-pointer shrink-0"
+                    title="移除附件"
                   >
                     <X className="w-3 h-3" />
                   </button>
                 </div>
-              ))}
+              );
+            })}
+          </div>
+        )}
 
-              {/* 文件附件胶囊组 */}
-              {fileAttachments.map((file) => {
-                const sizeText = formatFileSize(file.sizeBytes);
-                const relHint = file.relativePath?.replace(/\\/g, '/');
-                const showRelSubtitle = relHint && relHint !== file.name;
-                const tooltipParts = [
-                  file.filePath || relHint || file.name,
-                  sizeText ? `大小：${sizeText}` : '工作区文件引用（由 Pi 原生 read 按需读取）',
-                  file.textPreview ? `\n预览：\n${file.textPreview}` : '',
-                ].filter(Boolean);
+        {/* 多行自适应文本输入区 */}
+        <textarea
+          ref={textareaRef}
+          rows={1}
+          value={value}
+          onChange={(e) => {
+            onChange(e.target.value);
+            setCursorPos(e.target.selectionStart ?? e.target.value.length);
+          }}
+          onSelect={(e) => {
+            const target = e.target as HTMLTextAreaElement;
+            setCursorPos(target.selectionStart ?? 0);
+          }}
+          onKeyDown={handleKeyDown}
+          onPaste={handlePaste}
+          placeholder={
+            isStreaming
+              ? '补充指令以插话或排队… (Esc 停止)'
+              : '输入任务或提问… (@ 引用文件，/ 命令)'
+          }
+          className="w-full px-4 pt-3.5 pb-1.5 text-[14px] leading-relaxed text-[#18181B] placeholder:text-zinc-400 bg-transparent resize-none focus:outline-none max-h-44"
+        />
 
-                return (
-                  <div
-                    key={file.id}
-                    title={tooltipParts.join('\n')}
-                    className="group inline-flex items-center gap-2 pl-2.5 pr-1.5 py-1.5 rounded-xl bg-[#F7F7F5] hover:bg-[#F2F2EE] border border-[#E6E6E2] transition-colors max-w-[250px]"
-                  >
-                    <div className="w-6 h-6 rounded-lg bg-white border border-[#EAEAE6] flex items-center justify-center shrink-0">
-                      {isCodeFileName(file.name) ? (
-                        <FileCode2 className="w-3.5 h-3.5 text-[#3F3F46]" />
-                      ) : (
-                        <FileText className="w-3.5 h-3.5 text-[#71717A]" />
-                      )}
-                    </div>
+        {/* ========== 对话框底部内聚工具栏（模型 / 思考 / 附件 / 上下文水位 / 发送） ========== */}
+        <div
+          ref={dropdownHostRef}
+          className="px-2.5 pb-2.5 pt-1 flex items-center justify-between gap-2 select-none"
+        >
+          {/* 左侧一组：附件图标 + @图标 + 分隔细点 + 模型选择微下拉 + 思考强度微下拉 */}
+          <div className="flex items-center gap-0.5 min-w-0 flex-1">
+            {/* 1. 添加文件或图片附件（仅图标） */}
+            <button
+              type="button"
+              onClick={() => void handlePickNativeAttachments()}
+              className="p-1.5 rounded-lg text-zinc-500 hover:bg-zinc-200/60 hover:text-zinc-900 transition-colors cursor-pointer shrink-0"
+              title="添加文件或图片附件"
+            >
+              <Paperclip className="w-4 h-4" />
+            </button>
 
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-xs font-medium text-[#18181B] truncate">
-                          {file.name}
-                        </span>
-                        <span className="text-[10px] text-[#8E8E93] shrink-0 tabular-nums">
-                          {sizeText || '引用'}
-                        </span>
-                      </div>
-                      {showRelSubtitle && (
-                        <div className="text-[10px] font-mono text-[#8E8E93] truncate">
-                          {relHint}
-                        </div>
-                      )}
-                    </div>
+            {/* 2. @ 引用工作区文件（仅图标） */}
+            <button
+              type="button"
+              onClick={handleTriggerAtButton}
+              className="p-1.5 rounded-lg text-zinc-500 hover:bg-zinc-200/60 hover:text-zinc-900 transition-colors cursor-pointer shrink-0"
+              title="引用工作区文件"
+            >
+              <AtSign className="w-4 h-4" />
+            </button>
 
-                    <button
-                      type="button"
-                      onClick={() => removeAttachment(file.id)}
-                      className="p-1 rounded-lg text-[#8E8E93] hover:text-[#18181B] hover:bg-[#E5E5E0] transition-colors cursor-pointer shrink-0"
-                      title="移除此文件附件"
-                    >
-                      <X className="w-3 h-3" />
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          )}
+            {/* 浏览器降级隐藏文件选择器 */}
+            <input
+              ref={anyFileInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files) void handleBrowserFilesSelected(e.target.files);
+                e.target.value = '';
+              }}
+            />
 
-          {/* 多行自适应文本输入区 */}
-          <textarea
-            ref={textareaRef}
-            rows={2}
-            value={value}
-            onChange={(e) => {
-              onChange(e.target.value);
-              setCursorPos(e.target.selectionStart ?? e.target.value.length);
-            }}
-            onSelect={(e) => {
-              const target = e.target as HTMLTextAreaElement;
-              setCursorPos(target.selectionStart ?? 0);
-            }}
-            onKeyDown={handleKeyDown}
-            onPaste={handlePaste}
-            placeholder={
-              isStreaming
-                ? 'Pi 正在执行中… 输入补充指令可随时 Steer 纠偏或 FollowUp 排队（Esc 停止）'
-                : '向 Pi 发送任务… 输入 @ 引用工作区文件，/ 呼出命令，支持拖拽文件或 Ctrl+V 粘贴截图'
-            }
-            className="w-full px-4 pt-3 pb-1.5 text-[13.5px] leading-relaxed text-[#18181B] placeholder:text-[#9B9A97] bg-transparent resize-none focus:outline-none max-h-44"
-          />
+            {/* 分隔细点 */}
+            <span className="w-1 h-1 rounded-full bg-zinc-300 mx-1 shrink-0" />
 
-          {/* 底部工具入口与发送控制栏 */}
-          <div className="px-3 pb-2.5 pt-1 flex items-center justify-between gap-2">
-            {/* 左下角：回形针添加附件 + 添加图片 + @ 工作区引用 */}
-            <div className="flex items-center gap-1">
+            {/* 3. 模型选择微下拉器（无可用模型时显示“选择/配置模型 →”直达设置中心） */}
+            {models.length === 0 ? (
               <button
                 type="button"
-                onClick={() => void handlePickNativeAttachments()}
-                className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs text-[#64666A] hover:bg-[#F3F3F0] hover:text-[#18181B] transition-colors cursor-pointer"
-                title="添加本地代码、文档或图片附件（也可直接拖拽文件到输入框）"
+                onClick={onOpenModelSettings}
+                className="inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[12px] font-medium text-zinc-500 hover:bg-zinc-200/60 hover:text-zinc-900 transition-colors cursor-pointer truncate"
+                title="点击打开模型与账号设置中心"
               >
-                <Paperclip className="w-3.5 h-3.5" />
-                <span>附件</span>
+                <span className="truncate">选择/配置模型 →</span>
               </button>
-
-              <button
-                type="button"
-                onClick={() => imageInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-xs text-[#64666A] hover:bg-[#F3F3F0] hover:text-[#18181B] transition-colors cursor-pointer"
-                title="添加本地图片（同样支持直接 Ctrl+V 粘贴截图）"
-              >
-                <ImagePlus className="w-3.5 h-3.5" />
-                <span>图片</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleTriggerAtButton}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-xs text-[#64666A] hover:bg-[#F3F3F0] hover:text-[#18181B] transition-colors cursor-pointer"
-                title="快速搜索并引用当前工作区文件 (@)"
-              >
-                <AtSign className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">文件</span>
-              </button>
-
-              {/* 浏览器降级或通用文件多选隐藏 input */}
-              <input
-                ref={anyFileInputRef}
-                type="file"
-                multiple
-                className="hidden"
-                onChange={(e) => {
-                  if (e.target.files) void handleBrowserFilesSelected(e.target.files);
-                  e.target.value = '';
-                }}
-              />
-
-              {/* 纯图片多选隐藏 input */}
-              <input
-                ref={imageInputRef}
-                type="file"
-                accept="image/png,image/jpeg,image/webp,image/gif"
-                multiple
-                className="hidden"
-                onChange={(e) => {
-                  if (e.target.files) void handleBrowserFilesSelected(e.target.files);
-                  e.target.value = '';
-                }}
-              />
-            </div>
-
-            {/* 右下角：空闲态=发送；流式运行态=Steer 纠偏 + FollowUp 排队 + 停止 */}
-            <div className="flex items-center gap-1.5">
-              {isStreaming ? (
-                <>
-                  <button
-                    type="button"
-                    disabled={!connected || !hasPayload}
-                    onClick={() => dispatchMessage('steer')}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-blue-600 text-white text-xs font-medium hover:bg-blue-700 disabled:opacity-40 transition-colors cursor-pointer"
-                    title="Steer：等当前工具跑完立即纠正方向"
-                  >
-                    <CornerDownRight className="w-3.5 h-3.5" />
-                    Steer 纠偏
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!connected || !hasPayload}
-                    onClick={() => dispatchMessage('followUp')}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[#DCDCD8] bg-white text-xs font-medium text-[#18181B] hover:bg-[#F6F6F4] disabled:opacity-40 transition-colors cursor-pointer"
-                    title="FollowUp：等本轮任务彻底完成后自动接着做"
-                  >
-                    <Clock className="w-3.5 h-3.5" />
-                    FollowUp 排队
-                  </button>
-                  <button
-                    type="button"
-                    onClick={onAbort}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-red-600 text-white text-xs font-medium hover:bg-red-700 transition-colors cursor-pointer"
-                    title="中止当前运行（Esc）"
-                  >
-                    <Square className="w-3 h-3 fill-current" />
-                    停止
-                  </button>
-                </>
-              ) : (
+            ) : (
+              <div className="relative min-w-0">
                 <button
                   type="button"
-                  disabled={!connected || !hasPayload}
-                  onClick={() => dispatchMessage('prompt')}
-                  className="inline-flex items-center gap-1.5 h-7 px-3 rounded-xl bg-[#18181B] text-white text-xs font-medium hover:bg-[#27272A] disabled:bg-[#E4E4E0] disabled:text-[#9B9A97] transition-all cursor-pointer shadow-2xs"
-                  title={connected ? '发送消息（Enter）' : '等待连接原生 Pi RPC 内核'}
+                  onClick={() =>
+                    setOpenDropdown((cur) => (cur === 'model' ? null : 'model'))
+                  }
+                  className={`inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[12px] font-medium transition-colors cursor-pointer max-w-[170px] sm:max-w-[220px] ${
+                    openDropdown === 'model'
+                      ? 'bg-zinc-200/70 text-zinc-900'
+                      : 'text-zinc-600 hover:bg-zinc-200/60 hover:text-zinc-900'
+                  }`}
+                  title={`当前模型：${activeModel?.provider || ''}/${currentModelDisplay}`}
                 >
-                  <ArrowUp className="w-3.5 h-3.5 stroke-[2.25]" />
-                  <span>发送</span>
+                  <span className="truncate">{currentModelDisplay}</span>
+                  <ChevronDown className="w-3 h-3 text-zinc-400 shrink-0" />
                 </button>
+
+                {openDropdown === 'model' && (
+                  <div
+                    className={`pi-popover-enter absolute ${microDropdownPositionClass} left-0 w-64 rounded-xl bg-white border border-zinc-200/90 shadow-lg py-1 z-40`}
+                  >
+                    <div className="max-h-60 overflow-y-auto py-0.5">
+                      {models.map((m) => {
+                        const isCurrent =
+                          activeModel?.provider === m.provider && activeModel?.id === m.id;
+                        return (
+                          <button
+                            key={`${m.provider}::${m.id}`}
+                            type="button"
+                            onClick={() => {
+                              onSelectModel(m.provider, m.id);
+                              setOpenDropdown(null);
+                            }}
+                            className={`w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 text-[12px] transition-colors cursor-pointer ${
+                              isCurrent
+                                ? 'bg-zinc-100/90 text-zinc-900 font-medium'
+                                : 'text-zinc-700 hover:bg-zinc-50'
+                            }`}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate">{m.id}</div>
+                              <div className="text-[10.5px] text-zinc-400 truncate">
+                                {m.provider}
+                              </div>
+                            </div>
+                            {isCurrent && (
+                              <Check className="w-3.5 h-3.5 text-zinc-900 shrink-0" />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="mt-1 pt-1 border-t border-zinc-100 px-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOpenDropdown(null);
+                          onOpenModelSettings();
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-lg text-left text-[11.5px] text-zinc-500 hover:text-zinc-900 hover:bg-zinc-50 flex items-center gap-1.5 transition-colors cursor-pointer"
+                      >
+                        <Settings className="w-3.5 h-3.5" />
+                        <span>管理模型与账号…</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 4. 思考强度微下拉器 */}
+            <div className="relative shrink-0">
+              <button
+                type="button"
+                onClick={() =>
+                  setOpenDropdown((cur) => (cur === 'thinking' ? null : 'thinking'))
+                }
+                className={`inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[12px] transition-colors cursor-pointer ${
+                  openDropdown === 'thinking'
+                    ? 'bg-zinc-200/70 text-zinc-900 font-medium'
+                    : 'text-zinc-500 hover:bg-zinc-200/60 hover:text-zinc-900'
+                }`}
+                title="切换思考推理强度"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                <span>{formatThinkingLabel(thinkingLevel)}</span>
+                <ChevronDown className="w-3 h-3 text-zinc-400 shrink-0" />
+              </button>
+
+              {openDropdown === 'thinking' && (
+                <div
+                  className={`pi-popover-enter absolute ${microDropdownPositionClass} left-0 w-36 rounded-xl bg-white border border-zinc-200/90 shadow-lg py-1 z-40`}
+                >
+                  {effectiveThinkingLevels.map((lv) => {
+                    const isCurrent = lv === thinkingLevel;
+                    return (
+                      <button
+                        key={lv}
+                        type="button"
+                        onClick={() => {
+                          onSelectThinking(lv);
+                          setOpenDropdown(null);
+                        }}
+                        className={`w-full px-3 py-1.5 text-left flex items-center justify-between text-[12px] transition-colors cursor-pointer ${
+                          isCurrent
+                            ? 'bg-zinc-100/90 text-zinc-900 font-medium'
+                            : 'text-zinc-600 hover:bg-zinc-50'
+                        }`}
+                      >
+                        <span>{formatThinkingLabel(lv)}</span>
+                        {isCurrent && <Check className="w-3.5 h-3.5 text-zinc-900 shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
               )}
             </div>
           </div>
-        </div>
 
-        {/* 6. 扩展挂载在输入框下方的 Widget（belowEditor） */}
-        {belowWidgets.map((w) => (
-          <div
-            key={w.key}
-            className="px-3.5 py-2 rounded-xl bg-[#F8F8F6] border border-[#E6E6E2] font-mono text-[11px] text-[#57585A] whitespace-pre-wrap"
-          >
-            {w.lines.join('\n')}
+          {/* 右侧一组：按需显示的上下文百分比微标 + 32x32 圆形发送/运行控制按钮 */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            {/* 1. 上下文百分比微标（仅在 contextPercent > 0 或正在压缩时展示，空会话 0% 完全隐藏） */}
+            {(contextPercent > 0 || isCompacting) && (
+              <button
+                type="button"
+                disabled={!connected || isCompacting}
+                onClick={onCompact}
+                className={`h-6 px-1.5 rounded-md font-mono text-[11px] tabular-nums transition-colors cursor-pointer ${
+                  contextPercent >= 85
+                    ? 'text-rose-600 hover:bg-rose-50'
+                    : contextPercent >= 65
+                      ? 'text-amber-600 hover:bg-amber-50'
+                      : 'text-zinc-400 hover:text-zinc-700 hover:bg-zinc-200/60'
+                }`}
+                title={`上下文已用 ${contextPercent}%（累计 ${sessionStats?.tokens.total ?? 0} tokens）\n点击执行 /compact 压缩上下文`}
+              >
+                {isCompacting ? '压缩中…' : `${contextPercent}%`}
+              </button>
+            )}
+
+            {/* 2. 发送 / 运行中控制按钮 */}
+            {isStreaming ? (
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={!connected || !hasPayload}
+                  onClick={() => dispatchMessage('steer')}
+                  className="h-7 px-2.5 rounded-full bg-zinc-900 text-white text-[11.5px] font-medium hover:bg-zinc-800 disabled:opacity-30 disabled:cursor-not-allowed transition-all cursor-pointer"
+                  title="Steer：当前工具结束后立即插话纠偏（Enter）"
+                >
+                  Steer
+                </button>
+                <button
+                  type="button"
+                  disabled={!connected || !hasPayload}
+                  onClick={() => dispatchMessage('followUp')}
+                  className="h-7 px-2.5 rounded-full bg-white border border-zinc-200 text-zinc-700 text-[11.5px] font-medium hover:bg-zinc-50 disabled:opacity-35 disabled:cursor-not-allowed transition-all cursor-pointer"
+                  title="排队：当前轮次完成后自动接着执行"
+                >
+                  排队
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onAbort}
+                  className="w-8 h-8 rounded-full bg-[#18181B] hover:bg-red-600 text-white flex items-center justify-center transition-colors cursor-pointer shadow-2xs"
+                  title="停止运行 (Esc)"
+                >
+                  <Square className="w-3 h-3 fill-current" />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                disabled={!connected || !hasPayload}
+                onClick={() => dispatchMessage('prompt')}
+                className={`w-8 h-8 rounded-full flex items-center justify-center transition-all ${
+                  connected && hasPayload
+                    ? 'bg-[#18181B] text-white hover:bg-zinc-800 shadow-2xs cursor-pointer'
+                    : 'bg-zinc-200/80 text-zinc-400 cursor-not-allowed'
+                }`}
+                title={connected ? '发送 (Enter)' : '等待连接 Pi RPC'}
+              >
+                <ArrowUp className="w-4 h-4 stroke-[2.25]" />
+              </button>
+            )}
           </div>
-        ))}
+        </div>
       </div>
+
+      {/* 6. 扩展挂载在输入框下方的 Widget（平时为空） */}
+      {belowWidgets.map((w) => (
+        <div
+          key={w.key}
+          className="px-3.5 py-2 rounded-xl bg-[#F8F9FA] border border-[#ECECEE] font-mono text-[11px] text-zinc-600 whitespace-pre-wrap"
+        >
+          {w.lines.join('\n')}
+        </div>
+      ))}
     </div>
   );
 };

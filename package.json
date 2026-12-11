@@ -23,7 +23,7 @@
   "scripts": {
     "dev:renderer": "vite",
     "build:electron": "tsc -p tsconfig.electron.json",
-    "dev": "concurrently -k -n VITE,ELECTRON \"npm run dev:renderer\" \"npm run build:electron && wait-on http://127.0.0.1:5174 && electron .\"",
+    "dev": "concurrently -k -n VITE,ELECTRON \"npm run dev:renderer\" \"npm run build:electron && wait-on http://127.0.0.1:5174 && set PI_SHELL_DEV=1&& electron . --dev\"",
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.electron.json && vite build",
     "start": "npm run build && electron .",
     "dist:win": "npm run build && electron-builder --win"
@@ -44,7 +44,7 @@
       "package.json"
     ],
     "win": {
-      "icon": "build/icon.svg",
+      "icon": "build/icon.ico",
       "target": [
         {
           "target": "nsis",

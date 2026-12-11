@@ -15,6 +15,7 @@
  */
 import { execFile, spawn } from 'child_process';
 import fs from 'fs';
+import https from 'https';
 import path from 'path';
 import {
   buildPiChildEnv,
@@ -53,6 +54,26 @@ export interface PiUpdateRunResult {
   success: boolean;
   output: string;
   newVersion: string;
+}
+
+/** Pi Shell 外壳客户端自身的 GitHub 更新检测状态 */
+export interface ShellUpdateStatus {
+  currentVersion: string;
+  repoSlug: string;
+  mode: 'git' | 'release' | 'unconfigured';
+  latestVersionOrCommit?: string;
+  hasUpdate: boolean;
+  releaseUrl?: string;
+  checkedAt: number;
+  message?: string;
+}
+
+/** 执行一键更新 Pi Shell 外壳后的运行结果 */
+export interface ShellUpdateRunResult {
+  success: boolean;
+  output: string;
+  needRelaunch?: boolean;
+  releaseUrl?: string;
 }
 
 /** 输入框待发送的图片或本地文件附件对象 */
@@ -249,13 +270,23 @@ function writeJsonObjectAtomic(filePath: string, data: Record<string, unknown>):
   fs.renameSync(tempPath, filePath);
 }
 
-/** 异步运行外部命令并捕获 stdout / stderr（自带超时保护） */
+/** 异步运行外部命令并捕获 stdout / stderr（自带超时保护与可选工作目录） */
 function execCommandAsync(
   command: string,
   args: string[],
-  options: { timeoutMs?: number; useShell?: boolean; agentDir?: string } = {}
+  options: {
+    timeoutMs?: number;
+    useShell?: boolean;
+    agentDir?: string;
+    cwd?: string;
+    extraEnv?: Record<string, string>;
+  } = {}
 ): Promise<{ code: number; stdout: string; stderr: string }> {
-  const { timeoutMs = 8000, useShell = false, agentDir } = options;
+  const { timeoutMs = 8000, useShell = false, agentDir, cwd, extraEnv } = options;
+  const childEnv: NodeJS.ProcessEnv = {
+    ...buildPiChildEnv(agentDir),
+    ...(extraEnv || {}),
+  };
   return new Promise((resolve) => {
     execFile(
       command,
@@ -263,10 +294,11 @@ function execCommandAsync(
       {
         encoding: 'utf8',
         timeout: timeoutMs,
-        maxBuffer: 4 * 1024 * 1024,
+        maxBuffer: 8 * 1024 * 1024,
         windowsHide: true,
         shell: useShell,
-        env: buildPiChildEnv(agentDir),
+        cwd: cwd && fs.existsSync(cwd) ? cwd : undefined,
+        env: childEnv,
       },
       (err, stdout, stderr) => {
         const exitCode =
@@ -1022,4 +1054,651 @@ export async function listWorkspaceFiles(
 
   scored.sort((a, b) => b.score - a.score || a.file.length - b.file.length || a.file.localeCompare(b.file));
   return scored.slice(0, 150).map((item) => item.file);
+}
+
+// ============================================================================
+// 四、Pi Shell 外壳自身 GitHub 双模式更新引擎（源码 Git / 安装包 Release）
+// ============================================================================
+
+/** 解析 Pi Shell 项目根目录（兼容 dist-electron 编译产物目录与源码目录） */
+function resolveShellProjectRoot(): string {
+  return path.resolve(__dirname, '..');
+}
+
+/** 判断当前是否运行在打包后的安装版 / 便携版 Electron 环境中 */
+function isShellPackaged(): boolean {
+  return Boolean(getElectronModule()?.app?.isPackaged);
+}
+
+/** 读取当前 Pi Shell 客户端版本号（源自项目 package.json） */
+function readShellCurrentVersion(): string {
+  try {
+    const pkgPath = path.join(resolveShellProjectRoot(), 'package.json');
+    const pkg = readJsonObjectSafe(pkgPath);
+    if (typeof pkg.version === 'string' && pkg.version.trim()) {
+      return pkg.version.trim().replace(/^[vV]/, '');
+    }
+  } catch {
+    // 忽略异常回退默认版本号
+  }
+  return '0.2.0';
+}
+
+/**
+ * 解析本机可用的 Git 可执行文件路径
+ * 兼容标准 Git for Windows、用户便携安装以及 WinGet MinGit（即使父进程未刷新 PATH 也能精准定位）
+ */
+function resolveGitExecutable(): string {
+  if (process.platform !== 'win32') {
+    return 'git';
+  }
+  const rawPath = process.env.Path || process.env.PATH || '';
+  const localAppData = process.env.LOCALAPPDATA || '';
+  const candidates: string[] = [
+    ...rawPath
+      .split(';')
+      .map((d) => d.trim())
+      .filter(Boolean)
+      .map((d) => path.join(d, 'git.exe')),
+    'C:\\Program Files\\Git\\cmd\\git.exe',
+    'C:\\Program Files\\Git\\bin\\git.exe',
+    'C:\\Program Files (x86)\\Git\\cmd\\git.exe',
+    localAppData ? path.join(localAppData, 'Programs', 'Git', 'cmd', 'git.exe') : '',
+  ].filter(Boolean);
+
+  // 自动探测 WinGet 安装的 Git.Git / Git.MinGit 包目录
+  if (localAppData) {
+    const wingetPkgRoot = path.join(localAppData, 'Microsoft', 'WinGet', 'Packages');
+    if (fs.existsSync(wingetPkgRoot)) {
+      try {
+        for (const entry of fs.readdirSync(wingetPkgRoot, { withFileTypes: true })) {
+          if (entry.isDirectory() && entry.name.startsWith('Git.')) {
+            candidates.push(path.join(wingetPkgRoot, entry.name, 'cmd', 'git.exe'));
+          }
+        }
+      } catch {
+        // 忽略目录枚举异常
+      }
+    }
+  }
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return 'git';
+}
+
+/**
+ * 从用户输入的 `owner/repo` 或完整 GitHub HTTPS/SSH URL 中提取规范的 `owner/repo`
+ * 若输入不合法则返回空字符串
+ */
+export function parseGitHubRepoSlug(rawInput: string): string {
+  const trimmed = (rawInput || '').trim();
+  if (!trimmed) return '';
+
+  // 1. 兼容完整 GitHub URL（HTTPS 或 SSH git@github.com:owner/repo.git）
+  const urlMatch = trimmed.match(
+    /github\.com[:/]([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:\/.*)?$/i
+  );
+  if (urlMatch) {
+    const owner = urlMatch[1];
+    const repo = urlMatch[2].replace(/\.git$/i, '');
+    if (owner && repo) return `${owner}/${repo}`;
+  }
+
+  // 2. 兼容标准简写 `owner/repo`
+  const slugMatch = trimmed.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?$/);
+  if (slugMatch) {
+    const owner = slugMatch[1];
+    const repo = slugMatch[2].replace(/\.git$/i, '');
+    if (owner && repo) return `${owner}/${repo}`;
+  }
+
+  return '';
+}
+
+/** 获取 `<agent-dir>/pi-shell-meta.json` 配置文件路径（仅存 repoSlug 字段） */
+function getShellMetaFilePath(): string {
+  return path.join(resolvePiAgentDir(), 'pi-shell-meta.json');
+}
+
+/** 探测当前项目目录是否存在 `.git` 以及 `git remote get-url origin` 对应的 GitHub 仓库标识 */
+async function detectLocalGitOrigin(projectRoot: string): Promise<{
+  hasDotGit: boolean;
+  originUrl: string;
+  originSlug: string;
+}> {
+  const dotGitPath = path.join(projectRoot, '.git');
+  if (!fs.existsSync(dotGitPath)) {
+    return { hasDotGit: false, originUrl: '', originSlug: '' };
+  }
+
+  const gitBin = resolveGitExecutable();
+  const res = await execCommandAsync(gitBin, ['remote', 'get-url', 'origin'], {
+    cwd: projectRoot,
+    timeoutMs: 3000,
+  });
+
+  if (res.code === 0 && res.stdout.trim()) {
+    const originUrl = res.stdout.trim();
+    return {
+      hasDotGit: true,
+      originUrl,
+      originSlug: parseGitHubRepoSlug(originUrl),
+    };
+  }
+
+  return { hasDotGit: true, originUrl: '', originSlug: '' };
+}
+
+/** 向 GitHub REST API 发起轻量只读 JSON 查询（内置 6 秒超时与重定向处理，离线绝不崩溃） */
+function fetchGitHubApiJson(
+  urlStr: string,
+  timeoutMs = 6000,
+  redirectDepth = 0
+): Promise<{ status: number; data: Record<string, unknown> | null; error?: string }> {
+  return new Promise((resolve) => {
+    if (redirectDepth > 3) {
+      resolve({ status: 0, data: null, error: 'Too many redirects' });
+      return;
+    }
+
+    let settled = false;
+    const finish = (result: { status: number; data: Record<string, unknown> | null; error?: string }) => {
+      if (!settled) {
+        settled = true;
+        resolve(result);
+      }
+    };
+
+    try {
+      const req = https.get(
+        urlStr,
+        {
+          headers: {
+            'User-Agent': 'Pi-Shell-Desktop-Updater',
+            Accept: 'application/vnd.github+json',
+          },
+          timeout: timeoutMs,
+        },
+        (res) => {
+          const status = res.statusCode || 0;
+          if (
+            (status === 301 || status === 302 || status === 307 || status === 308) &&
+            res.headers.location
+          ) {
+            res.resume();
+            fetchGitHubApiJson(res.headers.location, timeoutMs, redirectDepth + 1).then(finish);
+            return;
+          }
+
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk: Buffer) => chunks.push(chunk));
+          res.on('end', () => {
+            const raw = Buffer.concat(chunks).toString('utf8');
+            try {
+              const parsed = raw ? JSON.parse(raw) : null;
+              finish({
+                status,
+                data: parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null,
+              });
+            } catch {
+              finish({ status, data: null });
+            }
+          });
+        }
+      );
+
+      req.on('timeout', () => {
+        req.destroy();
+        finish({ status: 0, data: null, error: 'timeout' });
+      });
+      req.on('error', (err) => {
+        finish({ status: 0, data: null, error: err.message });
+      });
+    } catch (err) {
+      finish({ status: 0, data: null, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+}
+
+/**
+ * 保存绑定的 Pi Shell GitHub 仓库标识（`<agent-dir>/pi-shell-meta.json` 仅存一个 `repoSlug` 字段）
+ * 保存后立即执行一次 `checkShellUpdate()` 返回最新检测状态
+ */
+export async function saveShellRepoConfig(repoSlug: string): Promise<ShellUpdateStatus> {
+  const trimmed = (repoSlug || '').trim();
+  const metaPath = getShellMetaFilePath();
+
+  // 允许清空仓库绑定
+  if (!trimmed) {
+    writeJsonObjectAtomic(metaPath, { repoSlug: '' });
+    return checkShellUpdate();
+  }
+
+  const normalized = parseGitHubRepoSlug(trimmed);
+  if (!normalized) {
+    return {
+      currentVersion: readShellCurrentVersion(),
+      repoSlug: trimmed,
+      mode: 'unconfigured',
+      hasUpdate: false,
+      checkedAt: Date.now(),
+      message: '仓库格式无效，请输入 GitHub 用户名/仓库名（例如 yourname/pi-shell）',
+    };
+  }
+
+  // 严格按契约仅持久化唯一字段 repoSlug
+  writeJsonObjectAtomic(metaPath, { repoSlug: normalized });
+  return checkShellUpdate();
+}
+
+/**
+ * 检查 Pi Shell 桌面外壳客户端自身的 GitHub 更新状态：
+ * - 未配置 repoSlug 且无 git origin：返回 `mode: 'unconfigured'` 引导绑定；
+ * - 未打包源码目录（含 `.git` 与 `origin`）：优先通过 `git fetch origin --quiet`（6s 超时）对比本地 HEAD 与远端新提交；
+ * - 打包安装版（或本地尚未配置 git origin 远端）：请求 GitHub Releases / Commits API 精准判断是否有新版！
+ */
+export async function checkShellUpdate(): Promise<ShellUpdateStatus> {
+  const currentVersion = readShellCurrentVersion();
+  const projectRoot = resolveShellProjectRoot();
+  const packaged = isShellPackaged();
+
+  let savedSlug = '';
+  try {
+    const metaDoc = readJsonObjectSafe(getShellMetaFilePath());
+    if (typeof metaDoc.repoSlug === 'string') {
+      savedSlug = parseGitHubRepoSlug(metaDoc.repoSlug);
+    }
+  } catch {
+    // 忽略异常元数据文件
+  }
+
+  const gitInfo = packaged
+    ? { hasDotGit: false, originUrl: '', originSlug: '' }
+    : await detectLocalGitOrigin(projectRoot);
+
+  const repoSlug = savedSlug || gitInfo.originSlug;
+  if (!repoSlug) {
+    return {
+      currentVersion,
+      repoSlug: '',
+      mode: 'unconfigured',
+      hasUpdate: false,
+      checkedAt: Date.now(),
+      message: '绑定你的 GitHub 仓库后即可一键检测与拉取外壳更新',
+    };
+  }
+
+  const gitBin = resolveGitExecutable();
+  const originMatchesSlug =
+    Boolean(gitInfo.originUrl) &&
+    (!gitInfo.originSlug || gitInfo.originSlug.toLowerCase() === repoSlug.toLowerCase());
+
+  // 模式 A：未打包源码目录且本地已连接匹配的 git origin 远端 -> 直接 git fetch 对比提交
+  if (!packaged && gitInfo.hasDotGit && originMatchesSlug) {
+    const fetchRes = await execCommandAsync(gitBin, ['fetch', 'origin', '--quiet'], {
+      cwd: projectRoot,
+      timeoutMs: 6000,
+    });
+
+    if (fetchRes.code === 0) {
+      const headRes = await execCommandAsync(gitBin, ['rev-parse', 'HEAD'], {
+        cwd: projectRoot,
+        timeoutMs: 3000,
+      });
+      const localSha = headRes.stdout.trim();
+
+      // 依次探测 origin/main -> origin/master -> FETCH_HEAD
+      let remoteRef = '';
+      let remoteSha = '';
+      for (const candidateRef of ['origin/main', 'origin/master', 'FETCH_HEAD']) {
+        const refRes = await execCommandAsync(gitBin, ['rev-parse', '--verify', candidateRef], {
+          cwd: projectRoot,
+          timeoutMs: 3000,
+        });
+        if (refRes.code === 0 && refRes.stdout.trim()) {
+          remoteRef = candidateRef;
+          remoteSha = refRes.stdout.trim();
+          break;
+        }
+      }
+
+      if (localSha && remoteSha && remoteRef) {
+        const behindRes = await execCommandAsync(
+          gitBin,
+          ['rev-list', '--count', `HEAD..${remoteRef}`],
+          { cwd: projectRoot, timeoutMs: 3000 }
+        );
+        const behindCount =
+          behindRes.code === 0
+            ? parseInt(behindRes.stdout.trim(), 10) || 0
+            : localSha !== remoteSha
+              ? 1
+              : 0;
+
+        return {
+          currentVersion,
+          repoSlug,
+          mode: 'git',
+          latestVersionOrCommit: remoteSha.slice(0, 7),
+          hasUpdate: behindCount > 0,
+          releaseUrl: `https://github.com/${repoSlug}`,
+          checkedAt: Date.now(),
+          message:
+            behindCount > 0
+              ? `检测到远端仓库有 ${behindCount} 个新提交 (${remoteSha.slice(0, 7)})`
+              : `当前已是最新源码版本 (${localSha.slice(0, 7)})`,
+        };
+      }
+    }
+  }
+
+  // 模式 B：请求 GitHub 官方 REST API（优先检查最新 Release，源码模式下进一步回退检查 main 分支最新 Commit）
+  const releaseApi = await fetchGitHubApiJson(
+    `https://api.github.com/repos/${repoSlug}/releases/latest`,
+    6000
+  );
+
+  if (releaseApi.status === 200 && releaseApi.data) {
+    const rawTag = typeof releaseApi.data.tag_name === 'string' ? releaseApi.data.tag_name.trim() : '';
+    const htmlUrl =
+      typeof releaseApi.data.html_url === 'string' && releaseApi.data.html_url.trim()
+        ? releaseApi.data.html_url.trim()
+        : `https://github.com/${repoSlug}/releases/latest`;
+
+    if (rawTag) {
+      const hasUpdate = isSemverNewer(currentVersion, rawTag);
+      return {
+        currentVersion,
+        repoSlug,
+        mode: !packaged && gitInfo.hasDotGit && originMatchesSlug ? 'git' : 'release',
+        latestVersionOrCommit: rawTag,
+        hasUpdate,
+        releaseUrl: htmlUrl,
+        checkedAt: Date.now(),
+        message: hasUpdate
+          ? `发现新版本 ${rawTag}`
+          : `当前客户端已是最新版本 (v${currentVersion})`,
+      };
+    }
+  }
+
+  // 若在未打包源码模式下（仓库尚未发 Release，只有源码 Commit），回退查询 GitHub main 分支最新提交
+  if (!packaged && gitInfo.hasDotGit) {
+    const commitApi = await fetchGitHubApiJson(
+      `https://api.github.com/repos/${repoSlug}/commits/main`,
+      6000
+    );
+    if (commitApi.status === 200 && commitApi.data && typeof commitApi.data.sha === 'string') {
+      const remoteSha = commitApi.data.sha.trim();
+      const headRes = await execCommandAsync(gitBin, ['rev-parse', 'HEAD'], {
+        cwd: projectRoot,
+        timeoutMs: 3000,
+      });
+      const localSha = headRes.stdout.trim();
+
+      // 检查该远端提交是否已存在于本地 git 对象库中（防止本地领先远端时误报有更新）
+      let alreadyHasCommit = localSha === remoteSha;
+      if (!alreadyHasCommit && remoteSha) {
+        const catRes = await execCommandAsync(
+          gitBin,
+          ['cat-file', '-e', `${remoteSha}^{commit}`],
+          { cwd: projectRoot, timeoutMs: 3000 }
+        );
+        alreadyHasCommit = catRes.code === 0;
+      }
+
+      return {
+        currentVersion,
+        repoSlug,
+        mode: 'git',
+        latestVersionOrCommit: remoteSha.slice(0, 7),
+        hasUpdate: !alreadyHasCommit,
+        releaseUrl: `https://github.com/${repoSlug}`,
+        checkedAt: Date.now(),
+        message: !alreadyHasCommit
+          ? `检测到 GitHub 最新提交 (${remoteSha.slice(0, 7)})`
+          : `当前已是最新提交 (${remoteSha.slice(0, 7)})`,
+      };
+    }
+  }
+
+  // 区分“仓库存在但未发布 Release”与“仓库不存在 / 网络离线”
+  if (releaseApi.status === 404) {
+    const repoApi = await fetchGitHubApiJson(`https://api.github.com/repos/${repoSlug}`, 5000);
+    if (repoApi.status === 200) {
+      return {
+        currentVersion,
+        repoSlug,
+        mode: !packaged && gitInfo.hasDotGit ? 'git' : 'release',
+        hasUpdate: false,
+        releaseUrl: `https://github.com/${repoSlug}/releases`,
+        checkedAt: Date.now(),
+        message: '已连接 GitHub 仓库（当前暂未发布新的 Release 版本）',
+      };
+    }
+    return {
+      currentVersion,
+      repoSlug,
+      mode: !packaged && gitInfo.hasDotGit ? 'git' : 'release',
+      hasUpdate: false,
+      releaseUrl: `https://github.com/${repoSlug}`,
+      checkedAt: Date.now(),
+      message: '未找到该公开 GitHub 仓库（若尚未推送到 GitHub，上传后即可直接检测更新）',
+    };
+  }
+
+  return {
+    currentVersion,
+    repoSlug,
+    mode: !packaged && gitInfo.hasDotGit ? 'git' : 'release',
+    hasUpdate: false,
+    releaseUrl: `https://github.com/${repoSlug}`,
+    checkedAt: Date.now(),
+    message: '暂时无法连接 GitHub 检查外壳更新，请稍后重试',
+  };
+}
+
+/**
+ * 执行 Pi Shell 外壳客户端更新：
+ * - 若本地存在 `.git` 且已配置 `origin` 远端（或已绑定公开 GitHub 仓库且拉取源码）：
+ *   执行 `git pull --ff-only` 并运行 `npm run build`，成功后返回 `{ success: true, output, needRelaunch: true }`；
+ * - 若为安装包 Release 模式或无 git 远端：
+ *   存在新 Release 时自动用系统浏览器打开下载页，否则友好提示当前已是最新。
+ */
+export async function runShellUpdate(): Promise<ShellUpdateRunResult> {
+  const projectRoot = resolveShellProjectRoot();
+  const packaged = isShellPackaged();
+  const gitInfo = packaged
+    ? { hasDotGit: false, originUrl: '', originSlug: '' }
+    : await detectLocalGitOrigin(projectRoot);
+
+  // 1. 源码目录且具备 git origin 远端：直接 git pull --ff-only + npm run build
+  if (!packaged && gitInfo.hasDotGit && gitInfo.originUrl) {
+    const gitBin = resolveGitExecutable();
+    const logs: string[] = [];
+
+    logs.push('[Pi Shell] 正在从 Git 远端拉取最新外壳源码: git pull --ff-only ...');
+    const pullRes = await execCommandAsync(gitBin, ['pull', '--ff-only'], {
+      cwd: projectRoot,
+      timeoutMs: 60000,
+    });
+    if (pullRes.stdout.trim()) logs.push(stripAnsi(pullRes.stdout.trim()));
+    if (pullRes.stderr.trim()) logs.push(stripAnsi(pullRes.stderr.trim()));
+
+    if (pullRes.code !== 0) {
+      logs.push('[Pi Shell] git pull 未能快进合并，请确认本地无冲突修改且远端可正常访问。');
+      return {
+        success: false,
+        output: logs.join('\n'),
+      };
+    }
+
+    logs.push('[Pi Shell] 正在重新编译生产客户端: npm run build ...');
+    const npmSpec = resolveNpmLaunchSpec();
+    const buildRes = await execCommandAsync(
+      npmSpec.command,
+      [...npmSpec.prefixArgs, 'run', 'build'],
+      {
+        cwd: projectRoot,
+        timeoutMs: 180000,
+        useShell: npmSpec.useShell,
+        extraEnv: { PI_SHELL_DEV: '' },
+      }
+    );
+    if (buildRes.stdout.trim()) logs.push(stripAnsi(buildRes.stdout.trim()));
+    if (buildRes.stderr.trim()) logs.push(stripAnsi(buildRes.stderr.trim()));
+
+    if (buildRes.code !== 0) {
+      logs.push('[Pi Shell] 客户端构建失败，请检查上方编译日志。');
+      return {
+        success: false,
+        output: logs.join('\n'),
+      };
+    }
+
+    logs.push('[Pi Shell] 外壳更新与构建已完成！点击「立即重启客户端生效」即可切换到最新版本。');
+    return {
+      success: true,
+      output: logs.join('\n'),
+      needRelaunch: true,
+    };
+  }
+
+  // 2. Release 模式或本地尚未设置 git origin 远端
+  const status = await checkShellUpdate();
+  if (status.mode === 'unconfigured' || !status.repoSlug) {
+    return {
+      success: false,
+      output: '尚未绑定 GitHub 仓库，请先在上方填写并保存你的 GitHub 仓库（owner/repo）。',
+    };
+  }
+
+  const targetUrl = status.releaseUrl || `https://github.com/${status.repoSlug}/releases`;
+  if (status.hasUpdate) {
+    const electron = getElectronModule();
+    if (electron?.shell) {
+      await electron.shell.openExternal(targetUrl);
+    }
+    return {
+      success: true,
+      output: `已检测到新版客户端（${status.latestVersionOrCommit || 'latest'}），已在浏览器打开下载页面：${targetUrl}`,
+      needRelaunch: false,
+      releaseUrl: targetUrl,
+    };
+  }
+
+  return {
+    success: true,
+    output: status.message || `当前客户端 v${status.currentVersion} 已是最新版本，无需更新。`,
+    needRelaunch: false,
+    releaseUrl: targetUrl,
+  };
+}
+
+// ============================================================================
+// 五、Windows 原生无黑框桌面快捷方式生成（Pi Shell.lnk）
+// ============================================================================
+
+/**
+ * 在当前用户真实 Windows 桌面目录（`[Environment]::GetFolderPath('Desktop')`）创建 `Pi Shell.lnk`：
+ * - 图标直指 `build/icon.ico,0`（深邃曜石黑 + 纯白 π 专属多尺寸高清图标）；
+ * - TargetPath 直接指向纯 GUI 子系统的 `electron.exe`（或打包后的 `Pi Shell.exe`），
+ *   双击桌面图标 100% 原生秒开、绝不闪现任何命令行黑框！
+ */
+export async function createDesktopShortcut(): Promise<{
+  success: boolean;
+  shortcutPath?: string;
+  error?: string;
+}> {
+  if (process.platform !== 'win32') {
+    return { success: false, error: '当前仅支持在 Windows 系统创建 .lnk 桌面快捷方式' };
+  }
+
+  try {
+    const projectRoot = resolveShellProjectRoot();
+    const packaged = isShellPackaged();
+    let iconPath = path.join(projectRoot, 'build', 'icon.ico');
+
+    // 若 build/icon.ico 意外缺失且生成脚本存在，自动现场补齐图标
+    if (!fs.existsSync(iconPath)) {
+      const genScript = path.join(projectRoot, 'scripts', 'generate-icon.cjs');
+      if (fs.existsSync(genScript)) {
+        await execCommandAsync(process.execPath, [genScript], {
+          cwd: projectRoot,
+          timeoutMs: 10000,
+        });
+      }
+    }
+
+    let targetPath: string;
+    let argsStr: string;
+    let workingDir: string;
+
+    if (packaged) {
+      targetPath = process.execPath;
+      argsStr = '';
+      workingDir = path.dirname(process.execPath);
+      if (!fs.existsSync(iconPath)) {
+        iconPath = process.execPath;
+      }
+    } else {
+      const localElectronExe = path.join(
+        projectRoot,
+        'node_modules',
+        'electron',
+        'dist',
+        'electron.exe'
+      );
+      targetPath = fs.existsSync(localElectronExe) ? localElectronExe : process.execPath;
+      argsStr = `"${projectRoot}"`;
+      workingDir = projectRoot;
+    }
+
+    // PowerShell 单引号字面量安全转义
+    const escPs = (s: string) => s.replace(/'/g, "''");
+    const psScript = [
+      `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8`,
+      `$ErrorActionPreference = 'Stop'`,
+      `$desktop = [Environment]::GetFolderPath('Desktop')`,
+      `if (-not $desktop -or -not (Test-Path -LiteralPath $desktop)) { $desktop = Join-Path $env:USERPROFILE 'Desktop' }`,
+      `$lnkPath = Join-Path $desktop 'Pi Shell.lnk'`,
+      `$ws = New-Object -ComObject WScript.Shell`,
+      `$sc = $ws.CreateShortcut($lnkPath)`,
+      `$sc.TargetPath = '${escPs(targetPath)}'`,
+      `$sc.Arguments = '${escPs(argsStr)}'`,
+      `$sc.WorkingDirectory = '${escPs(workingDir)}'`,
+      `$sc.IconLocation = '${escPs(iconPath)},0'`,
+      `$sc.WindowStyle = 1`,
+      `$sc.Description = 'Pi Shell'`,
+      `$sc.Save()`,
+      `Write-Output $lnkPath`,
+    ].join('\r\n');
+
+    // 采用 UTF-16LE Base64 -EncodedCommand 调用 PowerShell，彻底规避路径空格与中文用户名编码乱码
+    const encodedCmd = Buffer.from(psScript, 'utf16le').toString('base64');
+    const psRes = await execCommandAsync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encodedCmd],
+      { timeoutMs: 10000 }
+    );
+
+    const shortcutPath = psRes.stdout.trim().split(/\r?\n/).pop()?.trim() || '';
+    if (psRes.code === 0 && shortcutPath && fs.existsSync(shortcutPath)) {
+      return { success: true, shortcutPath };
+    }
+
+    return {
+      success: false,
+      error: psRes.stderr.trim() || '创建桌面快捷方式失败',
+    };
+  } catch (err) {
+    return {
+      success: false,
+      error: `创建桌面快捷方式异常：${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
 }

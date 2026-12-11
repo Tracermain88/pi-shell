@@ -19,6 +19,8 @@ import { PiRpcBridge, resolvePiAgentDir } from './piRpcBridge';
 import { scanNativeSessions } from './sessionScanner';
 import {
   checkPiUpdate,
+  checkShellUpdate,
+  createDesktopShortcut,
   getProviderStatuses,
   listWorkspaceFiles,
   loginProviderOAuth,
@@ -27,9 +29,22 @@ import {
   readDroppedFilePaths,
   removeProviderAuth,
   runPiUpdate,
+  runShellUpdate,
   saveLocalProviderEndpoint,
   saveProviderApiKey,
+  saveShellRepoConfig,
 } from './updaterAndAuth';
+
+// 设置 Windows 原生 AppUserModelID，确保任务栏与桌面快捷方式正确绑定专属 π 图标
+app.setAppUserModelId('com.pishell.native');
+
+// 桌面快捷方式直接拉起 electron.exe 时兜底绑定 D 盘原生数据目录，绝不污染 C 盘
+if (
+  (!process.env.PI_CODING_AGENT_DIR || !process.env.PI_CODING_AGENT_DIR.trim()) &&
+  fs.existsSync('D:\\aiwork\\piwork')
+) {
+  process.env.PI_CODING_AGENT_DIR = 'D:\\aiwork\\piwork\\pi-agent';
+}
 
 let mainWindow: BrowserWindow | null = null;
 const bridge = new PiRpcBridge();
@@ -65,14 +80,21 @@ async function hotReloadBridgeIfIdle(): Promise<void> {
   }
 }
 
-/** 创建现代极简主桌面窗口 */
+/** 创建现代极简主桌面窗口（Antigravity 同款一体化沉浸标题栏） */
 function createMainWindow(): void {
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 820,
     minWidth: 960,
     minHeight: 640,
-    title: 'Pi Shell · 纯原生桌面工作台',
+    title: 'Pi Shell',
+    icon: path.join(__dirname, '..', 'build', 'icon.ico'),
+    titleBarStyle: 'hidden',
+    titleBarOverlay: {
+      color: '#FFFFFF',
+      symbolColor: '#3F3F46',
+      height: 40,
+    },
     backgroundColor: '#FFFFFF',
     show: false,
     autoHideMenuBar: true,
@@ -91,18 +113,21 @@ function createMainWindow(): void {
     mainWindow?.show();
   });
 
-  // 开发模式优先加载 Vite 热更新服务，生产模式加载打包后的本地 dist/index.html
+  // 默认直接加载生产 dist/index.html（让桌面快捷方式双击原生秒开无延迟）；仅显式传 --dev 或 PI_SHELL_DEV=1 时连接 Vite 热更新
+  const isExplicitDev =
+    !app.isPackaged &&
+    (process.env.PI_SHELL_DEV === '1' || process.argv.includes('--dev'));
   const devUrl = process.env.VITE_DEV_SERVER_URL || 'http://127.0.0.1:5174';
   const distIndex = path.join(__dirname, '..', 'dist', 'index.html');
 
-  if (!app.isPackaged && process.env.PI_SHELL_USE_DIST !== '1') {
+  if (!isExplicitDev && fs.existsSync(distIndex)) {
+    mainWindow.loadFile(distIndex);
+  } else {
     mainWindow.loadURL(devUrl).catch(() => {
       if (fs.existsSync(distIndex)) {
         mainWindow?.loadFile(distIndex);
       }
     });
-  } else {
-    mainWindow.loadFile(distIndex);
   }
 
   mainWindow.on('closed', () => {
@@ -253,6 +278,30 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('pi:open-path-in-explorer', async (_e, targetPath: string) => {
     await openPathInExplorer(targetPath);
+  });
+
+  // --- 3b. Pi Shell 外壳自身 GitHub 更新、热重启与 Windows 桌面快捷图标 ---
+  ipcMain.handle('pi:check-shell-update', async () => {
+    return checkShellUpdate();
+  });
+
+  ipcMain.handle('pi:save-shell-repo-config', async (_e, repoSlug: string) => {
+    return saveShellRepoConfig(repoSlug);
+  });
+
+  ipcMain.handle('pi:run-shell-update', async () => {
+    return runShellUpdate();
+  });
+
+  ipcMain.handle('pi:relaunch-app', async () => {
+    isQuitting = true;
+    await bridge.stop();
+    app.relaunch();
+    app.exit(0);
+  });
+
+  ipcMain.handle('pi:create-desktop-shortcut', async () => {
+    return createDesktopShortcut();
   });
 
   // --- 4. 对话框原生附件/图片选择、拖拽文件解析与 `@` 工作区文件检索 ---

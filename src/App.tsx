@@ -1,26 +1,23 @@
 /**
  * ============================================================
  * 【模块说明】Pi Shell 桌面客户端主界面总控（src/App.tsx）
- * 【核心职责】
+ * 【核心架构与布局】
  *   1. 原生桥接与同步：连接 Electron 主进程的 PiRpcBridge（`pi --mode rpc`），
  *      同步拉取 get_state、get_messages、get_available_models、get_commands、
  *      get_session_stats、get_tree 与磁盘原生 .jsonl 会话列表。
- *   2. 严格按官方 docs/json.md 协议处理所有实时流式事件：
- *      - message_start / message_update（delta 增量重构）/ message_end（权威落盘）
- *      - tool_execution_start / tool_execution_update / tool_execution_end
- *      - queue_update / session_info_changed / thinking_level_changed / agent_settled
- *   3. 完整承接 docs/rpc-extension-ui.md 的 9 类扩展 UI 请求（阻塞弹窗 + 通知 + 状态胶囊 + 编辑器挂件）。
- *   4. 现代极简桌面总装：统一编排可折叠左侧会话栏（SessionSidebar）、极简顶栏（TopHeader）、
- *      流式消息画布（MessageList）、多维附件输入框（Composer）、32px 状态底栏（StatusFooter）、
- *      右侧原生分支树抽屉（TreeDrawer）以及品牌小卡片设置中心（SettingsModal）。
+ *   2. 完整实时流式协议处理：message_start / message_update / message_end、
+ *      tool_execution_*、queue_update 与 9 类原生 Extension UI 子协议。
+ *   3. Antigravity 2.0 极简现代桌面布局：
+ *      - 一体化 40px 无边框拖拽顶栏（TopHeader）+ 通顶左侧导航栏（SessionSidebar）
+ *      - 彻底取消独立底部状态栏，所有模型/思考/附件/水位控制内聚于对话框（Composer）
+ *      - 空会话时对话框优雅垂直居中（75%+ 纯净留白），开始对话后自然沉底并与消息流同轴对齐
  * ============================================================
  */
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SessionSidebar } from './components/SessionSidebar';
 import { TopHeader } from './components/TopHeader';
 import { MessageList } from './components/MessageList';
 import { Composer } from './components/Composer';
-import { StatusFooter } from './components/StatusFooter';
 import { TreeDrawer } from './components/TreeDrawer';
 import { SettingsModal } from './components/SettingsModal';
 import { ExtensionUiHost, type NotifyToast } from './components/ExtensionUiHost';
@@ -67,7 +64,6 @@ function createEmptyStreamingAssistant(base?: Partial<PiAgentMessage>): PiAgentM
 
 export function App() {
   const api = window.piShell;
-  const isBrowserPreview = !api;
 
   // ========== 1. 原生运行态与会话核心数据 ==========
   const [runtime, setRuntime] = useState<BridgeRuntimeInfo>({
@@ -82,6 +78,7 @@ export function App() {
   const [thinkingLevels, setThinkingLevels] = useState<PiThinkingLevel[]>(['off']);
   const [commands, setCommands] = useState<PiSlashCommand[]>([]);
   const [updateStatus, setUpdateStatus] = useState<PiUpdateStatus | null>(null);
+  const [hasShellUpdate, setHasShellUpdate] = useState<boolean>(false);
 
   // 界面工作台面板与设置弹窗状态
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(false);
@@ -121,7 +118,7 @@ export function App() {
   const [extensionStatuses, setExtensionStatuses] = useState<Record<string, string>>({});
   const [widgets, setWidgets] = useState<Record<string, ExtensionWidget>>({});
 
-  /** 打开设置中心并精准定位到指定标签页 */
+  /** 打开设置中心并定位到指定标签页 */
   const handleOpenSettings = useCallback(
     (tab: 'providers' | 'updater' | 'about' = 'providers') => {
       setSettingsModal({ isOpen: true, tab });
@@ -141,12 +138,23 @@ export function App() {
     []
   );
 
-  /** 后台静默检查一次 Pi 最新版本状态 */
+  /** 后台静默检查 Pi 内核与 Pi Shell 外壳双轨更新状态 */
   const refreshUpdateStatus = useCallback(async () => {
-    if (!api?.checkPiUpdate) return;
+    if (!api) return;
     try {
-      const res = await api.checkPiUpdate();
-      setUpdateStatus(res);
+      if (api.checkPiUpdate) {
+        const res = await api.checkPiUpdate();
+        setUpdateStatus(res);
+      }
+    } catch {
+      // 离线环境下静默忽略
+    }
+
+    try {
+      if (api.checkShellUpdate) {
+        const shellRes = await api.checkShellUpdate();
+        setHasShellUpdate(Boolean(shellRes?.hasUpdate));
+      }
     } catch {
       // 离线环境下静默忽略
     }
@@ -226,7 +234,7 @@ export function App() {
     const unsubEvent = api.onEvent((event) => {
       const type = String(event.type || '');
 
-      // ---------- A. 扩展 UI 子协议（9 种官方 method 全部承接） ----------
+      // ---------- A. 扩展 UI 子协议 ----------
       if (type === 'extension_ui_request') {
         const req = event as unknown as PiExtensionUiRequest;
         if (
@@ -307,20 +315,20 @@ export function App() {
 
       if (type === 'compaction_start') {
         setSessionState((prev) => (prev ? { ...prev, isCompacting: true } : prev));
-        pushToast('正在执行上下文压缩...', 'info');
+        pushToast('正在压缩上下文…', 'info');
         return;
       }
 
       if (type === 'compaction_end') {
         setSessionState((prev) => (prev ? { ...prev, isCompacting: false } : prev));
-        pushToast('上下文压缩已完成', 'info');
+        pushToast('上下文压缩完成', 'info');
         void syncFullSessionFromPi();
         return;
       }
 
       if (type === 'auto_retry_start') {
         pushToast(
-          `模型临时波动，正在自动重试 (${String(event.attempt)}/${String(event.maxAttempts)})...`,
+          `连接波动，正在自动重试 (${String(event.attempt)}/${String(event.maxAttempts)})…`,
           'warning'
         );
         return;
@@ -331,7 +339,7 @@ export function App() {
         return;
       }
 
-      // ---------- C. 流式消息增量重构（严格按 docs/json.md 规范） ----------
+      // ---------- C. 流式消息增量重构 ----------
       if (type === 'message_start') {
         const msg = event.message as PiAgentMessage | undefined;
         if (msg?.role === 'assistant') {
@@ -399,7 +407,7 @@ export function App() {
         return;
       }
 
-      // ---------- D. 工具实时执行生命周期 ----------
+      // ---------- D. 工具实时执行追踪 ----------
       if (type === 'tool_execution_start') {
         const id = String(event.toolCallId || '');
         if (!id) return;
@@ -454,7 +462,6 @@ export function App() {
       }
     });
 
-    // 首次启动拉起默认工作区下的 Pi RPC 进程，并在后台静默检测一次更新状态
     api
       .startBridge()
       .then((info) => {
@@ -473,7 +480,7 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // ========== 3. 用户交互动作处理（全部透传原生 RPC） ==========
+  // ========== 3. 用户交互动作处理（透传原生 RPC） ==========
 
   const handlePickWorkspace = async () => {
     if (!api) return;
@@ -499,7 +506,6 @@ export function App() {
       setLiveTools({});
       setStreamingMessage(null);
       await syncFullSessionFromPi();
-      pushToast('已创建全新原生会话');
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '新建会话失败', 'error');
     }
@@ -522,24 +528,29 @@ export function App() {
     }
   };
 
-  const handleCloneSession = async () => {
+  const handleCloneSession = async (targetSession?: NativeSessionSummary) => {
     if (!api) return;
     try {
+      if (targetSession && targetSession.sessionId !== sessionState?.sessionId) {
+        await handleSelectSession(targetSession);
+      }
       await api.sendCommand({ type: 'clone' });
       await syncFullSessionFromPi();
-      pushToast('已克隆当前活跃分支为新会话');
+      pushToast('已克隆会话分支');
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '克隆会话失败', 'error');
     }
   };
 
-  const handleRenameSession = async (name: string) => {
+  const handleRenameSession = async (name: string, targetSession?: NativeSessionSummary) => {
     if (!api) return;
     try {
+      if (targetSession && targetSession.sessionId !== sessionState?.sessionId) {
+        await handleSelectSession(targetSession);
+      }
       await api.sendCommand({ type: 'set_session_name', name });
       setSessionState((prev) => (prev ? { ...prev, sessionName: name } : prev));
       await refreshNativeSessions();
-      pushToast(`会话已重命名为「${name}」`);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '重命名失败', 'error');
     }
@@ -561,7 +572,7 @@ export function App() {
       }
       setLiveTools({});
       await syncFullSessionFromPi();
-      pushToast('已从该节点创建原生分叉，原提问已填入输入框方便修改重发');
+      pushToast('已从该节点创建分叉，原消息已填入输入框');
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '分叉失败', 'error');
     }
@@ -574,7 +585,7 @@ export function App() {
       if (images.length > 0) payload.images = images;
       await api.sendCommand(payload);
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : '发送指令失败', 'error');
+      pushToast(err instanceof Error ? err.message : '发送失败', 'error');
     }
   };
 
@@ -585,7 +596,7 @@ export function App() {
       if (images.length > 0) payload.images = images;
       await api.sendCommand(payload);
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : '发送 Steer 纠偏失败', 'error');
+      pushToast(err instanceof Error ? err.message : '发送 Steer 失败', 'error');
     }
   };
 
@@ -596,7 +607,7 @@ export function App() {
       if (images.length > 0) payload.images = images;
       await api.sendCommand(payload);
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : '发送 FollowUp 排队失败', 'error');
+      pushToast(err instanceof Error ? err.message : '发送排队消息失败', 'error');
     }
   };
 
@@ -611,7 +622,6 @@ export function App() {
         setEditorText((prev) => (prev ? `${prev}\n${restored}` : restored));
       }
       await api.sendCommand({ type: 'abort' });
-      pushToast('已停止当前执行', 'info');
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '中止失败', 'error');
     }
@@ -633,7 +643,6 @@ export function App() {
     try {
       await api.sendCommand({ type: 'set_model', provider, modelId });
       await syncFullSessionFromPi();
-      pushToast(`已切换模型：${provider}/${modelId}`);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '切换模型失败', 'error');
     }
@@ -655,7 +664,7 @@ export function App() {
       await api.sendCommand({ type: 'compact' });
       await syncFullSessionFromPi();
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : '手动压缩失败', 'error');
+      pushToast(err instanceof Error ? err.message : '压缩上下文失败', 'error');
     }
   };
 
@@ -663,7 +672,7 @@ export function App() {
     if (!api) return;
     try {
       const res = await api.sendCommand<{ path?: string }>({ type: 'export_html' });
-      pushToast(`会话已导出为 HTML：${res?.path || '完成'}`);
+      pushToast(`已导出 HTML：${res?.path || '完成'}`);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '导出 HTML 失败', 'error');
     }
@@ -681,11 +690,10 @@ export function App() {
     }
   };
 
-  /** 热重连 Pi 进程（用于刚在设置中心保存完 API Key / OAuth 登录 / 升级 Pi 内核后无感刷新模型清单） */
+  /** 热重连 Pi 进程（在设置中心修改凭证或升级内核后无感同步） */
   const handleReconnectAndRefreshProviders = useCallback(async () => {
     if (!api) return;
     try {
-      // 若当前正在流式输出中，仅同步最新模型与状态而不重启子进程，保护进行中的任务不中断
       if (sessionState?.isStreaming) {
         await syncFullSessionFromPi(runtime.cwd);
         void refreshUpdateStatus();
@@ -695,7 +703,6 @@ export function App() {
       setRuntime(info);
       await syncFullSessionFromPi(info.cwd);
       void refreshUpdateStatus();
-      pushToast('已同步最新模型凭证与内核状态');
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '重连刷新失败', 'error');
     }
@@ -708,6 +715,17 @@ export function App() {
     refreshUpdateStatus,
     pushToast,
   ]);
+
+  /** 判断当前是否已有可见对话消息（决定对话框是优雅居中还是自然沉底） */
+  const hasConversation = useMemo(() => {
+    if (streamingMessage) return true;
+    return messages.some((m) => {
+      if (m.role === 'system') return false;
+      if (m.role === 'toolResult') return false;
+      if (m.role === 'custom' && m.display === false) return false;
+      return true;
+    });
+  }, [messages, streamingMessage]);
 
   /** 计算顶栏展示的当前会话标题 */
   const activeSessionTitle = useMemo(() => {
@@ -735,19 +753,19 @@ export function App() {
     return '新对话';
   }, [sessionState?.sessionName, sessionState?.sessionId, sessions, messages]);
 
+  const hasAnyUpdate = Boolean(updateStatus?.hasUpdate) || hasShellUpdate;
   const allWidgets = Object.values(widgets);
   const aboveWidgets = allWidgets.filter((w) => w.placement === 'aboveEditor');
   const belowWidgets = allWidgets.filter((w) => w.placement === 'belowEditor');
 
   return (
     <div className="h-screen w-screen overflow-hidden flex bg-white text-[#18181B]">
-      {/* 1. 左侧可折叠原生工作区与磁盘 .jsonl 会话导航栏 */}
+      {/* 1. 左侧通顶 Antigravity 风格工作区与会话导航栏 */}
       <SessionSidebar
         runtime={runtime}
         sessions={sessions}
         activeSessionId={sessionState?.sessionId}
-        activeSessionName={sessionState?.sessionName}
-        modelCount={models.length}
+        showSettingsDot={models.length === 0 || hasAnyUpdate}
         collapsed={isSidebarCollapsed}
         showAllWorkspaces={showAllWorkspaces}
         onToggleShowAll={(all) => {
@@ -757,64 +775,107 @@ export function App() {
         onPickWorkspace={() => void handlePickWorkspace()}
         onNewSession={() => void handleNewSession()}
         onSelectSession={(s) => void handleSelectSession(s)}
-        onRefreshSessions={() => void refreshNativeSessions()}
-        onCloneSession={() => void handleCloneSession()}
-        onRenameSession={(name) => void handleRenameSession(name)}
+        onCloneSession={(target) => void handleCloneSession(target)}
+        onRenameSession={(name, target) => void handleRenameSession(name, target)}
         onOpenSettings={handleOpenSettings}
       />
 
-      {/* 2. 右侧主工作台：极简顶栏 + 对话画布/分支树 + 32px 状态底栏 */}
+      {/* 2. 右侧主画布：一体化 40px 顶栏 + 自适应居中/沉底对话区（彻底无独立底栏） */}
       <div className="flex-1 min-w-0 h-full flex flex-col bg-white">
-        {/* 2.1 极简桌面顶栏 */}
         <TopHeader
-          runtime={runtime}
           sessionTitle={activeSessionTitle}
           isSidebarCollapsed={isSidebarCollapsed}
           isTreeOpen={isTreeOpen}
-          hasModels={models.length > 0}
-          updateStatus={updateStatus}
+          hasMessages={hasConversation}
+          hasUpdate={hasAnyUpdate}
           onToggleSidebar={() => setIsSidebarCollapsed((v) => !v)}
-          onPickWorkspace={() => void handlePickWorkspace()}
           onToggleTree={() => {
             const next = !isTreeOpen;
             setIsTreeOpen(next);
             if (next) void syncFullSessionFromPi();
           }}
+          onExportHtml={() => void handleExportHtml()}
           onOpenSettings={handleOpenSettings}
         />
 
-        {/* 2.2 中间核心对话区 + 右侧可展开原生分支树 */}
         <div className="flex-1 min-h-0 flex overflow-hidden">
-          <main className="flex-1 min-w-0 h-full flex flex-col overflow-hidden">
-            <MessageList
-              runtime={runtime}
-              messages={messages}
-              streamingMessage={streamingMessage}
-              liveTools={liveTools}
-              models={models}
-              forkableMessages={forkableMessages}
-              isBrowserPreview={isBrowserPreview}
-              onForkEntry={(entryId) => void handleForkEntry(entryId)}
-              onOpenSettings={handleOpenSettings}
-              onRefreshModels={() => void handleReconnectAndRefreshProviders()}
-            />
+          <main className="flex-1 min-w-0 h-full flex flex-col overflow-hidden bg-white">
+            {/* 对话消息阅读流（空对话时为上方弹性留白） */}
+            {hasConversation ? (
+              <MessageList
+                messages={messages}
+                streamingMessage={streamingMessage}
+                liveTools={liveTools}
+                forkableMessages={forkableMessages}
+                onForkEntry={(entryId) => void handleForkEntry(entryId)}
+              />
+            ) : (
+              <div className="flex-1 min-h-0" />
+            )}
 
-            <Composer
-              value={editorText}
-              onChange={setEditorText}
-              isStreaming={Boolean(sessionState?.isStreaming)}
-              connected={runtime.connected}
-              commands={commands}
-              steeringQueue={steeringQueue}
-              followUpQueue={followUpQueue}
-              aboveWidgets={aboveWidgets}
-              belowWidgets={belowWidgets}
-              onSendPrompt={(msg, imgs) => void handleSendPrompt(msg, imgs)}
-              onSendSteer={(msg, imgs) => void handleSendSteer(msg, imgs)}
-              onSendFollowUp={(msg, imgs) => void handleSendFollowUp(msg, imgs)}
-              onAbort={() => void handleAbort()}
-              onClearQueue={() => void handleClearQueue()}
-            />
+            {/* 空会话居中标题 + 永不卸载的内聚型 Composer 对话框 */}
+            <div
+              className={
+                hasConversation
+                  ? 'shrink-0 px-6 pb-4 pt-2 bg-white'
+                  : 'shrink-0 px-6 w-full flex flex-col items-center'
+              }
+            >
+              {!hasConversation && (
+                <div className="text-center mb-7 select-none">
+                  <h1 className="text-[24px] font-medium tracking-tight text-[#18181B]">
+                    有什么可以帮你的？
+                  </h1>
+                  {models.length === 0 && (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenSettings('providers')}
+                      className="mt-2 inline-flex items-center text-[12.5px] text-zinc-400 hover:text-zinc-700 transition-colors cursor-pointer"
+                    >
+                      尚未配置可用模型 · 点击打开设置 →
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div
+                className={
+                  hasConversation ? 'max-w-[740px] w-full mx-auto' : 'max-w-[680px] w-full'
+                }
+              >
+                <Composer
+                  variant={hasConversation ? 'bottom' : 'centered'}
+                  value={editorText}
+                  onChange={setEditorText}
+                  isStreaming={Boolean(sessionState?.isStreaming)}
+                  isCompacting={Boolean(sessionState?.isCompacting)}
+                  connected={runtime.connected}
+                  activeModel={sessionState?.model}
+                  models={models}
+                  thinkingLevel={sessionState?.thinkingLevel || 'off'}
+                  thinkingLevels={thinkingLevels}
+                  sessionStats={sessionStats}
+                  commands={commands}
+                  steeringQueue={steeringQueue}
+                  followUpQueue={followUpQueue}
+                  extensionStatuses={extensionStatuses}
+                  aboveWidgets={aboveWidgets}
+                  belowWidgets={belowWidgets}
+                  onSendPrompt={(msg, imgs) => void handleSendPrompt(msg, imgs)}
+                  onSendSteer={(msg, imgs) => void handleSendSteer(msg, imgs)}
+                  onSendFollowUp={(msg, imgs) => void handleSendFollowUp(msg, imgs)}
+                  onAbort={() => void handleAbort()}
+                  onClearQueue={() => void handleClearQueue()}
+                  onSelectModel={(p, m) => void handleSelectModel(p, m)}
+                  onSelectThinking={(lv) => void handleSelectThinking(lv)}
+                  onCompact={() => void handleCompact()}
+                  onOpenModelSettings={() => handleOpenSettings('providers')}
+                />
+              </div>
+            </div>
+
+            {/* 空会话下方弹性留白（营造超过 75% 的纯粹留白与黄金偏上居中视觉重心） */}
+            {!hasConversation && <div className="flex-[1.25] min-h-0" />}
           </main>
 
           {/* 右侧按需展开的原生树状会话分支抽屉 */}
@@ -827,25 +888,9 @@ export function App() {
             onForkEntry={(entryId) => void handleForkEntry(entryId)}
           />
         </div>
-
-        {/* 2.3 底部 32px 极简原生状态栏 */}
-        <StatusFooter
-          runtime={runtime}
-          state={sessionState}
-          stats={sessionStats}
-          models={models}
-          thinkingLevels={thinkingLevels}
-          extensionStatuses={extensionStatuses}
-          onSelectModel={(p, m) => void handleSelectModel(p, m)}
-          onSelectThinking={(lv) => void handleSelectThinking(lv)}
-          onCompact={() => void handleCompact()}
-          onExportHtml={() => void handleExportHtml()}
-          onReconnect={() => void handleReconnectAndRefreshProviders()}
-          onOpenModelSettings={() => handleOpenSettings('providers')}
-        />
       </div>
 
-      {/* 3. 高审美可视化设置中心（模型与账号小卡片 / Pi 内核一键更新 / 原生存储架构） */}
+      {/* 3. 可视化设置中心（模型与账号 / 软件更新 / 常规） */}
       <SettingsModal
         isOpen={settingsModal.isOpen}
         initialTab={settingsModal.tab}
@@ -854,7 +899,7 @@ export function App() {
         onProvidersChanged={() => void handleReconnectAndRefreshProviders()}
       />
 
-      {/* 4. 全局原生 Extension UI 弹窗与轻量通知宿主 */}
+      {/* 4. 原生 Extension UI 弹窗与轻量通知宿主 */}
       <ExtensionUiHost
         activeDialog={dialogQueue[0] || null}
         onRespond={(payload) => void handleRespondDialog(payload)}

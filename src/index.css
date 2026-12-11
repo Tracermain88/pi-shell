@@ -2,13 +2,23 @@
  * ============================================================
  * 【模块说明】Pi Shell 全局样式表（src/index.css）
  * 【设计语言】
- *   致敬 Linear / Arc / Claude Desktop 的现代极简桌面软件美学：
- *   - 温润克制的浅色纸感层次（纯白画布 #FFFFFF + 暖灰侧栏 #F8F8F6 + 1px 细线 #EAEAE6）
- *   - 考究的中英文与等宽代码字体栈，开启抗锯齿平滑渲染
- *   - 低干扰细窄滚动条与细腻柔和的浮层微动效，让注意力始终聚焦于代码、Diff 与思考本身
+ *   对标 Antigravity 2.0 / Claude Desktop / Cursor Agent Pane 的现代桌面美学：
+ *   - 细腻高级的中性色板：侧边栏极淡暖冷灰 #F8F9FA、主画布纯白 #FFFFFF、
+ *     细微分割线 #ECECEE、柔和悬停 #F1F2F4、主次文字 #18181B / #71717A
+ *   - 原生一体化无边框窗口拖拽支持（.app-drag / .app-no-drag）
+ *   - 考究的中英文与等宽代码字体栈，低干扰桌面级细窄滚动条
  * ============================================================
  */
 @import "tailwindcss";
+
+:root {
+  --pi-bg-canvas: #ffffff;
+  --pi-bg-sidebar: #f8f9fa;
+  --pi-border-subtle: #ececee;
+  --pi-bg-hover: #f1f2f4;
+  --pi-text-primary: #18181b;
+  --pi-text-secondary: #71717a;
+}
 
 @layer base {
   html,
@@ -29,8 +39,8 @@
       -apple-system,
       BlinkMacSystemFont,
       sans-serif;
-    background-color: #ffffff;
-    color: #18181b;
+    background-color: var(--pi-bg-canvas);
+    color: var(--pi-text-primary);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
@@ -53,11 +63,25 @@
   }
 }
 
-/* 轻微优雅的上浮渐显动效（用于命令弹层、@文件菜单与提示卡片） */
+/* Electron 一体化无边框窗口拖拽区与交互豁免区 */
+.app-drag {
+  -webkit-app-region: drag;
+}
+
+.app-no-drag,
+.app-drag button,
+.app-drag input,
+.app-drag select,
+.app-drag textarea,
+.app-drag a {
+  -webkit-app-region: no-drag;
+}
+
+/* 轻微优雅的浮层动效（用于模型微下拉菜单、@文件弹层与斜杠命令弹层） */
 @keyframes piFadeUp {
   from {
     opacity: 0;
-    transform: translateY(4px);
+    transform: translateY(3px);
   }
   to {
     opacity: 1;
@@ -66,10 +90,10 @@
 }
 
 .pi-popover-enter {
-  animation: piFadeUp 0.14s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: piFadeUp 0.12s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
-/* 细窄极简桌面级滚动条，还原原生现代应用的克制质感 */
+/* 细窄克制的桌面级滚动条 */
 ::-webkit-scrollbar {
   width: 5px;
   height: 5px;
@@ -80,10 +104,10 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background-color: rgba(24, 24, 27, 0.14);
+  background-color: rgba(24, 24, 27, 0.12);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background-color: rgba(24, 24, 27, 0.28);
+  background-color: rgba(24, 24, 27, 0.24);
 }

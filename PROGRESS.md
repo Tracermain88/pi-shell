@@ -4,7 +4,7 @@
 
 ## 📍 当前所处阶段
 - **当前版本**：`v0.2.0`
-- **阶段状态**：✅ **第二版（v0.2.0 · Windows 产品化视觉重塑、模型卡片设置中心、一键热更新与原生附件系统）** 全部开发、编译与 `1280×820` 全窗口视觉验收（`ConsoleErrors: 0`）高标准通过！
+- **阶段状态**：✅ **第三阶段（Antigravity 2.0 极简界面布局重塑、零废话纯净设置、外壳+内核双轨更新中心与 Windows 桌面 `.ico` 快捷图标）** 全部开发、编译、桌面实机重启与 `1280×820` 全窗口视觉验收（`ConsoleErrors: 0`）高标准通过！
 
 ---
 
@@ -38,6 +38,20 @@
   - 全面升级 `Composer.tsx`：支持左下角「附件」多选对话框、「图片」选择、`Ctrl+V` 剪贴板粘贴截图、全区域 Drag & Drop 拖拽（Electron 32+ `webUtils.getPathForFile` 真实磁盘路径提取）以及输入 `@` 秒级模糊搜索工作区文件（`listWorkspaceFiles`）；
   - 100% 尊重模型原生能力：图片走 `images: PiImageContent[]` 原样透传，普通代码/文档文件仅拼装干净的 `Attached files in workspace (read as needed):` 路径清单头，由 Pi 原生 `read` 工具按需精准读取，绝不硬塞大文件污染上下文；
   - 完成 `npm.cmd run build` 全量零报错构建、`node -e` 原生后端实测（C 盘零污染）及 `1280×820` 全窗口视觉截图验收（`ConsoleErrors: 0`）。
+
+### 第三阶段：Antigravity 2.0 极简界面重塑、双轨更新中心与 Windows 桌面快捷图标
+- [x] **Antigravity 2.0 一体化极简工作台与内聚型对话框（`TopHeader.tsx` / `SessionSidebar.tsx` / `Composer.tsx` / `MessageList.tsx` / `ToolCallCard.tsx` / `App.tsx`）**：
+  - 启用 Electron `titleBarStyle: 'hidden'` + Windows 原生右上角 `titleBarOverlay`（高 40px），前端 `TopHeader` 预留 `pr-[144px]` 系统按钮安全区并移除所有笨重边框胶囊，仅按需渲染微蓝点 `有更新`、无框 `分支树` 与有对话时才展示的 `导出 HTML` 图标；
+  - 左侧栏升级为 `248px` `#F8F9FA` 通顶设计（仅保留 `π Pi Shell` 纯净标识、轻盈单行 `+ 新建对话`、简短工作区选择器、无框单行历史对话条目及底部纯净单行 `⚙ 设置`）；
+  - 彻底移除底部独立状态栏 `StatusFooter`，将附件、`@` 引用、模型选择微下拉器、思考强度微下拉器、上下文水位百分比与 32×32 圆形 `↑` 发送按钮全部内聚进对话框底部工具行；
+  - 彻底清空空会话首屏的 4 张功能宣传卡、口号与徽章，采用 75%+ 留白的 Antigravity 居中首屏（仅保留 `有什么可以帮你的？` 与居中 `Composer`，开始对话后自然沉底并 `740px` 同轴对齐），AI 回复去除黑底方块头像并将 Thinking 改为极简 `▸ 思考过程` 竖线缩进。
+- [x] **设置中心零废话瘦身与「外壳 + 内核」双轨更新中心（`SettingsModal.tsx` / `updaterAndAuth.ts` / `main.ts` / `preload.ts`）**：
+  - 彻底删除原“为什么 Pi Shell 100% 不损伤模型原生能力”三大块解释文字、`STEP 01/02/03` 说明卡片、各页口号副标题与左下角调试灰框；
+  - 新增「软件更新」双轨更新页：同时提供 **Pi Shell 客户端（GitHub 仓库 `owner/repo` 绑定、检查更新、一键拉取构建与 `relaunchApp` 热重启生效）** 与 **Pi Coding Agent 底层内核（`pi update --all` 一键热更新）** 两张极简卡片；
+  - 「常规」页精简为「桌面快捷方式（一键在桌面生成图标）」「Pi 数据存储位置」「当前工作区位置」三行纯粹设置项。
+- [x] **Windows 原生多尺寸 `.ico` 图标与零黑框桌面快捷方式（`scripts/generate-icon.cjs` / `build/icon.ico` / `Pi Shell.lnk`）**：
+  - 纯 Node 超采样抗锯齿生成含 16/32/48/64/256 多尺寸的 `build/icon.ico`（37KB）与 `build/icon.png`（曜石黑 `#18181B` 超椭圆方块 + 纯白几何 `π`），绑定 `AppUserModelID` 与 `electron-builder` Windows 图标配置；
+  - 在用户桌面生成 `Pi Shell.lnk`（直连生产版 `dist/index.html`，兜底绑定 `D:\aiwork\piwork\pi-agent`），双击零黑框秒开，并通过 `1280×820` 全窗口 4 图视觉复验（`ConsoleErrors: 0`）与实机桌面窗口热重启验收。
 
 ---
 

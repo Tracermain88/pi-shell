@@ -423,6 +423,38 @@ export interface PiUpdateRunResult {
   newVersion: string;
 }
 
+/** Pi Shell 桌面外壳客户端自身的 GitHub 更新检测状态（支持源码 Git 拉取与安装包 Release 双模式） */
+export interface ShellUpdateStatus {
+  /** 当前客户端版本号（读取自 package.json，如 "0.2.0"） */
+  currentVersion: string;
+  /** 已绑定的 GitHub 仓库标识（格式 "owner/repo"，未绑定时为空字符串） */
+  repoSlug: string;
+  /** 当前生效的更新检测模式：源码 Git 追踪 / Release 安装包对比 / 尚未绑定仓库 */
+  mode: 'git' | 'release' | 'unconfigured';
+  /** 远端最新版本号（如 "v0.3.0"）或最新 Commit 短哈希（如 "a1b2c3d"） */
+  latestVersionOrCommit?: string;
+  /** 是否检测到可拉取或可下载的新版外壳 */
+  hasUpdate: boolean;
+  /** 对应的 GitHub Release 下载页或仓库主页 URL */
+  releaseUrl?: string;
+  /** 本次检测完成的时间戳（毫秒） */
+  checkedAt: number;
+  /** 状态说明或错误提示文案 */
+  message?: string;
+}
+
+/** 执行一键更新 Pi Shell 桌面外壳后的运行结果 */
+export interface ShellUpdateRunResult {
+  /** 更新流程（或打开下载页）是否成功完成 */
+  success: boolean;
+  /** 更新日志或状态说明输出 */
+  output: string;
+  /** 是否已完成源码拉取与重新构建、需要重启客户端生效 */
+  needRelaunch?: boolean;
+  /** Release 模式下关联的最新安装包页面 URL */
+  releaseUrl?: string;
+}
+
 /**
  * 对话输入框（Composer）中的图片或文件附件描述对象：
  * - 图片（kind === 'image'）：携带 base64Data，发送时直接作为 Pi 原生 `PiImageContent` 透传给多模态模型；
@@ -499,6 +531,18 @@ export interface PiShellApi {
   runPiUpdate: () => Promise<PiUpdateRunResult>;
   /** 在 Windows 资源管理器中直接打开指定文件夹或路径 */
   openPathInExplorer: (targetPath: string) => Promise<void>;
+
+  // -------------------- Pi Shell 外壳自身 GitHub 更新与桌面快捷方式 --------------------
+  /** 检测 Pi Shell 桌面客户端（外壳）自身的 GitHub 更新状态 */
+  checkShellUpdate: () => Promise<ShellUpdateStatus>;
+  /** 保存绑定的 GitHub 外壳仓库标识（格式 owner/repo）并立即返回最新更新检测状态 */
+  saveShellRepoConfig: (repoSlug: string) => Promise<ShellUpdateStatus>;
+  /** 执行 Pi Shell 外壳更新（源码模式自动 git pull + npm run build；安装包模式打开最新 Release） */
+  runShellUpdate: () => Promise<ShellUpdateRunResult>;
+  /** 一键热重启 Pi Shell 桌面客户端以应用最新外壳更新 */
+  relaunchApp: () => Promise<void>;
+  /** 在用户真实 Windows 桌面上生成带专属 π 图标的无黑框快捷方式（Pi Shell.lnk） */
+  createDesktopShortcut: () => Promise<{ success: boolean; shortcutPath?: string; error?: string }>;
 
   // -------------------- 对话框原生文件/图片附件与 `@` 工作区检索 --------------------
   /** 弹出系统多选文件对话框，选择图片或代码/文档作为对话框原生附件 */

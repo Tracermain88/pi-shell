@@ -87,6 +87,18 @@ contextBridge.exposeInMainWorld('piShell', {
   openPathInExplorer: (targetPath: string) =>
     ipcRenderer.invoke('pi:open-path-in-explorer', targetPath),
 
+  // --- 新增：Pi Shell 外壳自身 GitHub 更新、客户端热重启与桌面快捷方式创建 ---
+  checkShellUpdate: () => ipcRenderer.invoke('pi:check-shell-update'),
+
+  saveShellRepoConfig: (repoSlug: string) =>
+    ipcRenderer.invoke('pi:save-shell-repo-config', repoSlug),
+
+  runShellUpdate: () => ipcRenderer.invoke('pi:run-shell-update'),
+
+  relaunchApp: () => ipcRenderer.invoke('pi:relaunch-app'),
+
+  createDesktopShortcut: () => ipcRenderer.invoke('pi:create-desktop-shortcut'),
+
   // --- 新增：对话框附件/图片选择、拖拽文件解析与 `@` 工作区文件检索 ---
   pickAttachments: () => ipcRenderer.invoke('pi:pick-attachments'),
 
