@@ -1,14 +1,14 @@
 /**
  * ============================================================
- * 【模块说明】复杂任务步骤流程灯组件（src/components/TaskStepsTracker.tsx）
- * 【专业术语】Task Steps / Execution Checklist（实时步骤进度清单）
- * 【零侵入设计原则】
- *   1. 平时简单单轮聊天时完全不渲染（零视觉干扰）；
- *   2. 仅当当前轮次属于“复杂多步骤任务”时自动浮现在对话框上方：
- *      - 通道 A：自动识别模型自然输出的标准 Markdown 任务清单（- [x] / - [ ]）；
- *      - 通道 B：自动追踪 Pi 连续调用的多个工具执行步骤（>= 2 步，如 read -> edit -> bash），
- *        实时亮起状态灯（待办灰圈 / 进行中旋转蓝灯 / 已完成绿勾 / 异常红标）。
- *   3. 支持一键展开/折叠查看每步明细或手动收起隐藏。
+ * 【模块说明】复杂任务拆解进度面板（src/components/TaskStepsTracker.tsx）
+ * 【专业术语】Task Plan / Execution Checklist（高层任务拆解清单）
+ * 【核心原则 — 彻底与底层工具调用解耦】
+ *   1. 绝不拿 read/bash/mcp 等底层工具调用充数（那些归右上角「执行轨迹」面板负责）；
+ *   2. 仅展示模型真正拆解出的高层阶段目标：
+ *      - 通道 A（首选）：模型调用 Pi 原生扩展工具 `update_steps`（兼容 `update_plan` / `todo_write`）
+ *        提交的结构化阶段列表（待办 / 进行中 / 已完成 / 跳过 / 失败）；
+ *      - 通道 B（补充）：模型在正文中主动列出的标准 Markdown 勾选任务清单（- [ ] / - [x]，>=2 项）。
+ *   3. 简单对话与单步操作完全隐藏（零视觉噪音），复杂任务出现时呈现清爽的进度条与阶段灯。
  * ============================================================
  */
 import React, { useMemo, useState } from 'react';
@@ -17,7 +17,9 @@ import {
   ChevronDown,
   ChevronUp,
   Circle,
+  ListChecks,
   Loader2,
+  MinusCircle,
   X,
   XCircle,
 } from 'lucide-react';
@@ -26,7 +28,7 @@ import type { LiveToolExecution, PiAgentMessage, PiToolCallContent } from '../ty
 export interface DerivedTaskStep {
   id: string;
   title: string;
-  status: 'pending' | 'in_progress' | 'done' | 'failed';
+  status: 'pending' | 'in_progress' | 'done' | 'skipped' | 'failed';
 }
 
 interface TaskStepsTrackerProps {
@@ -40,8 +42,28 @@ interface TaskStepsTrackerProps {
   isStreaming: boolean;
 }
 
-/** 将原生工具名与参数翻译为简短直观的中文步骤描述 */
+/** 供 MessageList 实时焦点（Live Focus）使用：把正在执行的底层工具名翻译为简短人话 */
 export function describeToolStep(toolName: string, args: Record<string, unknown>): string {
+  if (toolName === 'update_steps' || toolName === 'update_plan') {
+    return '更新任务拆解清单';
+  }
+  if (toolName === 'tool_search') {
+    return '按需检索扩展工具';
+  }
+  if (toolName === 'codemode') {
+    return '执行组合工具脚本';
+  }
+  if (toolName.startsWith('mcp__')) {
+    const parts = toolName.slice(5).split('__');
+    const server = parts[0] || 'MCP';
+    const action = parts[1] || '';
+    if (action.includes('navigate')) return `浏览器打开网页 (${server})`;
+    if (action.includes('screenshot')) return `浏览器截图验收 (${server})`;
+    if (action.includes('snapshot')) return `读取页面结构 (${server})`;
+    if (action.includes('console')) return `检查页面控制台 (${server})`;
+    return `调用 ${server} 能力`;
+  }
+
   const rawPath =
     (typeof args.path === 'string' && args.path) ||
     (typeof args.file_path === 'string' && args.file_path) ||
@@ -67,10 +89,46 @@ export function describeToolStep(toolName: string, args: Record<string, unknown>
   return `调用 ${toolName}`;
 }
 
-/** 从一段 Markdown 文本中提取显式勾选任务清单（至少 2 条才视为任务步骤） */
+/** 规范化阶段状态枚举 */
+function normalizePlanStatus(raw: unknown): DerivedTaskStep['status'] {
+  const s = String(raw || '').toLowerCase();
+  if (s === 'done' || s === 'completed') return 'done';
+  if (s === 'in_progress' || s === 'running' || s === 'active') return 'in_progress';
+  if (s === 'failed' || s === 'error') return 'failed';
+  if (s === 'skipped' || s === 'cancelled') return 'skipped';
+  return 'pending';
+}
+
+/** 从 update_steps / update_plan 工具参数中解析高层任务阶段清单 */
+function extractStepsFromToolArgs(args: Record<string, unknown>): DerivedTaskStep[] {
+  const rawList = Array.isArray(args.steps)
+    ? args.steps
+    : Array.isArray(args.plan)
+      ? args.plan
+      : Array.isArray(args.todos)
+        ? args.todos
+        : null;
+  if (!rawList) return [];
+
+  const list: DerivedTaskStep[] = [];
+  rawList.forEach((item, idx) => {
+    if (!item || typeof item !== 'object') return;
+    const rec = item as Record<string, unknown>;
+    const title = String(rec.title || rec.step || rec.content || rec.text || '').trim();
+    if (!title) return;
+    list.push({
+      id: `plan-step-${idx}`,
+      title: title.slice(0, 80),
+      status: normalizePlanStatus(rec.status),
+    });
+  });
+  return list;
+}
+
+/** 从一段 Markdown 文本中提取显式勾选任务清单（至少 2 条才视为任务拆解） */
 function extractMarkdownChecklist(text: string): DerivedTaskStep[] {
   const steps: DerivedTaskStep[] = [];
-  const regex = /^(?:\s*(?:[-*+]|\d+\.))\s+\[([ xX~])\]\s+(.+)$/gm;
+  const regex = /^(?:\s*(?:[-*+]|\d+\.))\s+\[([ xX~-])\]\s+(.+)$/gm;
   let match: RegExpExecArray | null;
   let idx = 0;
 
@@ -80,13 +138,22 @@ function extractMarkdownChecklist(text: string): DerivedTaskStep[] {
     if (!title) continue;
     steps.push({
       id: `md-step-${idx++}`,
-      title: title.slice(0, 64),
-      status: mark === 'x' || mark === 'X' ? 'done' : mark === '~' ? 'in_progress' : 'pending',
+      title: title.slice(0, 72),
+      status:
+        mark === 'x' || mark === 'X'
+          ? 'done'
+          : mark === '~'
+            ? 'in_progress'
+            : mark === '-'
+              ? 'skipped'
+              : 'pending',
     });
   }
 
   return steps.length >= 2 ? steps : [];
 }
+
+const PLAN_TOOL_NAMES = new Set(['update_steps', 'update_plan', 'todo_write']);
 
 export const TaskStepsTracker: React.FC<TaskStepsTrackerProps> = ({
   messages,
@@ -94,10 +161,10 @@ export const TaskStepsTracker: React.FC<TaskStepsTrackerProps> = ({
   liveTools,
   isStreaming,
 }) => {
-  const [expanded, setExpanded] = useState(false);
+  // 默认展开查看拆解好的阶段清单，用户点击后可折叠为单行
+  const [expanded, setExpanded] = useState(true);
   const [dismissedTurnKey, setDismissedTurnKey] = useState<string>('');
 
-  // 找到自最后一条用户提问以来的全部助手回复，作为当前任务的观察窗口
   const { turnKey, steps } = useMemo(() => {
     let lastUserIdx = -1;
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -116,18 +183,9 @@ export const TaskStepsTracker: React.FC<TaskStepsTrackerProps> = ({
       turnMessages.push(streamingMessage);
     }
 
-    // 建好本轮 toolResult 索引表
-    const resultMap = new Map<string, { isError: boolean }>();
-    for (const m of turnMessages) {
-      if (m.role === 'toolResult' && m.toolCallId) {
-        resultMap.set(m.toolCallId, { isError: Boolean(m.isError) });
-      }
-    }
-
-    // 通道 A：先检查助手最新正文/思考里有没有标准的 Markdown 任务清单
+    // 通道 A：提取本轮最新一次 `update_steps` 高层任务拆解清单
+    let latestPlanSteps: DerivedTaskStep[] = [];
     let latestMarkdownText = '';
-    const toolSteps: DerivedTaskStep[] = [];
-    const seenToolIds = new Set<string>();
 
     for (const m of turnMessages) {
       if (m.role !== 'assistant' || !Array.isArray(m.content)) continue;
@@ -136,37 +194,24 @@ export const TaskStepsTracker: React.FC<TaskStepsTrackerProps> = ({
           latestMarkdownText += `\n${block.text}`;
         } else if (block.type === 'toolCall') {
           const tc = block as PiToolCallContent;
-          if (seenToolIds.has(tc.id)) continue;
-          seenToolIds.add(tc.id);
-
-          const live = liveTools[tc.id];
-          const persisted = resultMap.get(tc.id);
-          let status: DerivedTaskStep['status'] = 'done';
-          if (live) {
-            status =
-              live.status === 'running'
-                ? 'in_progress'
-                : live.status === 'error'
-                  ? 'failed'
-                  : 'done';
-          } else if (persisted) {
-            status = persisted.isError ? 'failed' : 'done';
-          } else if (isStreaming) {
-            status = 'in_progress';
+          if (PLAN_TOOL_NAMES.has(tc.name)) {
+            const liveArgs = liveTools[tc.id]?.args;
+            const parsed = extractStepsFromToolArgs(liveArgs || tc.arguments || {});
+            if (parsed.length > 0) {
+              latestPlanSteps = parsed;
+            }
           }
-
-          toolSteps.push({
-            id: tc.id,
-            title: describeToolStep(tc.name, tc.arguments || {}),
-            status,
-          });
         }
       }
     }
 
+    if (latestPlanSteps.length >= 2) {
+      return { turnKey: key, steps: latestPlanSteps };
+    }
+
+    // 通道 B：若未调用 update_steps，但模型在正文中输出了规范的 Markdown 任务清单
     const mdSteps = extractMarkdownChecklist(latestMarkdownText);
     if (mdSteps.length >= 2) {
-      // 若正在运行中，把第一条 pending 自动点亮为进行中蓝灯
       if (isStreaming && !mdSteps.some((s) => s.status === 'in_progress')) {
         const firstPending = mdSteps.find((s) => s.status === 'pending');
         if (firstPending) firstPending.status = 'in_progress';
@@ -174,11 +219,7 @@ export const TaskStepsTracker: React.FC<TaskStepsTrackerProps> = ({
       return { turnKey: key, steps: mdSteps };
     }
 
-    // 通道 B：多步骤工具执行流程轨（至少 2 步才出现，避免简单问答打扰）
-    if (toolSteps.length >= 2) {
-      return { turnKey: key, steps: toolSteps };
-    }
-
+    // 绝不回退拿底层工具调用充数——没有高层任务拆解时保持完全隐藏
     return { turnKey: key, steps: [] as DerivedTaskStep[] };
   }, [messages, streamingMessage, liveTools, isStreaming]);
 
@@ -186,7 +227,8 @@ export const TaskStepsTracker: React.FC<TaskStepsTrackerProps> = ({
     return null;
   }
 
-  const doneCount = steps.filter((s) => s.status === 'done').length;
+  const doneCount = steps.filter((s) => s.status === 'done' || s.status === 'skipped').length;
+  const progressPct = Math.round((doneCount / steps.length) * 100);
   const activeStep =
     steps.find((s) => s.status === 'in_progress') ||
     steps.find((s) => s.status === 'pending') ||
@@ -194,9 +236,9 @@ export const TaskStepsTracker: React.FC<TaskStepsTrackerProps> = ({
   const allDone = doneCount === steps.length && !isStreaming;
 
   return (
-    <div className="mb-2 rounded-xl border border-zinc-200/85 bg-[#FAFAFA] overflow-hidden transition-all select-none">
-      {/* 顶部紧凑单行流程灯概览条 */}
-      <div className="px-3 py-1.5 flex items-center justify-between gap-2">
+    <div className="mb-2 rounded-xl border border-[#E6E6E8] bg-white shadow-[0_1px_4px_rgba(0,0,0,0.03)] overflow-hidden transition-all select-none">
+      {/* 顶部紧凑单行任务计划概览条 */}
+      <div className="px-3 py-2 bg-[#FAFAFA] flex items-center justify-between gap-2">
         <button
           type="button"
           onClick={() => setExpanded((v) => !v)}
@@ -207,16 +249,16 @@ export const TaskStepsTracker: React.FC<TaskStepsTrackerProps> = ({
           ) : isStreaming ? (
             <Loader2 className="w-3.5 h-3.5 text-blue-600 animate-spin shrink-0" />
           ) : (
-            <CheckCircle2 className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+            <ListChecks className="w-3.5 h-3.5 text-zinc-600 shrink-0" />
           )}
 
-          <span className="text-[11.5px] font-medium text-zinc-800 shrink-0 tabular-nums">
-            步骤 {doneCount}/{steps.length}
+          <span className="text-[12px] font-medium text-zinc-900 shrink-0 tabular-nums">
+            任务计划 {doneCount}/{steps.length}
           </span>
 
           {activeStep && (
             <span className="text-[11.5px] text-zinc-500 truncate">
-              · {allDone ? '全部步骤已完成' : activeStep.title}
+              · {allDone ? '全部阶段已完成' : activeStep.title}
             </span>
           )}
         </button>
@@ -226,7 +268,7 @@ export const TaskStepsTracker: React.FC<TaskStepsTrackerProps> = ({
             type="button"
             onClick={() => setExpanded((v) => !v)}
             className="p-1 rounded text-zinc-400 hover:text-zinc-700 hover:bg-zinc-200/50 cursor-pointer"
-            title={expanded ? '收起步骤列表' : '展开全部步骤'}
+            title={expanded ? '收起任务拆解' : '展开任务拆解'}
           >
             {expanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronUp className="w-3.5 h-3.5" />}
           </button>
@@ -234,16 +276,26 @@ export const TaskStepsTracker: React.FC<TaskStepsTrackerProps> = ({
             type="button"
             onClick={() => setDismissedTurnKey(turnKey)}
             className="p-1 rounded text-zinc-400 hover:text-zinc-700 hover:bg-zinc-200/50 cursor-pointer"
-            title="隐藏本次步骤提示"
+            title="隐藏任务计划"
           >
             <X className="w-3 h-3" />
           </button>
         </div>
       </div>
 
-      {/* 展开后的完整步骤状态灯清单 */}
+      {/* 极细 2px 进度条 */}
+      <div className="h-[2px] w-full bg-zinc-100">
+        <div
+          style={{ width: `${progressPct}%` }}
+          className={`h-full transition-all duration-300 ${
+            allDone ? 'bg-emerald-500' : 'bg-zinc-800'
+          }`}
+        />
+      </div>
+
+      {/* 展开后的高层任务拆解列表 */}
       {expanded && (
-        <div className="px-3 pb-2.5 pt-1 border-t border-zinc-200/60 bg-white space-y-1.5 max-h-44 overflow-y-auto">
+        <div className="px-3.5 py-2.5 bg-white space-y-1.5 max-h-48 overflow-y-auto">
           {steps.map((step) => (
             <div key={step.id} className="flex items-center gap-2 text-[12px]">
               {step.status === 'done' && (
@@ -255,19 +307,23 @@ export const TaskStepsTracker: React.FC<TaskStepsTrackerProps> = ({
               {step.status === 'failed' && (
                 <XCircle className="w-3.5 h-3.5 text-red-500 shrink-0" />
               )}
+              {step.status === 'skipped' && (
+                <MinusCircle className="w-3.5 h-3.5 text-zinc-300 shrink-0" />
+              )}
               {step.status === 'pending' && (
                 <Circle className="w-3.5 h-3.5 text-zinc-300 shrink-0" />
               )}
               <span
                 className={`truncate ${
-                  step.status === 'done'
-                    ? 'text-zinc-500'
+                  step.status === 'done' || step.status === 'skipped'
+                    ? 'text-zinc-400 line-through'
                     : step.status === 'in_progress'
                       ? 'text-zinc-900 font-medium'
                       : step.status === 'failed'
-                        ? 'text-red-700'
-                        : 'text-zinc-400'
+                        ? 'text-red-600'
+                        : 'text-zinc-600'
                 }`}
+                title={step.title}
               >
                 {step.title}
               </span>

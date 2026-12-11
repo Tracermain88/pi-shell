@@ -1,14 +1,15 @@
 /**
  * ============================================================
- * 【模块说明】右上角可折叠「执行轨迹摘要」抽屉（src/components/ExecutionTraceDrawer.tsx）
- * 【核心价值】
- *   把模型的全链路思考、能力装配与工具调用彻底“白盒化”，方便直观排查与调优：
- *   1. 能力点亮体检卡：一眼对比开局装配了哪些 MCP / Skills / AGENTS.md 规则，
- *      哪些真的被点亮调用了、哪些处于灰色“待命未触发”；
- *   2. 第 0 步：开局环境快照（当前模型、思考强度、加载规则文件、可用 Skill 与 MCP）；
- *   3. 完整执行时间轴：按步骤编号展示来源标签（Pi 内置 / MCP / Skill / 扩展）、动作摘要、
- *      耗时与报错标红，点击任意步骤即可瞬间定位并高亮主聊天区的对应消息/工具卡；
- *   4. 文件读写汇总：快速复盘本轮或整场会话读了哪些文件、改了哪些文件。
+ * 【模块说明】极简分层式「执行轨迹」白盒面板（src/components/ExecutionTraceDrawer.tsx）
+ * 【信息架构（3 层低噪音层次，彻底消灭重复卡片）】
+ *   1. 顶部能力点亮条 + 可折叠单行环境信息：
+ *      - 一眼看清哪些能力（MCP / Skill / 规则）已点亮触发、哪些仍在待命，以及是否有报错；
+ *      - 模型、思考强度与配置入口收拢进 32px 单行可折叠「环境」微条，绝不重复罗列清单。
+ *   2. 主体两级竖线时间轴（Timeline Spine）：
+ *      - 第一层：按阶段 / 轮次分组（编号 + 一句话意图 + 步数/耗时，可单独折叠）；
+ *      - 第二层：沿左侧 1px 引导线紧凑排列单行动作（状态图标 + 短来源色标 + 人话动作 + 同类 ×N + 耗时），
+ *        点击直达主聊天流对应位置并高亮。
+ *   3. 底部可折叠「涉及文件」单行条：点击任意文件胶囊直接在右侧预览。
  * ============================================================
  */
 import React, { useMemo, useState } from 'react';
@@ -23,12 +24,9 @@ import {
   FileCode2,
   FileText,
   Globe,
-  Layers,
   Loader2,
   RefreshCw,
   Settings,
-  Sparkles,
-  Wrench,
   X,
 } from 'lucide-react';
 import type {
@@ -41,6 +39,7 @@ import type {
 import {
   buildExecutionTrace,
   type CapabilityCheckItem,
+  type TracePhaseGroup,
   type TraceSourceCategory,
   type TraceStepItem,
 } from '../utils/traceAnalyzer';
@@ -60,7 +59,7 @@ export interface ExecutionTraceDrawerProps {
   tree: PiTreeNode[];
   /** 当前会话运行状态（模型/思考等级等） */
   sessionState: PiSessionState | null;
-  /** 第 0 步：开局环境快照（规则、Skills、MCP） */
+  /** 开局环境快照（规则、Skills、MCP） */
   envSnapshot: PiEnvironmentSnapshot | null;
   /** 收起抽屉 */
   onClose: () => void;
@@ -68,104 +67,80 @@ export interface ExecutionTraceDrawerProps {
   onRefresh: () => void;
   /** 点击某条步骤定位主聊天区对应消息或工具卡 */
   onJumpToStep: (target: { messageIndex?: number; toolCallId?: string }) => void;
-  /** 点击文件读写清单中的某条文件在右侧直接预览 */
+  /** 点击涉及文件在右侧直接预览 */
   onPreviewFile?: (filePath: string) => void;
-  /** 快捷前往设置里的“扩展与习惯（MCP / AGENTS.md）”页签 */
+  /** 快捷前往设置里的「扩展与习惯」页签 */
   onOpenExtensionsSettings: () => void;
 }
 
-type TraceFilter = 'all' | 'pi_core' | 'mcp' | 'skill' | 'error';
+type TraceFilter = 'all' | 'mcp' | 'pi_core' | 'skill' | 'error';
 
 /** 格式化毫秒耗时 */
 function formatDuration(ms?: number): string {
-  if (typeof ms !== 'number' || ms < 0) return '';
+  if (typeof ms !== 'number' || ms <= 0) return '';
   if (ms < 1000) return `${ms}ms`;
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
-/** 根据来源类别返回克制清雅的徽标样式 */
-function getBadgeStyle(category: TraceSourceCategory, status: TraceStepItem['status']): string {
-  if (status === 'error') {
-    return 'bg-red-50 text-red-700 border-red-200/80';
-  }
+/** 极简短来源标签配色（清爽克制，无重边框） */
+function getOriginChipStyle(category: TraceSourceCategory, status: TraceStepItem['status']): string {
+  if (status === 'error') return 'bg-red-50 text-red-700';
   switch (category) {
     case 'mcp':
-      return 'bg-blue-50 text-blue-700 border-blue-200/80';
+      return 'bg-blue-50 text-blue-700';
     case 'skill':
-      return 'bg-violet-50 text-violet-700 border-violet-200/80';
+      return 'bg-violet-50 text-violet-700';
     case 'rule':
-      return 'bg-amber-50 text-amber-800 border-amber-200/80';
+      return 'bg-amber-50 text-amber-800';
     case 'extension':
-      return 'bg-teal-50 text-teal-700 border-teal-200/80';
+      return 'bg-teal-50 text-teal-700';
     case 'system':
-      return 'bg-zinc-100 text-zinc-600 border-zinc-200/80';
+      return 'bg-zinc-100 text-zinc-500';
     case 'pi_core':
     default:
-      return 'bg-zinc-100/90 text-zinc-700 border-zinc-200/70';
+      return 'bg-zinc-100 text-zinc-600';
   }
 }
 
-/** 渲染能力点亮胶囊 */
-const CapabilityPill: React.FC<{ item: CapabilityCheckItem }> = ({ item }) => {
+/** 单枚精简能力点亮胶囊 */
+const CapabilityDotPill: React.FC<{ item: CapabilityCheckItem }> = ({ item }) => {
+  const isLit = item.status === 'hit';
+  const isAssembled = item.status === 'assembled';
+  const isDisabled = item.status === 'disabled';
+
   const icon =
     item.kind === 'mcp' ? (
-      <Globe className="w-3 h-3 shrink-0" />
+      <Globe className="w-2.5 h-2.5 shrink-0" />
     ) : item.kind === 'skill' ? (
-      <BookOpen className="w-3 h-3 shrink-0" />
+      <BookOpen className="w-2.5 h-2.5 shrink-0" />
     ) : (
-      <FileText className="w-3 h-3 shrink-0" />
+      <FileText className="w-2.5 h-2.5 shrink-0" />
     );
-
-  const kindPrefix = item.kind === 'mcp' ? 'MCP' : item.kind === 'skill' ? 'Skill' : '规则';
-
-  if (item.status === 'hit') {
-    return (
-      <span
-        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200/80 text-emerald-800 text-[11px] font-medium"
-        title={item.hint || `${kindPrefix} · ${item.name}（已触发 ${item.hitCount} 次）`}
-      >
-        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
-        {icon}
-        <span className="truncate max-w-[140px]">{item.name}</span>
-        <span className="text-[10px] text-emerald-700/90 font-mono">×{item.hitCount}</span>
-      </span>
-    );
-  }
-
-  if (item.status === 'assembled') {
-    return (
-      <span
-        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50/70 border border-amber-200/70 text-amber-800 text-[11px]"
-        title={item.hint || 'Pi 启动本工作区时已自动装配进初始上下文'}
-      >
-        {icon}
-        <span className="truncate max-w-[140px]">{item.name}</span>
-        <span className="text-[10px] text-amber-700/80">已装配</span>
-      </span>
-    );
-  }
-
-  if (item.status === 'disabled') {
-    return (
-      <span
-        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-zinc-100/70 border border-zinc-200/60 text-zinc-400 text-[11px] line-through"
-        title={item.hint || '已在配置中停用'}
-      >
-        {icon}
-        <span className="truncate max-w-[140px]">{item.name}</span>
-      </span>
-    );
-  }
 
   return (
     <span
-      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white border border-zinc-200/80 text-zinc-500 text-[11px]"
-      title={`${item.hint || item.name}\n状态：已就绪待命，但本视角下尚未被模型调用`}
+      title={
+        item.hint ||
+        `${item.name} · ${isLit ? `已调用 ${item.hitCount} 次` : isAssembled ? '开局已装配' : isDisabled ? '已停用' : '待命未触发'}`
+      }
+      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] transition-colors ${
+        isLit
+          ? 'bg-emerald-50 text-emerald-800 font-medium ring-1 ring-inset ring-emerald-200/80'
+          : isAssembled
+            ? 'bg-amber-50/70 text-amber-800 ring-1 ring-inset ring-amber-200/60'
+            : isDisabled
+              ? 'bg-zinc-100 text-zinc-400 line-through'
+              : 'bg-zinc-100/80 text-zinc-500'
+      }`}
     >
-      <span className="w-1.5 h-1.5 rounded-full bg-zinc-300 shrink-0" />
+      <span
+        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+          isLit ? 'bg-emerald-500' : isAssembled ? 'bg-amber-500' : 'bg-zinc-300'
+        }`}
+      />
       {icon}
-      <span className="truncate max-w-[140px]">{item.name}</span>
-      <span className="text-[10px] text-zinc-400">待命</span>
+      <span className="truncate max-w-[116px]">{item.name}</span>
+      {isLit && <span className="font-mono text-[10px] text-emerald-700">×{item.hitCount}</span>}
     </span>
   );
 };
@@ -187,8 +162,10 @@ export const ExecutionTraceDrawer: React.FC<ExecutionTraceDrawerProps> = ({
 }) => {
   const [scope, setScope] = useState<'current_turn' | 'full_session'>('current_turn');
   const [filter, setFilter] = useState<TraceFilter>('all');
-  const [showStepZero, setShowStepZero] = useState<boolean>(false);
-  const [showFilesBox, setShowFilesBox] = useState<boolean>(true);
+  const [showEnvDetail, setShowEnvDetail] = useState<boolean>(false);
+  const [collapsedPhases, setCollapsedPhases] = useState<Record<string, boolean>>({});
+  const [expandedErrorIds, setExpandedErrorIds] = useState<Record<string, boolean>>({});
+  const [showFilesPanel, setShowFilesPanel] = useState<boolean>(false);
 
   const report = useMemo(
     () =>
@@ -203,35 +180,68 @@ export const ExecutionTraceDrawer: React.FC<ExecutionTraceDrawerProps> = ({
     [messages, streamingMessage, liveTools, tree, envSnapshot, scope]
   );
 
-  const filteredSteps = useMemo(() => {
-    if (filter === 'all') return report.steps;
-    if (filter === 'error') return report.steps.filter((s) => s.status === 'error');
-    if (filter === 'skill') {
-      return report.steps.filter((s) => s.category === 'skill' || s.category === 'rule');
+  // 按筛选条件过滤分组与下属动作
+  const visiblePhases = useMemo<TracePhaseGroup[]>(() => {
+    if (filter === 'all') return report.phases;
+    const result: TracePhaseGroup[] = [];
+    for (const phase of report.phases) {
+      const matched = phase.items.filter((item) => {
+        if (filter === 'error') return item.status === 'error';
+        if (filter === 'skill') return item.category === 'skill' || item.category === 'rule';
+        return item.category === filter;
+      });
+      if (matched.length > 0) {
+        result.push({ ...phase, items: matched });
+      }
     }
-    return report.steps.filter((s) => s.category === filter);
-  }, [report.steps, filter]);
+    return result;
+  }, [report.phases, filter]);
 
   if (!isOpen) return null;
 
-  const totalFilesTouched = report.readFiles.length + report.modifiedFiles.length;
-  const activeModelLabel = sessionState?.model?.id || '未选择模型';
+  const activeModelLabel = sessionState?.model?.id || '未选模型';
   const thinkingLabel = sessionState?.thinkingLevel || 'off';
+  const totalFiles = report.readFiles.length + report.modifiedFiles.length;
+
+  // 排序：已点亮的能力优先排在前面，待命排在后面
+  const sortedCapabilities = [...report.capabilities].sort((a, b) => {
+    const score = (s: CapabilityCheckItem['status']) =>
+      s === 'hit' ? 0 : s === 'assembled' ? 1 : s === 'standby' ? 2 : 3;
+    return score(a.status) - score(b.status);
+  });
+
+  // 仅渲染有意义的轻量筛选页签
+  const filterTabs: Array<{ id: TraceFilter; label: string; count?: number; danger?: boolean }> = [
+    { id: 'all', label: '全部', count: report.counts.total },
+    ...(report.counts.mcp > 0 ? [{ id: 'mcp' as const, label: 'MCP', count: report.counts.mcp }] : []),
+    ...(report.counts.piCore > 0
+      ? [{ id: 'pi_core' as const, label: '内置', count: report.counts.piCore }]
+      : []),
+    ...(report.counts.skill > 0
+      ? [{ id: 'skill' as const, label: 'Skill', count: report.counts.skill }]
+      : []),
+    ...(report.counts.errors > 0
+      ? [{ id: 'error' as const, label: '报错', count: report.counts.errors, danger: true }]
+      : []),
+  ];
+
+  const togglePhase = (id: string) => {
+    setCollapsedPhases((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
 
   return (
     <aside
       style={{ width: `${width}px` }}
-      className="shrink-0 h-full border-l border-[#ECECEE] bg-[#FBFBFB] flex flex-col select-none"
+      className="shrink-0 h-full border-l border-[#ECECEE] bg-white flex flex-col select-none"
     >
-      {/* 1. 顶部标题栏：视角切换（本轮 / 全会话）+ 刷新与收起 */}
-      <div className="px-3.5 py-2.5 border-b border-[#ECECEE] bg-white flex items-center justify-between gap-2 shrink-0">
+      {/* ==================== 1. 极简顶栏 ==================== */}
+      <div className="px-3.5 py-2.5 border-b border-[#ECECEE] flex items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-1.5 min-w-0">
           <Activity className="w-3.5 h-3.5 text-zinc-700 shrink-0" />
-          <h3 className="text-[12.5px] font-semibold text-zinc-900 truncate">执行轨迹</h3>
+          <h3 className="text-[12.5px] font-semibold text-zinc-900">执行轨迹</h3>
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
-          {/* 本轮 / 全会话切换 */}
           <div className="inline-flex items-center p-0.5 rounded-lg bg-zinc-100 text-[11px]">
             <button
               type="button"
@@ -260,15 +270,15 @@ export const ExecutionTraceDrawer: React.FC<ExecutionTraceDrawerProps> = ({
           <button
             type="button"
             onClick={onRefresh}
-            className="p-1 rounded-md text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 cursor-pointer"
-            title="刷新环境快照与轨迹"
+            className="p-1 rounded-md text-zinc-400 hover:bg-zinc-100 hover:text-zinc-800 cursor-pointer"
+            title="刷新轨迹与环境"
           >
             <RefreshCw className="w-3.5 h-3.5" />
           </button>
           <button
             type="button"
             onClick={onClose}
-            className="p-1 rounded-md text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 cursor-pointer"
+            className="p-1 rounded-md text-zinc-400 hover:bg-zinc-100 hover:text-zinc-800 cursor-pointer"
             title="收起执行轨迹"
           >
             <X className="w-3.5 h-3.5" />
@@ -276,394 +286,346 @@ export const ExecutionTraceDrawer: React.FC<ExecutionTraceDrawerProps> = ({
         </div>
       </div>
 
-      {/* 主体滚动区 */}
-      <div className="flex-1 overflow-y-auto px-3 py-3 space-y-3">
-        {/* 2. 能力点亮体检卡（一眼看出装了啥、触发了啥） */}
-        <section className="rounded-xl border border-[#ECECEE] bg-white p-3 space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11.5px] font-medium text-zinc-800 flex items-center gap-1.5">
-              <Sparkles className="w-3.5 h-3.5 text-zinc-500" />
-              能力调用概览
+      {/* ==================== 2. 顶部能力点亮条 + 折叠环境微条（零重复） ==================== */}
+      <div className="border-b border-[#ECECEE] bg-[#FAFAFA]/70 shrink-0">
+        {/* 2a. 能力点亮胶囊行：亮绿=已调用，浅灰=待命 */}
+        <div className="px-3.5 py-2 flex flex-wrap items-center gap-1.5">
+          {sortedCapabilities.map((cap) => (
+            <CapabilityDotPill key={cap.id} item={cap} />
+          ))}
+
+          {report.counts.piCore > 0 && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-100 text-zinc-600 text-[11px]">
+              <span>Pi 内置</span>
+              <span className="font-mono text-[10px]">×{report.counts.piCore}</span>
             </span>
+          )}
+
+          {report.counts.errors > 0 && (
             <button
               type="button"
-              onClick={onOpenExtensionsSettings}
-              className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-800 transition-colors cursor-pointer"
-              title="管理 MCP 服务与个人工作习惯（AGENTS.md）"
+              onClick={() => setFilter((cur) => (cur === 'error' ? 'all' : 'error'))}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-50 text-red-700 ring-1 ring-inset ring-red-200/80 text-[11px] font-medium cursor-pointer hover:bg-red-100/70"
+              title="点击只看报错步骤"
             >
-              <Settings className="w-3 h-3" />
-              <span>配置</span>
+              <AlertCircle className="w-2.5 h-2.5" />
+              <span>报错 {report.counts.errors}</span>
             </button>
-          </div>
-
-          {/* 来源计数条 */}
-          <div className="grid grid-cols-4 gap-1.5 text-center">
-            <div className="rounded-lg bg-[#F8F9FA] py-1.5 px-1">
-              <div className="text-[13px] font-semibold font-mono text-zinc-900">
-                {report.counts.piCore}
-              </div>
-              <div className="text-[10px] text-zinc-500">Pi 内置</div>
-            </div>
-            <div className="rounded-lg bg-[#F8F9FA] py-1.5 px-1">
-              <div
-                className={`text-[13px] font-semibold font-mono ${
-                  report.counts.mcp > 0 ? 'text-blue-600' : 'text-zinc-900'
-                }`}
-              >
-                {report.counts.mcp}
-              </div>
-              <div className="text-[10px] text-zinc-500">MCP</div>
-            </div>
-            <div className="rounded-lg bg-[#F8F9FA] py-1.5 px-1">
-              <div
-                className={`text-[13px] font-semibold font-mono ${
-                  report.counts.skill > 0 ? 'text-violet-600' : 'text-zinc-900'
-                }`}
-              >
-                {report.counts.skill}
-              </div>
-              <div className="text-[10px] text-zinc-500">Skill</div>
-            </div>
-            <div className="rounded-lg bg-[#F8F9FA] py-1.5 px-1">
-              <div
-                className={`text-[13px] font-semibold font-mono ${
-                  report.counts.errors > 0 ? 'text-red-600' : 'text-zinc-400'
-                }`}
-              >
-                {report.counts.errors}
-              </div>
-              <div className="text-[10px] text-zinc-500">报错</div>
-            </div>
-          </div>
-
-          {/* 待命 vs 点亮胶囊墙 */}
-          {report.capabilities.length > 0 ? (
-            <div className="flex flex-wrap gap-1.5 pt-0.5">
-              {report.capabilities.map((cap) => (
-                <CapabilityPill key={cap.id} item={cap} />
-              ))}
-            </div>
-          ) : (
-            <div className="text-[11px] text-zinc-400">
-              当前未检测到额外 MCP / Skill，仅使用 Pi 原生内置工具。
-            </div>
           )}
-        </section>
 
-        {/* 3. 第 0 步：开局环境快照（可展开查看模型、规则与技能路径） */}
-        <section className="rounded-xl border border-[#ECECEE] bg-white overflow-hidden">
+          {sortedCapabilities.length === 0 && report.counts.piCore === 0 && (
+            <span className="text-[11px] text-zinc-400">仅使用 Pi 原生内置能力</span>
+          )}
+        </div>
+
+        {/* 2b. 单行折叠环境微条（默认收起仅占 28px，绝不重复刷屏） */}
+        <div className="px-3.5 py-1.5 border-t border-[#F1F2F4] flex items-center justify-between gap-2 text-[11px] text-zinc-500">
           <button
             type="button"
-            onClick={() => setShowStepZero((v) => !v)}
-            className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-zinc-50 transition-colors cursor-pointer"
+            onClick={() => setShowEnvDetail((v) => !v)}
+            className="flex items-center gap-1.5 min-w-0 hover:text-zinc-900 transition-colors cursor-pointer"
           >
-            <div className="flex items-center gap-1.5 min-w-0">
-              {showStepZero ? (
-                <ChevronDown className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-              ) : (
-                <ChevronRight className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-              )}
-              <span className="px-1.5 py-0.5 rounded bg-zinc-100 text-[10px] font-mono text-zinc-600 shrink-0">
-                00
-              </span>
-              <span className="text-[11.5px] font-medium text-zinc-800 truncate">
-                开局环境快照
+            {showEnvDetail ? (
+              <ChevronDown className="w-3 h-3 text-zinc-400 shrink-0" />
+            ) : (
+              <ChevronRight className="w-3 h-3 text-zinc-400 shrink-0" />
+            )}
+            <Cpu className="w-3 h-3 text-zinc-400 shrink-0" />
+            <span className="font-mono truncate">{activeModelLabel}</span>
+            <span className="text-zinc-300">·</span>
+            <span className="shrink-0">{thinkingLabel}</span>
+            {report.thinkingCount > 0 && (
+              <>
+                <span className="text-zinc-300">·</span>
+                <span className="shrink-0">思考 {report.thinkingCount} 次</span>
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenExtensionsSettings}
+            className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-800 transition-colors shrink-0 cursor-pointer"
+            title="管理 MCP 服务、Skills 与全局 AGENTS.md"
+          >
+            <Settings className="w-3 h-3" />
+            <span>配置</span>
+          </button>
+        </div>
+
+        {showEnvDetail && envSnapshot && (
+          <div className="px-4 pb-2.5 pt-1 border-t border-[#F1F2F4] bg-white space-y-1.5 text-[11px] text-zinc-600">
+            <div className="flex items-start justify-between gap-3">
+              <span className="text-zinc-400 shrink-0">规则文件</span>
+              <span className="text-right font-mono text-[10.5px] text-zinc-700 truncate">
+                {envSnapshot.ruleFiles.length > 0
+                  ? envSnapshot.ruleFiles.map((r) => r.label).join(', ')
+                  : '无（可在配置中编写 AGENTS.md）'}
               </span>
             </div>
-            <span className="text-[10.5px] text-zinc-400 font-mono truncate max-w-[130px]">
-              {activeModelLabel}
+            <div className="flex items-start justify-between gap-3">
+              <span className="text-zinc-400 shrink-0">MCP 策略</span>
+              <span className="text-right font-mono text-[10.5px] text-zinc-700 truncate">
+                {envSnapshot.mcpServers.length > 0
+                  ? envSnapshot.mcpServers
+                      .map((m) => `${m.name}(${m.enabled ? m.exposure : '停用'})`)
+                      .join(', ')
+                  : '无'}
+              </span>
+            </div>
+            <div className="flex items-start justify-between gap-3">
+              <span className="text-zinc-400 shrink-0">可用 Skill</span>
+              <span className="text-right font-mono text-[10.5px] text-zinc-700 truncate">
+                {envSnapshot.skills.length > 0
+                  ? envSnapshot.skills.map((s) => s.name).join(', ')
+                  : '无'}
+              </span>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* ==================== 3. 轻量筛选栏（仅多项时显示） ==================== */}
+      {filterTabs.length > 1 && (
+        <div className="px-3.5 border-b border-[#F1F2F4] flex items-center gap-3 shrink-0">
+          {filterTabs.map((tab) => {
+            const active = filter === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setFilter(tab.id)}
+                className={`py-2 text-[11.5px] border-b-2 transition-colors cursor-pointer ${
+                  active
+                    ? tab.danger
+                      ? 'border-red-500 text-red-700 font-medium'
+                      : 'border-zinc-900 text-zinc-900 font-medium'
+                    : 'border-transparent text-zinc-400 hover:text-zinc-700'
+                }`}
+              >
+                {tab.label}
+                {typeof tab.count === 'number' && tab.count > 0 && (
+                  <span className="ml-1 font-mono text-[10px] opacity-75">{tab.count}</span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* ==================== 4. 主体：清晰两级竖线时间轴 ==================== */}
+      <div className="flex-1 overflow-y-auto px-3.5 py-3">
+        {visiblePhases.length === 0 ? (
+          <div className="py-12 text-center text-[12px] text-zinc-400">
+            {report.steps.length === 0
+              ? '本视角下模型尚未调用工具或扩展能力'
+              : '该筛选条件下暂无记录'}
+          </div>
+        ) : (
+          <div className="space-y-4">
+            {visiblePhases.map((phase) => {
+              const isCollapsed = Boolean(collapsedPhases[phase.id]);
+              const phaseDur = formatDuration(phase.totalDurationMs);
+
+              return (
+                <div key={phase.id} className="space-y-1">
+                  {/* 第一层：阶段标题行 */}
+                  <button
+                    type="button"
+                    onClick={() => togglePhase(phase.id)}
+                    className="w-full flex items-center justify-between gap-2 py-1 text-left group cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className={`w-4 h-4 rounded-full text-[9.5px] font-mono font-semibold flex items-center justify-center shrink-0 ${
+                          phase.status === 'running'
+                            ? 'bg-blue-100 text-blue-700'
+                            : phase.status === 'error'
+                              ? 'bg-red-100 text-red-700'
+                              : 'bg-zinc-100 text-zinc-600'
+                        }`}
+                      >
+                        {phase.phaseNo}
+                      </span>
+                      <span className="text-[12px] font-medium text-zinc-800 group-hover:text-zinc-950 truncate">
+                        {phase.title}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 text-[10.5px] text-zinc-400 shrink-0">
+                      {phaseDur && <span className="font-mono">{phaseDur}</span>}
+                      {isCollapsed ? (
+                        <ChevronRight className="w-3.5 h-3.5" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      )}
+                    </div>
+                  </button>
+
+                  {/* 第二层：沿左侧 1px 竖线缩进排列的单行紧凑动作 */}
+                  {!isCollapsed && (
+                    <div className="ml-2 pl-3 border-l border-zinc-200/80 space-y-0.5">
+                      {phase.items.map((step) => {
+                        const clickable =
+                          Boolean(step.toolCallId) || typeof step.messageIndex === 'number';
+                        const dur = formatDuration(step.durationMs);
+                        const isErrOpen = Boolean(expandedErrorIds[step.id]);
+
+                        return (
+                          <div key={step.id} className="space-y-0.5">
+                            <button
+                              type="button"
+                              disabled={!clickable}
+                              onClick={() => {
+                                if (!clickable) return;
+                                onJumpToStep({
+                                  messageIndex: step.messageIndex,
+                                  toolCallId: step.toolCallId,
+                                });
+                              }}
+                              title={
+                                step.detail
+                                  ? `${step.sourceLabel} · ${step.detail}\n点击定位到对话位置`
+                                  : `${step.sourceLabel}\n点击定位到对话位置`
+                              }
+                              className={`w-full px-2 py-1.5 rounded-lg flex items-center gap-1.5 text-left transition-colors ${
+                                clickable
+                                  ? 'hover:bg-zinc-100/80 cursor-pointer'
+                                  : 'cursor-default'
+                              }`}
+                            >
+                              {/* 状态图标 */}
+                              {step.status === 'running' ? (
+                                <Loader2 className="w-3 h-3 text-blue-500 animate-spin shrink-0" />
+                              ) : step.status === 'error' ? (
+                                <AlertCircle className="w-3 h-3 text-red-500 shrink-0" />
+                              ) : step.status === 'done' ? (
+                                <CheckCircle2 className="w-3 h-3 text-emerald-500 shrink-0" />
+                              ) : (
+                                <span className="w-1.5 h-1.5 rounded-full bg-zinc-300 mx-[3px] shrink-0" />
+                              )}
+
+                              {/* 短来源色标 */}
+                              <span
+                                className={`px-1.5 py-[1px] rounded text-[10px] font-medium shrink-0 ${getOriginChipStyle(
+                                  step.category,
+                                  step.status
+                                )}`}
+                              >
+                                {step.originTag}
+                              </span>
+
+                              {/* 单行人话动作摘要 */}
+                              <span
+                                className={`text-[11.5px] truncate flex-1 ${
+                                  step.status === 'error' ? 'text-red-700' : 'text-zinc-700'
+                                }`}
+                              >
+                                {step.summary}
+                              </span>
+
+                              {/* 同类连续折叠计数 */}
+                              {step.repeatCount > 1 && (
+                                <span className="px-1 rounded bg-zinc-200/70 text-[10px] font-mono text-zinc-700 shrink-0">
+                                  ×{step.repeatCount}
+                                </span>
+                              )}
+
+                              {/* 右对齐耗时 */}
+                              {dur && (
+                                <span className="text-[10px] font-mono text-zinc-400 shrink-0 tabular-nums">
+                                  {dur}
+                                </span>
+                              )}
+                            </button>
+
+                            {/* 报错精简展开条（默认单行截断，点击展开完整原因） */}
+                            {step.errorSnippet && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedErrorIds((prev) => ({
+                                    ...prev,
+                                    [step.id]: !prev[step.id],
+                                  }))
+                                }
+                                className="ml-6 mr-1 px-2 py-1 rounded bg-red-50/75 border-l-2 border-red-400 text-left text-[10.5px] font-mono text-red-700/90 hover:bg-red-50 block max-w-[calc(100%-28px)] cursor-pointer"
+                                title="点击展开/收起报错详情"
+                              >
+                                <span className={isErrOpen ? 'whitespace-pre-wrap break-all' : 'block truncate'}>
+                                  {step.errorSnippet}
+                                </span>
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* ==================== 5. 底部单行折叠「涉及文件」条 ==================== */}
+      {totalFiles > 0 && (
+        <div className="border-t border-[#ECECEE] bg-[#FAFAFA] shrink-0">
+          <button
+            type="button"
+            onClick={() => setShowFilesPanel((v) => !v)}
+            className="w-full px-3.5 py-2 flex items-center justify-between gap-2 text-[11.5px] text-zinc-700 hover:bg-zinc-100/70 transition-colors cursor-pointer"
+          >
+            <span className="flex items-center gap-1.5 font-medium">
+              <FileCode2 className="w-3.5 h-3.5 text-zinc-500" />
+              <span>涉及文件 ({totalFiles})</span>
+            </span>
+            <span className="flex items-center gap-1.5 text-[10.5px] text-zinc-400">
+              <span>
+                改 {report.modifiedFiles.length} · 读 {report.readFiles.length}
+              </span>
+              {showFilesPanel ? (
+                <ChevronDown className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronRight className="w-3.5 h-3.5" />
+              )}
             </span>
           </button>
 
-          {showStepZero && (
-            <div className="px-3 pb-3 pt-1 border-t border-[#F1F2F4] space-y-2 text-[11px] text-zinc-600">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-zinc-400 flex items-center gap-1">
-                  <Cpu className="w-3 h-3" />
-                  模型 / 思考
-                </span>
-                <span className="font-mono text-zinc-800 truncate">
-                  {activeModelLabel} · {thinkingLabel}
-                </span>
-              </div>
-
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-zinc-400 flex items-center gap-1">
-                  <Layers className="w-3 h-3" />
-                  思考推理轮次
-                </span>
-                <span className="font-mono text-zinc-800">{report.thinkingCount} 次</span>
-              </div>
-
-              {envSnapshot && (
-                <>
-                  <div className="pt-1 border-t border-zinc-100 space-y-1">
-                    <div className="text-[10.5px] text-zinc-400">
-                      自动装配的规则文件 ({envSnapshot.ruleFiles.length})
-                    </div>
-                    {envSnapshot.ruleFiles.length === 0 ? (
-                      <div className="text-[11px] text-zinc-400">无（可在设置中编写全局 AGENTS.md）</div>
-                    ) : (
-                      envSnapshot.ruleFiles.map((rf) => (
-                        <div
-                          key={rf.filePath}
-                          className="font-mono text-[10.5px] text-zinc-700 truncate"
-                          title={rf.filePath}
-                        >
-                          • {rf.label}
-                        </div>
-                      ))
-                    )}
-                  </div>
-
-                  <div className="pt-1 border-t border-zinc-100 space-y-1">
-                    <div className="text-[10.5px] text-zinc-400">
-                      已发现的原生 Skills ({envSnapshot.skills.length})
-                    </div>
-                    {envSnapshot.skills.length === 0 ? (
-                      <div className="text-[11px] text-zinc-400">暂无</div>
-                    ) : (
-                      envSnapshot.skills.map((sk) => (
-                        <div
-                          key={sk.filePath}
-                          className="text-[10.5px] text-zinc-700 truncate"
-                          title={`${sk.name}: ${sk.description}\n${sk.filePath}`}
-                        >
-                          • <span className="font-mono">{sk.name}</span>
-                        </div>
-                      ))
-                    )}
-                  </div>
-
-                  <div className="pt-1 border-t border-zinc-100 space-y-1">
-                    <div className="text-[10.5px] text-zinc-400">
-                      已配置的 MCP 服务 ({envSnapshot.mcpServers.length})
-                    </div>
-                    {envSnapshot.mcpServers.length === 0 ? (
-                      <div className="text-[11px] text-zinc-400">暂无</div>
-                    ) : (
-                      envSnapshot.mcpServers.map((srv) => (
-                        <div
-                          key={srv.name}
-                          className="flex items-center justify-between gap-2 text-[10.5px]"
-                          title={srv.description || srv.target}
-                        >
-                          <span className="font-mono text-zinc-700 truncate">• {srv.name}</span>
-                          <span className="text-[10px] text-zinc-400 shrink-0">
-                            {srv.enabled ? srv.exposure : '已停用'}
-                          </span>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                </>
-              )}
-            </div>
-          )}
-        </section>
-
-        {/* 4. 执行时间轴（带来源快速筛选） */}
-        <section className="space-y-2">
-          <div className="flex items-center justify-between gap-1 px-0.5">
-            <span className="text-[11.5px] font-medium text-zinc-700 flex items-center gap-1.5">
-              <Wrench className="w-3.5 h-3.5 text-zinc-400" />
-              执行过程 ({filteredSteps.length})
-            </span>
-
-            {/* 来源筛选胶囊 */}
-            <div className="flex items-center gap-1">
-              {(
-                [
-                  { id: 'all', label: '全部' },
-                  { id: 'pi_core', label: '内置' },
-                  { id: 'mcp', label: 'MCP' },
-                  { id: 'skill', label: 'Skill' },
-                  ...(report.counts.errors > 0 ? [{ id: 'error', label: '报错' }] : []),
-                ] as Array<{ id: TraceFilter; label: string }>
-              ).map((tab) => (
+          {showFilesPanel && (
+            <div className="px-3.5 pb-2.5 pt-1 max-h-36 overflow-y-auto flex flex-wrap gap-1.5 bg-white border-t border-[#F1F2F4]">
+              {report.modifiedFiles.map((f) => (
                 <button
-                  key={tab.id}
+                  key={`mod-${f.path}`}
                   type="button"
-                  onClick={() => setFilter(tab.id)}
-                  className={`px-1.5 py-0.5 rounded text-[10.5px] transition-colors cursor-pointer ${
-                    filter === tab.id
-                      ? tab.id === 'error'
-                        ? 'bg-red-100 text-red-700 font-medium'
-                        : 'bg-zinc-900 text-white font-medium'
-                      : 'text-zinc-500 hover:bg-zinc-200/70 hover:text-zinc-800'
-                  }`}
+                  data-file-path={f.path}
+                  onClick={() => onPreviewFile?.(f.path)}
+                  title={`点击在右侧预览\n${f.path}`}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-amber-50/70 border border-amber-200/70 text-[10.5px] font-mono text-zinc-800 hover:border-amber-300 cursor-pointer"
                 >
-                  {tab.label}
+                  <span className="truncate max-w-[140px]">{f.basename}</span>
+                  <span className="text-[9.5px] text-amber-700 font-sans">
+                    {f.action === 'write' ? '写' : '改'}
+                  </span>
+                </button>
+              ))}
+              {report.readFiles.map((f) => (
+                <button
+                  key={`read-${f.path}`}
+                  type="button"
+                  data-file-path={f.path}
+                  onClick={() => onPreviewFile?.(f.path)}
+                  title={`点击在右侧预览\n${f.path}`}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-zinc-50 border border-zinc-200/80 text-[10.5px] font-mono text-zinc-600 hover:border-zinc-300 hover:text-zinc-900 cursor-pointer"
+                >
+                  <span className="truncate max-w-[140px]">{f.basename}</span>
                 </button>
               ))}
             </div>
-          </div>
-
-          {filteredSteps.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-zinc-200 bg-white/70 py-8 px-4 text-center text-[11.5px] text-zinc-400">
-              {report.steps.length === 0
-                ? '当前视角下模型未调用外部工具（纯文本直接回复或尚未开始对话）'
-                : '该筛选分类下暂无步骤记录'}
-            </div>
-          ) : (
-            <div className="space-y-1.5">
-              {filteredSteps.map((step) => {
-                const clickable =
-                  Boolean(step.toolCallId) || typeof step.messageIndex === 'number';
-                const dur = formatDuration(step.durationMs);
-
-                return (
-                  <button
-                    key={step.id}
-                    type="button"
-                    disabled={!clickable}
-                    onClick={() => {
-                      if (!clickable) return;
-                      onJumpToStep({
-                        messageIndex: step.messageIndex,
-                        toolCallId: step.toolCallId,
-                      });
-                    }}
-                    className={`w-full text-left rounded-xl border bg-white px-2.5 py-2 transition-all space-y-1 ${
-                      step.status === 'error'
-                        ? 'border-red-200/90 hover:border-red-300'
-                        : 'border-[#ECECEE] hover:border-zinc-300'
-                    } ${clickable ? 'cursor-pointer hover:shadow-2xs' : 'cursor-default'}`}
-                    title={clickable ? '点击定位到主聊天流对应位置' : undefined}
-                  >
-                    {/* 第一行：步号 + 状态图标 + 动作徽标 + 来源标签 + 耗时 */}
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span className="text-[10px] font-mono text-zinc-400 shrink-0">
-                        {String(step.stepNo).padStart(2, '0')}
-                      </span>
-
-                      {step.status === 'running' ? (
-                        <Loader2 className="w-3 h-3 text-blue-500 animate-spin shrink-0" />
-                      ) : step.status === 'error' ? (
-                        <AlertCircle className="w-3 h-3 text-red-500 shrink-0" />
-                      ) : step.status === 'done' ? (
-                        <CheckCircle2 className="w-3 h-3 text-emerald-500 shrink-0" />
-                      ) : (
-                        <span className="w-1.5 h-1.5 rounded-full bg-zinc-300 shrink-0" />
-                      )}
-
-                      <span
-                        className={`px-1.5 py-0.5 rounded border text-[10px] font-medium shrink-0 ${getBadgeStyle(
-                          step.category,
-                          step.status
-                        )}`}
-                      >
-                        {step.actionBadge}
-                      </span>
-
-                      <span className="text-[10.5px] text-zinc-500 font-mono truncate flex-1">
-                        {step.sourceLabel}
-                      </span>
-
-                      {dur && (
-                        <span className="text-[10px] font-mono text-zinc-400 shrink-0">
-                          {dur}
-                        </span>
-                      )}
-                    </div>
-
-                    {/* 第二行：人话动作摘要 */}
-                    <div className="pl-5 text-[11.5px] text-zinc-800 leading-snug break-words">
-                      {step.summary}
-                    </div>
-
-                    {/* 第三行（可选）：报错摘要或路径细节 */}
-                    {step.errorSnippet ? (
-                      <div className="ml-5 px-2 py-1 rounded-md bg-red-50/80 text-[10.5px] text-red-700 font-mono break-all">
-                        {step.errorSnippet}
-                      </div>
-                    ) : step.detail && step.detail !== step.summary ? (
-                      <div className="pl-5 text-[10.5px] font-mono text-zinc-400 truncate">
-                        {step.detail}
-                      </div>
-                    ) : null}
-                  </button>
-                );
-              })}
-            </div>
           )}
-        </section>
-
-        {/* 5. 文件读写清单汇总 */}
-        {totalFilesTouched > 0 && (
-          <section className="rounded-xl border border-[#ECECEE] bg-white overflow-hidden">
-            <button
-              type="button"
-              onClick={() => setShowFilesBox((v) => !v)}
-              className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left hover:bg-zinc-50 transition-colors cursor-pointer"
-            >
-              <span className="text-[11.5px] font-medium text-zinc-800 flex items-center gap-1.5">
-                {showFilesBox ? (
-                  <ChevronDown className="w-3.5 h-3.5 text-zinc-400" />
-                ) : (
-                  <ChevronRight className="w-3.5 h-3.5 text-zinc-400" />
-                )}
-                <FileCode2 className="w-3.5 h-3.5 text-zinc-500" />
-                文件读写清单 ({totalFilesTouched})
-              </span>
-              <span className="text-[10.5px] text-zinc-400">
-                读 {report.readFiles.length} · 改 {report.modifiedFiles.length}
-              </span>
-            </button>
-
-            {showFilesBox && (
-              <div className="px-3 pb-2.5 pt-1 border-t border-[#F1F2F4] space-y-2 text-[11px]">
-                {report.modifiedFiles.length > 0 && (
-                  <div className="space-y-1">
-                    <div className="text-[10px] font-medium text-zinc-400">
-                      新增 / 修改 ({report.modifiedFiles.length})
-                    </div>
-                    {report.modifiedFiles.map((f) => (
-                      <button
-                        key={`mod-${f.path}`}
-                        type="button"
-                        data-file-path={f.path}
-                        onClick={() => onPreviewFile?.(f.path)}
-                        className="w-full flex items-center justify-between gap-2 font-mono text-[10.5px] px-1.5 py-1 -mx-1.5 rounded hover:bg-zinc-100/80 transition-colors cursor-pointer text-left"
-                        title={`点击在右侧预览\n${f.path}`}
-                      >
-                        <span className="truncate text-zinc-800">{f.basename}</span>
-                        <span className="px-1.5 py-0.2 rounded bg-amber-50 text-amber-700 text-[9.5px] shrink-0">
-                          {f.action === 'write' ? '写入' : '修改'}
-                          {f.count > 1 ? ` ×${f.count}` : ''}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                {report.readFiles.length > 0 && (
-                  <div className="space-y-1">
-                    <div className="text-[10px] font-medium text-zinc-400">
-                      读取 ({report.readFiles.length})
-                    </div>
-                    {report.readFiles.map((f) => (
-                      <button
-                        key={`read-${f.path}`}
-                        type="button"
-                        data-file-path={f.path}
-                        onClick={() => onPreviewFile?.(f.path)}
-                        className="w-full flex items-center justify-between gap-2 font-mono text-[10.5px] px-1.5 py-1 -mx-1.5 rounded hover:bg-zinc-100/80 transition-colors cursor-pointer text-left"
-                        title={`点击在右侧预览\n${f.path}`}
-                      >
-                        <span className="truncate text-zinc-600">{f.basename}</span>
-                        {f.count > 1 && (
-                          <span className="text-[10px] text-zinc-400 shrink-0">×{f.count}</span>
-                        )}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-          </section>
-        )}
-      </div>
+        </div>
+      )}
     </aside>
   );
 };

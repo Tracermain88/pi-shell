@@ -718,6 +718,10 @@ export const MessageList: React.FC<MessageListProps> = ({
                     }
                     if (block.type === 'toolCall') {
                       const tc = block as PiToolCallContent;
+                      // update_steps 拆解清单已由对话框上方 TaskStepsTracker 优雅呈现，不在正文流里重复堆原始 JSON 卡片
+                      if (tc.name === 'update_steps' || tc.name === 'update_plan') {
+                        return null;
+                      }
                       const live = liveTools[tc.id];
                       const persisted = toolResultById.get(tc.id);
                       const status: 'running' | 'done' | 'error' = live
