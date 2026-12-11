@@ -6,10 +6,10 @@
   "description": "Pi Shell — 极简高审美纯原生 Pi (pi-coding-agent) Windows 桌面客户端",
   "author": "Pi Shell Contributors",
   "license": "MIT",
-  "homepage": "https://github.com/pishell-desktop/pi-shell#readme",
+  "homepage": "https://github.com/Tracermain88/pi-shell#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/pishell-desktop/pi-shell.git"
+    "url": "https://github.com/Tracermain88/pi-shell.git"
   },
   "keywords": [
     "pi",
