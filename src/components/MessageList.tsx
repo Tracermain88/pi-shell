@@ -7,8 +7,8 @@
  *      鼠标悬停时左侧轻巧浮现“分叉”微图标；自动还原附件文件胶囊与多模态附图。
  *   3. AI 回复：去除突兀的黑底 π 方块头像，直接左对齐流式正文（14px leading-7 text-zinc-800），
  *      仅在顶部以极淡 11px 小字标注模型名。
- *   4. Thinking 思考过程：去除外围灰框，采用极简单行灰色小字按钮“▸ 思考过程”，
- *      展开后左侧一条 2px 浅灰竖线缩进呈现思考流。
+ *   4. Thinking 思考过程：默认极简单行折叠（▸ 思考过程 · 摘要），展开后置于可控高度的独立滚动框内
+ *      （默认 max-h-[260px]，支持切至 460px 放大阅读、复制与 overscroll-contain 独立滚动），彻底避免海量思考内容挤飞历史对话。
  * ============================================================
  */
 import React, { useEffect, useMemo, useRef, useState } from 'react';
@@ -21,6 +21,7 @@ import {
   FileText,
   GitFork,
   Loader2,
+  Maximize2,
   Minimize2,
   Terminal,
 } from 'lucide-react';
@@ -425,38 +426,146 @@ function extractThinkingSummary(thinking: string): string {
   return candidate.length > 38 ? `${candidate.slice(0, 38)}…` : candidate;
 }
 
-/** Antigravity 同款极简无框 Thinking 思考摘要折叠行（折叠态直接展示实时一句话思考摘要） */
+/** 将长思考字数格式化为紧凑提示（如 2.4k 字） */
+function formatThinkingLength(len: number): string {
+  if (len < 500) return '';
+  if (len >= 1000) {
+    return `${(len / 1000).toFixed(1)}k 字`;
+  }
+  return `${len} 字`;
+}
+
+/**
+ * Antigravity 同款极简 Thinking 思考过程折叠块：
+ * - 折叠态：单行展示「▸ 思考过程 · 实时摘要」及长思考字数提示；
+ * - 展开态：置于可控高度的独立滚动容器内（默认 260px，可切至 460px），
+ *   带 overscroll-contain 防滚动穿透，流式生成时仅当处于底部附近才自动跟随，绝不把历史聊天挤飞。
+ */
 const ThinkingBlock: React.FC<{
   thinking: string;
   isStreaming?: boolean;
   defaultOpen?: boolean;
 }> = ({ thinking, isStreaming = false, defaultOpen = false }) => {
   const [open, setOpen] = useState(defaultOpen);
-  if (!thinking.trim()) return null;
+  const [expandedTall, setExpandedTall] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const scrollBoxRef = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef(true);
+
+  const trimmed = thinking.trim();
+  const isLongThinking = trimmed.length >= 600 || trimmed.split('\n').length >= 10;
+
+  // 流式思考展开时，仅在用户停留在思考框底部附近时自动跟随最新思考流
+  useEffect(() => {
+    if (!open || !isStreaming) return;
+    const el = scrollBoxRef.current;
+    if (!el || !stickToBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [open, isStreaming, thinking]);
+
+  if (!trimmed) return null;
 
   const summary = extractThinkingSummary(thinking);
+  const lenBadge = formatThinkingLength(trimmed.length);
+
+  const handleThinkingScroll = () => {
+    const el = scrollBoxRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stickToBottomRef.current = distanceFromBottom < 40;
+  };
+
+  const handleCopyThinking = async () => {
+    try {
+      await navigator.clipboard.writeText(thinking);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // 忽略剪贴板权限异常
+    }
+  };
 
   return (
-    <div className="my-1">
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="max-w-full inline-flex items-center gap-1.5 py-0.5 text-[12px] text-zinc-400 hover:text-zinc-600 transition-colors cursor-pointer select-none"
-      >
-        {open ? (
-          <ChevronDown className="w-3.5 h-3.5 shrink-0" />
-        ) : (
-          <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+    <div className="my-1.5">
+      <div className="flex items-center justify-between gap-2">
+        <button
+          type="button"
+          onClick={() => {
+            setOpen((v) => !v);
+            stickToBottomRef.current = true;
+          }}
+          className="min-w-0 max-w-full inline-flex items-center gap-1.5 py-0.5 text-[12px] text-zinc-400 hover:text-zinc-600 transition-colors cursor-pointer select-none"
+        >
+          {open ? (
+            <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+          ) : (
+            <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+          )}
+          {isStreaming && <Loader2 className="w-3 h-3 animate-spin text-zinc-400 shrink-0" />}
+          <span className="shrink-0">{isStreaming ? '正在思考' : '思考过程'}</span>
+          {lenBadge && (
+            <span className="text-[10.5px] text-zinc-400/80 font-mono shrink-0">
+              ({lenBadge})
+            </span>
+          )}
+          {summary && !open && (
+            <span className="text-zinc-400/90 truncate max-w-[420px]">· {summary}</span>
+          )}
+        </button>
+
+        {open && (
+          <div className="inline-flex items-center gap-1 shrink-0 select-none">
+            {isLongThinking && (
+              <button
+                type="button"
+                onClick={() => setExpandedTall((v) => !v)}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 transition-colors cursor-pointer"
+                title={expandedTall ? '恢复紧凑高度' : '放大阅读框高度'}
+              >
+                {expandedTall ? (
+                  <>
+                    <Minimize2 className="w-3 h-3" />
+                    <span>紧凑</span>
+                  </>
+                ) : (
+                  <>
+                    <Maximize2 className="w-3 h-3" />
+                    <span>拉高</span>
+                  </>
+                )}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void handleCopyThinking()}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] text-zinc-400 hover:text-zinc-700 hover:bg-zinc-100 transition-colors cursor-pointer"
+              title="复制完整思考过程"
+            >
+              {copied ? (
+                <>
+                  <Check className="w-3 h-3 text-emerald-600" />
+                  <span className="text-emerald-700">已复制</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3 h-3" />
+                  <span>复制</span>
+                </>
+              )}
+            </button>
+          </div>
         )}
-        {isStreaming && <Loader2 className="w-3 h-3 animate-spin text-zinc-400 shrink-0" />}
-        <span className="shrink-0">{isStreaming ? '正在思考' : '思考过程'}</span>
-        {summary && !open && (
-          <span className="text-zinc-400/90 truncate max-w-[460px]">· {summary}</span>
-        )}
-      </button>
+      </div>
 
       {open && (
-        <div className="mt-1.5 ml-1.5 pl-3 border-l-2 border-zinc-200 text-[12.5px] leading-relaxed text-zinc-500 whitespace-pre-wrap">
+        <div
+          ref={scrollBoxRef}
+          onScroll={handleThinkingScroll}
+          data-thinking-scrollbox="true"
+          className={`mt-1.5 rounded-xl border border-[#ECECEE] bg-[#FAFAFB] px-3.5 py-2.5 overflow-y-auto overscroll-contain text-[12.5px] leading-relaxed text-zinc-500 whitespace-pre-wrap break-words select-text transition-[max-height] duration-150 ${
+            expandedTall ? 'max-h-[460px]' : 'max-h-[260px]'
+          }`}
+        >
           {thinking}
         </div>
       )}
@@ -489,8 +598,17 @@ export const MessageList: React.FC<MessageListProps> = ({
 }) => {
   const bottomRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const isNearBottomRef = useRef(true);
+  const prevItemCountRef = useRef(0);
   const [highlightedKey, setHighlightedKey] = useState<string | null>(null);
   const [copiedReplyIndex, setCopiedReplyIndex] = useState<number | null>(null);
+
+  const handleOuterScroll = () => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    isNearBottomRef.current = distance < 160;
+  };
 
   const handleCopyReply = async (replyText: string, idx: number) => {
     if (!replyText.trim()) return;
@@ -532,8 +650,13 @@ export const MessageList: React.FC<MessageListProps> = ({
     return items;
   }, [messages, streamingMessage]);
 
+  // 新消息到来时滚到底部；流式输出增量期间仅当用户停留在底部附近才跟随，绝不打断用户向上翻阅历史聊天
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    const isNewMessage = visibleItems.length > prevItemCountRef.current;
+    prevItemCountRef.current = visibleItems.length;
+    if (isNewMessage || isNearBottomRef.current) {
+      bottomRef.current?.scrollIntoView({ behavior: isNewMessage ? 'smooth' : 'auto' });
+    }
   }, [visibleItems.length, streamingMessage]);
 
   // 响应右上角执行轨迹面板的点击定位请求：滚动到指定工具卡片或消息并柔和闪烁提示
@@ -574,7 +697,11 @@ export const MessageList: React.FC<MessageListProps> = ({
   }
 
   return (
-    <div ref={scrollContainerRef} className="flex-1 overflow-y-auto px-6 py-6 bg-white">
+    <div
+      ref={scrollContainerRef}
+      onScroll={handleOuterScroll}
+      className="flex-1 overflow-y-auto px-6 py-6 bg-white"
+    >
       <div
         style={{ maxWidth: `${chatMaxWidth}px` }}
         className="w-full mx-auto space-y-6 transition-[max-width] duration-75"
