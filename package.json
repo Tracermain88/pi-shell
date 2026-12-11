@@ -1,15 +1,77 @@
 {
   "name": "pi-shell",
+  "productName": "Pi Shell",
   "private": true,
-  "version": "0.1.0",
-  "description": "Pi Shell — 极简纯原生 Pi (pi-coding-agent) Electron 桌面壳子",
+  "version": "0.2.0",
+  "description": "Pi Shell — 极简高审美纯原生 Pi (pi-coding-agent) Windows 桌面客户端",
+  "author": "Pi Shell Contributors",
+  "license": "MIT",
+  "homepage": "https://github.com/pishell-desktop/pi-shell#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/pishell-desktop/pi-shell.git"
+  },
+  "keywords": [
+    "pi",
+    "pi-coding-agent",
+    "electron",
+    "windows",
+    "native-rpc",
+    "ai-coding"
+  ],
   "main": "dist-electron/main.js",
   "scripts": {
     "dev:renderer": "vite",
     "build:electron": "tsc -p tsconfig.electron.json",
     "dev": "concurrently -k -n VITE,ELECTRON \"npm run dev:renderer\" \"npm run build:electron && wait-on http://127.0.0.1:5174 && electron .\"",
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.electron.json && vite build",
-    "start": "npm run build && electron ."
+    "start": "npm run build && electron .",
+    "dist:win": "npm run build && electron-builder --win"
+  },
+  "build": {
+    "appId": "com.pishell.native",
+    "productName": "Pi Shell",
+    "copyright": "Copyright © 2026 Pi Shell Contributors",
+    "asar": true,
+    "directories": {
+      "buildResources": "build",
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "build/**/*",
+      "package.json"
+    ],
+    "win": {
+      "icon": "build/icon.svg",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Pi Shell",
+      "deleteAppDataOnUninstall": false
+    },
+    "portable": {
+      "artifactName": "${productName}-Portable-${version}-${arch}.exe"
+    }
   },
   "dependencies": {
     "diff": "^7.0.0",
@@ -26,6 +88,7 @@
     "@vitejs/plugin-react": "^4.3.4",
     "concurrently": "^9.1.2",
     "electron": "^35.0.0",
+    "electron-builder": "^25.1.8",
     "tailwindcss": "^4.0.9",
     "typescript": "^5.7.3",
     "vite": "^6.1.0",

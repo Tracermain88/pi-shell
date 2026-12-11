@@ -41,12 +41,94 @@ interface PendingRequest {
 
 /**
  * 解析本机生效的 Pi 数据目录（严格遵循官方环境变量 PI_CODING_AGENT_DIR）
+ * 若父进程尚未刷新用户环境变量，优先回退到已存在的 D:\aiwork\piwork\pi-agent 以保护 C 盘
  */
 export function resolvePiAgentDir(): string {
   if (process.env.PI_CODING_AGENT_DIR && process.env.PI_CODING_AGENT_DIR.trim()) {
     return process.env.PI_CODING_AGENT_DIR.trim();
   }
+  const preferredD = 'D:\\aiwork\\piwork\\pi-agent';
+  if (fs.existsSync(preferredD)) {
+    return preferredD;
+  }
   return path.join(os.homedir(), '.pi', 'agent');
+}
+
+/**
+ * 解析本机可用的 Node.js 可执行文件路径
+ * 兼容 Electron 主进程（process.execPath 为 electron.exe）及未刷新 PATH 的终端环境
+ */
+export function resolveNodeExecutable(): string {
+  if (process.platform !== 'win32') {
+    return 'node';
+  }
+  const rawPath = process.env.Path || process.env.PATH || '';
+  const searchDirs = [
+    ...rawPath.split(';').map((d) => d.trim()).filter(Boolean),
+    'C:\\Program Files\\nodejs',
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'nodejs'),
+  ];
+  for (const dir of searchDirs) {
+    const candidate = path.join(dir, 'node.exe');
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return 'node';
+}
+
+/**
+ * 解析本机 npm 的直接调用规格（Windows 下优先通过 node 执行 npm-cli.js，避免 .cmd 的 EINVAL 与空格转义问题）
+ */
+export function resolveNpmLaunchSpec(): { command: string; prefixArgs: string[]; useShell: boolean } {
+  const nodeBin = resolveNodeExecutable();
+  if (process.platform === 'win32' && path.isAbsolute(nodeBin)) {
+    const npmCliJs = path.join(path.dirname(nodeBin), 'node_modules', 'npm', 'bin', 'npm-cli.js');
+    if (fs.existsSync(npmCliJs)) {
+      return { command: nodeBin, prefixArgs: [npmCliJs], useShell: false };
+    }
+  }
+  return {
+    command: process.platform === 'win32' ? 'npm.cmd' : 'npm',
+    prefixArgs: [],
+    useShell: process.platform === 'win32',
+  };
+}
+
+/**
+ * 构造注入给子进程的纯净环境变量（确保 Node 与全局 Pi 目录在 PATH 中，且不向 C 盘写入缓存）
+ */
+export function buildPiChildEnv(agentDir?: string): NodeJS.ProcessEnv {
+  const targetAgentDir = agentDir || resolvePiAgentDir();
+  const env: NodeJS.ProcessEnv = { ...process.env, PI_CODING_AGENT_DIR: targetAgentDir };
+
+  if (process.platform === 'win32') {
+    const extraPaths = ['D:\\aiwork\\dev-env\\npm-global', 'C:\\Program Files\\nodejs'].filter((p) =>
+      fs.existsSync(p)
+    );
+    const pathKey = Object.keys(env).find((k) => k.toLowerCase() === 'path') || 'Path';
+    const currentEntries = (env[pathKey] || '').split(';').filter(Boolean);
+    const lowerSet = new Set(currentEntries.map((p) => p.toLowerCase()));
+    for (const extra of extraPaths) {
+      if (!lowerSet.has(extra.toLowerCase())) {
+        currentEntries.unshift(extra);
+        lowerSet.add(extra.toLowerCase());
+      }
+    }
+    // 清理可能大小写重复的 PATH 键，统一写回原键
+    for (const k of Object.keys(env)) {
+      if (k.toLowerCase() === 'path' && k !== pathKey) {
+        delete env[k];
+      }
+    }
+    env[pathKey] = currentEntries.join(';');
+
+    if (!env.npm_config_cache && fs.existsSync('D:\\aiwork\\dev-env\\npm-cache')) {
+      env.npm_config_cache = 'D:\\aiwork\\dev-env\\npm-cache';
+    }
+  }
+
+  return env;
 }
 
 /**
@@ -54,58 +136,74 @@ export function resolvePiAgentDir(): string {
  * 优先直接用 node 运行 cli.js（Windows 下不经过 cmd.exe 中转，隐藏黑框、优雅退出更稳），
  * 若找不到则回退直接调用 PATH 中的 pi.cmd / pi。
  */
-function resolvePiLaunchSpec(): { command: string; prefixArgs: string[] } {
-  const candidates: string[] = [];
+export function resolvePiLaunchSpec(): {
+  command: string;
+  prefixArgs: string[];
+  binaryPath: string;
+  foundLocalBundle: boolean;
+} {
+  const nodeBin = resolveNodeExecutable();
+  const candidateRoots: string[] = ['D:\\aiwork\\dev-env\\npm-global\\node_modules'];
 
-  // 1. 优先检查我们为保护 C 盘配置的 D:\aiwork\dev-env\npm-global
-  candidates.push(
-    path.join(
-      'D:\\aiwork\\dev-env\\npm-global\\node_modules',
-      '@earendil-works',
-      'pi-coding-agent',
-      'dist',
-      'bundle',
-      'cli.js'
-    )
-  );
-
-  // 2. 通过 npm root -g 动态探查全局 node_modules 目录
+  // 通过 npm root -g 动态探查全局 node_modules 目录
   try {
-    const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-    const globalRoot = execFileSync(npmBin, ['root', '-g'], {
+    const npmSpec = resolveNpmLaunchSpec();
+    const globalRoot = execFileSync(npmSpec.command, [...npmSpec.prefixArgs, 'root', '-g'], {
       encoding: 'utf8',
       windowsHide: true,
       timeout: 5000,
+      shell: npmSpec.useShell,
+      env: buildPiChildEnv(),
     }).trim();
-    if (globalRoot) {
-      candidates.push(
-        path.join(globalRoot, '@earendil-works', 'pi-coding-agent', 'dist', 'bundle', 'cli.js')
-      );
+    if (globalRoot && !candidateRoots.some((r) => r.toLowerCase() === globalRoot.toLowerCase())) {
+      candidateRoots.push(globalRoot);
     }
   } catch {
     // 忽略探查失败，继续走回退
   }
 
-  for (const cliJs of candidates) {
+  for (const rootDir of candidateRoots) {
+    const cliJs = path.join(rootDir, '@earendil-works', 'pi-coding-agent', 'dist', 'bundle', 'cli.js');
     if (fs.existsSync(cliJs)) {
-      return { command: 'node', prefixArgs: [cliJs] };
+      // 优先展示同级 prefix 下的 pi.cmd / bin/pi 路径供界面友好查看
+      const prefixDir = path.dirname(rootDir);
+      const winWrapper = path.join(prefixDir, 'pi.cmd');
+      const posixWrapper = path.join(prefixDir, 'bin', 'pi');
+      const displayBin =
+        process.platform === 'win32' && fs.existsSync(winWrapper)
+          ? winWrapper
+          : fs.existsSync(posixWrapper)
+            ? posixWrapper
+            : cliJs;
+      return {
+        command: nodeBin,
+        prefixArgs: [cliJs],
+        binaryPath: displayBin,
+        foundLocalBundle: true,
+      };
     }
   }
 
-  // 3. 兜底回退：直接调用 PATH 里的 pi 命令
+  // 兜底回退：直接调用 PATH 里的 pi 命令
+  const fallbackCmd = process.platform === 'win32' ? 'pi.cmd' : 'pi';
   return {
-    command: process.platform === 'win32' ? 'pi.cmd' : 'pi',
+    command: fallbackCmd,
     prefixArgs: [],
+    binaryPath: fallbackCmd,
+    foundLocalBundle: false,
   };
 }
 
-/** 读取本机安装的 Pi 版本号（用于底栏展示） */
-function detectPiVersion(spec: { command: string; prefixArgs: string[] }): string {
+/** 读取本机安装的 Pi 版本号（用于底栏与更新检测展示） */
+export function detectPiVersion(spec?: { command: string; prefixArgs: string[] }): string {
+  const target = spec || resolvePiLaunchSpec();
   try {
-    const out = execFileSync(spec.command, [...spec.prefixArgs, '--version'], {
+    const out = execFileSync(target.command, [...target.prefixArgs, '--version'], {
       encoding: 'utf8',
       windowsHide: true,
       timeout: 5000,
+      shell: target.command.toLowerCase().endsWith('.cmd'),
+      env: buildPiChildEnv(),
     }).trim();
     return out.split(/\r?\n/).pop()?.trim() || 'unknown';
   } catch {
@@ -119,6 +217,7 @@ export class PiRpcBridge extends EventEmitter {
   private reqSeq = 0;
   private stdoutBuffer = '';
   private stdoutDecoder = new StringDecoder('utf8');
+  private lastSessionPath?: string;
 
   private runtime: BridgeRuntimeInfo = {
     connected: false,
@@ -126,6 +225,11 @@ export class PiRpcBridge extends EventEmitter {
     agentDir: resolvePiAgentDir(),
     piVersion: '检测中...',
   };
+
+  /** 获取最近一次关联的会话文件路径（供一键更新 Pi 后无感热重启恢复） */
+  public getLastSessionPath(): string | undefined {
+    return this.lastSessionPath;
+  }
 
   /** 获取当前运行信息快照 */
   public getRuntimeInfo(): BridgeRuntimeInfo {
@@ -150,7 +254,10 @@ export class PiRpcBridge extends EventEmitter {
 
     const args = [...spec.prefixArgs, '--mode', 'rpc'];
     if (sessionPath && fs.existsSync(sessionPath)) {
+      this.lastSessionPath = sessionPath;
       args.push('--session', sessionPath);
+    } else if (cwd) {
+      this.lastSessionPath = undefined;
     }
 
     this.stdoutBuffer = '';
@@ -158,13 +265,10 @@ export class PiRpcBridge extends EventEmitter {
 
     const child = spawn(spec.command, args, {
       cwd: targetCwd,
-      env: {
-        ...process.env,
-        PI_CODING_AGENT_DIR: agentDir,
-      },
+      env: buildPiChildEnv(agentDir),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
-      shell: spec.command.endsWith('.cmd'),
+      shell: spec.command.toLowerCase().endsWith('.cmd'),
     });
 
     this.child = child;

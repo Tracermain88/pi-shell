@@ -1,14 +1,27 @@
 /**
  * ============================================================
  * 【模块说明】Electron 安全预加载桥（electron/preload.ts）
- * 【职责】
- *   通过 contextBridge 安全地把主进程的能力暴露给网页前端（window.piShell），
- *   避免把完整 Node.js 权限直接暴露给页面，兼顾桌面原生能力与安全性。
+ * 【核心职责】
+ *   1. 通过 contextBridge 安全地将主进程能力挂载到 `window.piShell`，
+ *      100% 严格对齐 `src/types/pi.ts` 中的 `PiShellApi` 契约签名。
+ *   2. 使用 Electron 32+ 标准 `webUtils.getPathForFile(file)` 能力暴露
+ *      `getPathForFile` / `getFilePath` 辅助函数，让前端在拖拽本地文件/图片到对话框时
+ *      能够安全精准地获取真实磁盘绝对路径，而无需开启危险的 nodeIntegration。
  * ============================================================
  */
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
+
+/** 安全提取前端拖拽 File 对象对应的本地磁盘绝对路径 */
+function resolveDroppedFilePath(file: File): string {
+  try {
+    return webUtils.getPathForFile(file) || '';
+  } catch {
+    return '';
+  }
+}
 
 contextBridge.exposeInMainWorld('piShell', {
+  // --- 原有 9 个核心 RPC 与会话方法 ---
   startBridge: (cwd?: string, sessionPath?: string) =>
     ipcRenderer.invoke('pi:start-bridge', cwd, sessionPath),
 
@@ -50,4 +63,41 @@ contextBridge.exposeInMainWorld('piShell', {
       ipcRenderer.removeListener('pi:runtime', handler);
     };
   },
+
+  // --- 新增：原生 Provider 凭证管理、脱敏状态探测与 OAuth 登录 ---
+  getProviderStatuses: () => ipcRenderer.invoke('pi:get-provider-statuses'),
+
+  saveProviderApiKey: (providerId: string, apiKey: string) =>
+    ipcRenderer.invoke('pi:save-provider-api-key', providerId, apiKey),
+
+  removeProviderAuth: (providerId: string) =>
+    ipcRenderer.invoke('pi:remove-provider-auth', providerId),
+
+  loginProviderOAuth: (providerId: string) =>
+    ipcRenderer.invoke('pi:login-provider-oauth', providerId),
+
+  saveLocalProviderEndpoint: (config: { providerId: string; baseUrl: string; modelId: string }) =>
+    ipcRenderer.invoke('pi:save-local-provider-endpoint', config),
+
+  // --- 新增：Pi 内核版本检查、一键无感更新与资源管理器快捷打开 ---
+  checkPiUpdate: () => ipcRenderer.invoke('pi:check-pi-update'),
+
+  runPiUpdate: () => ipcRenderer.invoke('pi:run-pi-update'),
+
+  openPathInExplorer: (targetPath: string) =>
+    ipcRenderer.invoke('pi:open-path-in-explorer', targetPath),
+
+  // --- 新增：对话框附件/图片选择、拖拽文件解析与 `@` 工作区文件检索 ---
+  pickAttachments: () => ipcRenderer.invoke('pi:pick-attachments'),
+
+  readDroppedFilePaths: (filePaths: string[]) =>
+    ipcRenderer.invoke('pi:read-dropped-file-paths', filePaths),
+
+  listWorkspaceFiles: (query?: string) =>
+    ipcRenderer.invoke('pi:list-workspace-files', query),
+
+  // --- Electron 32+ 标准拖拽文件真实路径提取辅助（同时兼容两种命名习惯） ---
+  getPathForFile: (file: File) => resolveDroppedFilePath(file),
+
+  getFilePath: (file: File) => resolveDroppedFilePath(file),
 });

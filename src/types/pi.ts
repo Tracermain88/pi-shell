@@ -1,28 +1,40 @@
 /**
  * ============================================================
- * 【模块说明】Pi v1.9.1 原生 RPC 协议与会话数据类型定义
- * 【职责】
- *   100% 对齐 @earendil-works/pi-coding-agent 官方文档：
- *   - docs/rpc.md & docs/rpc-commands.md（命令与状态）
- *   - docs/json.md（流式事件）
- *   - docs/message-types.md（消息与内容块）
- *   - docs/rpc-extension-ui.md（扩展弹窗与通知子协议）
- *   - docs/session-format.md（树状 JSONL 会话格式）
+ * 【模块说明】Pi v1.9.1 原生 RPC 协议、模型账号与桌面壳子共享契约定义
+ * 【文件位置】src/types/pi.ts
+ * 【核心职责】
+ *   1. 100% 对齐 @earendil-works/pi-coding-agent 官方文档：
+ *      - docs/rpc.md & docs/rpc-commands.md（命令与状态）
+ *      - docs/json.md（流式事件）
+ *      - docs/message-types.md（消息与内容块）
+ *      - docs/rpc-extension-ui.md（扩展弹窗与通知子协议）
+ *      - docs/session-format.md（树状 JSONL 会话格式）
+ *      - docs/providers.md & docs/subscriptions.md & docs/models.md（原生凭证与本地端点）
+ *   2. 统一规范 Electron 主进程（preload.ts）暴露给 React 前端（window.piShell）的
+ *      模型设置中心、Pi 内核一键更新、对话框文件/图片原生附件及 `@` 检索接口。
  * 【新手理解】
- *   这份文件是“桌面前端”和“后台 Pi 内核”之间的统一词典，
- *   两边收发的每一条 JSON 消息都严格按这里的字段名核对，避免拼写错位。
+ *   这份文件是“React 桌面界面”与“Electron 主进程 / 后台 Pi 内核”之间的统一词典：
+ *   前后端所有收发的 JSON 数据与 IPC 方法签名都严格按这里的字段名核对，确保零拼写错位。
  * ============================================================
  */
 
 /** 模型描述对象（来自 get_state / get_available_models） */
 export interface PiModel {
+  /** 模型唯一标识符（如 claude-sonnet-4-5、gpt-5.4 等） */
   id: string;
+  /** 模型人类可读显示名称 */
   name: string;
+  /** 底层协议类型（如 anthropic-messages、openai-responses、openai-completions 等） */
   api: string;
+  /** 所属原生提供商 ID（如 anthropic、openai-codex、deepseek 等） */
   provider: string;
+  /** 自定义或代理端点 URL（可选） */
   baseUrl?: string;
+  /** 是否支持原生思考推理（thinking / reasoning） */
   reasoning?: boolean;
+  /** 最大上下文窗口 Token 数 */
   contextWindow?: number;
+  /** 单次回复最大输出 Token 数 */
   maxTokens?: number;
 }
 
@@ -31,81 +43,127 @@ export type PiThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'x
 
 /** 会话当前运行状态（来自 get_state） */
 export interface PiSessionState {
+  /** 当前选中的活动模型（若尚未配置任何模型账号则可能为空） */
   model?: PiModel;
+  /** 当前思考深度等级 */
   thinkingLevel: PiThinkingLevel;
+  /** 是否正处于大模型流式生成或工具执行中 */
   isStreaming: boolean;
+  /** 是否正在执行上下文压缩（/compact） */
   isCompacting: boolean;
+  /** 运行中插话（Steer）投递模式 */
   steeringMode: 'all' | 'one-at-a-time';
+  /** 运行后排队（FollowUp）投递模式 */
   followUpMode: 'all' | 'one-at-a-time';
+  /** 当前会话对应的磁盘原生 .jsonl 文件绝对路径 */
   sessionFile?: string;
+  /** 当前会话唯一 ID */
   sessionId: string;
+  /** 用户通过 /name 或界面设置的会话自定义名称 */
   sessionName?: string;
+  /** 是否开启上下文自动压缩 */
   autoCompactionEnabled: boolean;
+  /** 当前会话已落盘的消息总数 */
   messageCount: number;
+  /** 当前排队等待投递的消息数量 */
   pendingMessageCount: number;
 }
 
 /** 会话 Token 与上下文窗口统计（来自 get_session_stats） */
 export interface PiSessionStats {
+  /** 会话文件路径 */
   sessionFile?: string;
+  /** 会话唯一 ID */
   sessionId: string;
+  /** 用户发送消息条数 */
   userMessages: number;
+  /** AI 助手回复条数 */
   assistantMessages: number;
+  /** 工具调用总次数 */
   toolCalls: number;
+  /** 工具返回结果条数 */
   toolResults: number;
+  /** 总消息条数 */
   totalMessages: number;
+  /** 累计 Token 消耗明细 */
   tokens: {
+    /** 输入 Token 数 */
     input: number;
+    /** 输出 Token 数 */
     output: number;
+    /** 命中缓存读取 Token 数 */
     cacheRead: number;
+    /** 写入缓存 Token 数 */
     cacheWrite: number;
+    /** 合计总 Token 数 */
     total: number;
   };
+  /** 按模型目录单价估算的累计费用（美元，订阅或免费模型通常为 0） */
   cost: number;
+  /** 当前活动上下文窗口占用情况 */
   contextUsage?: {
+    /** 当前上下文已用 Token 数 */
     tokens: number | null;
+    /** 当前模型上下文窗口上限 */
     contextWindow: number;
+    /** 上下文占用百分比（0~100） */
     percent: number | null;
   };
 }
 
 /** 可发现的原生斜杠命令 / Skills / 扩展命令（来自 get_commands） */
 export interface PiSlashCommand {
+  /** 命令名称（不含前导斜杠或含斜杠，取决于返回项） */
   name: string;
+  /** 命令用途简述 */
   description?: string;
+  /** 命令来源（builtin / skill / extension / prompt 等） */
   source?: string;
 }
 
-/** 图片附件内容块（透传给 prompt / steer / follow_up） */
+/** 图片附件内容块（原样透传给 Pi RPC 的 prompt / steer / follow_up 的 images 数组） */
 export interface PiImageContent {
+  /** 固定内容块类型标识：图片 */
   type: 'image';
+  /** 纯 Base64 编码字符串（不含 data:image/...;base64, 前缀） */
   data: string;
+  /** 图片 MIME 类型（如 image/png、image/jpeg、image/webp） */
   mimeType: string;
 }
 
 /** 文本内容块 */
 export interface PiTextContent {
+  /** 固定内容块类型标识：文本 */
   type: 'text';
+  /** 文本正文内容 */
   text: string;
 }
 
 /** 思考过程内容块 */
 export interface PiThinkingContent {
+  /** 固定内容块类型标识：思考推理流 */
   type: 'thinking';
+  /** 思考过程文本 */
   thinking: string;
+  /** 是否被模型厂商安全折叠脱敏 */
   redacted?: boolean;
 }
 
 /** 工具调用内容块（Pi 原生 4 工具 read/write/edit/bash 或扩展/MCP 工具） */
 export interface PiToolCallContent {
+  /** 固定内容块类型标识：工具调用 */
   type: 'toolCall';
+  /** 本次工具调用唯一 ID（用于关联 toolResult） */
   id: string;
+  /** 工具名称（如 read、write、edit、bash 等） */
   name: string;
+  /** 模型传入的工具参数字典 */
   arguments: Record<string, unknown>;
 }
 
 /** 单条对话消息的联合类型（精简保留界面展示所需的标准字段） */
 export interface PiAgentMessage {
+  /** 消息角色类型 */
   role:
     | 'user'
     | 'assistant'
@@ -116,45 +174,76 @@ export interface PiAgentMessage {
     | 'compactionSummary'
     | 'system'
     | string;
+  /** 消息主体内容（纯字符串或多模态内容块数组） */
   content?: string | Array<PiTextContent | PiImageContent | PiThinkingContent | PiToolCallContent>;
+  /** 关联的工具调用 ID（role === 'toolResult' 时存在） */
   toolCallId?: string;
+  /** 关联的工具名称（role === 'toolResult' 时存在） */
   toolName?: string;
+  /** 工具执行或回复是否报错 */
   isError?: boolean;
+  /** bashExecution 消息对应的终端命令 */
   command?: string;
+  /** bashExecution 消息对应的终端输出 */
   output?: string;
+  /** bashExecution 消息对应的进程退出码 */
   exitCode?: number;
+  /** 压缩摘要或分支摘要文本 */
   summary?: string;
+  /** 压缩前的上下文 Token 数 */
   tokensBefore?: number;
+  /** 生成该回复的提供商 ID */
   provider?: string;
+  /** 生成该回复的模型 ID */
   model?: string;
+  /** 停止生成原因（stop / length / toolUse / error / aborted 等） */
   stopReason?: string;
+  /** 错误详情提示文本 */
   errorMessage?: string;
+  /** 扩展自定义消息子类型 */
   customType?: string;
+  /** 是否在主界面显示该自定义消息 */
   display?: boolean;
+  /** 消息创建时间戳（毫秒） */
   timestamp?: number;
 }
 
 /** 会话分支树节点（来自 get_tree） */
 export interface PiTreeNode {
+  /** JSONL 条目核心元数据 */
   entry: {
+    /** 条目类型（message / model_change / thinking_level_change / session_info 等） */
     type: string;
+    /** 节点唯一 ID */
     id: string;
+    /** 父节点 ID（根节点为 null） */
     parentId: string | null;
+    /** ISO 时间戳字符串 */
     timestamp: string;
+    /** 节点承载的消息对象（当 type === 'message' 时） */
     message?: PiAgentMessage;
+    /** 摘要说明 */
     summary?: string;
+    /** 会话重命名标题 */
     name?: string;
+    /** 切换后的提供商 ID */
     provider?: string;
+    /** 切换后的模型 ID */
     modelId?: string;
+    /** 切换后的思考深度 */
     thinkingLevel?: string;
   };
+  /** 子分支节点列表 */
   children: PiTreeNode[];
+  /** 节点书签或可读标签 */
   label?: string;
 }
 
 /** 可用于分叉（Fork）的历史用户消息项（来自 get_fork_messages） */
 export interface PiForkMessageItem {
+  /** 对应的会话树节点 ID */
   entryId: string;
+  /** 用户消息文本预览 */
   text: string;
 }
 
@@ -176,8 +265,11 @@ export interface NativeSessionSummary {
 
 /** Pi 原生 Extension UI 请求（来自 extension_ui_request） */
 export interface PiExtensionUiRequest {
+  /** 固定事件类型标识 */
   type: 'extension_ui_request';
+  /** 请求唯一 ID（回复 extension_ui_response 时必须原样带回） */
   id: string;
+  /** 9 类官方原生扩展交互方法 */
   method:
     | 'select'
     | 'confirm'
@@ -188,18 +280,31 @@ export interface PiExtensionUiRequest {
     | 'setWidget'
     | 'setTitle'
     | 'set_editor_text';
+  /** 弹窗标题 */
   title?: string;
+  /** 弹窗说明或通知正文 */
   message?: string;
+  /** select 单选弹窗的候选项列表 */
   options?: string[];
+  /** input 输入框占位提示词 */
   placeholder?: string;
+  /** input / editor 预填充初始文本 */
   prefill?: string;
+  /** 弹窗自动超时时间（毫秒） */
   timeout?: number;
+  /** notify 气泡通知级别 */
   notifyType?: 'info' | 'warning' | 'error';
+  /** setStatus 状态栏插槽唯一键名 */
   statusKey?: string;
+  /** setStatus 状态栏展示文本（传空或 undefined 表示清除） */
   statusText?: string;
+  /** setWidget 挂件唯一键名 */
   widgetKey?: string;
+  /** setWidget 展示的多行文本内容 */
   widgetLines?: string[];
+  /** setWidget 挂载位置（输入框上方或下方） */
   widgetPlacement?: 'aboveEditor' | 'belowEditor';
+  /** set_editor_text 写入输入框的目标文本 */
   text?: string;
 }
 
@@ -219,12 +324,130 @@ export interface BridgeRuntimeInfo {
 
 /** 工具实时执行卡片的运行态追踪（用于展示正在运行的工具与局部输出） */
 export interface LiveToolExecution {
+  /** 工具调用唯一 ID */
   toolCallId: string;
+  /** 工具名称 */
   toolName: string;
+  /** 调用参数字典 */
   args: Record<string, unknown>;
+  /** 当前执行状态 */
   status: 'running' | 'done' | 'error';
+  /** 实时流式累积的工具输出文本 */
   outputText: string;
+  /** 执行耗时（毫秒） */
   durationMs?: number;
+}
+
+// ============================================================
+// 【新增共享契约】原生模型提供商目录、凭证状态、内核更新与原生附件
+// ============================================================
+
+/**
+ * 原生提供商认证方式（严格对应 Pi 官方 docs/providers.md 与 subscriptions.md）：
+ * - 'oauth': 通过浏览器或设备码登录个人/团队订阅账号（`pi auth login <id>`）
+ * - 'api_key': 粘贴官方或套餐专属 API Key（写入 `<agent-dir>/auth.json` 或环境变量）
+ * - 'both': 同时支持 OAuth 账号登录与 API Key 两种连接方式
+ * - 'local': 本地私有免 Key 推理端点（如 Ollama / llama.cpp，写入 `<agent-dir>/models.json`）
+ */
+export type ProviderAuthMode = 'oauth' | 'api_key' | 'both' | 'local';
+
+/**
+ * 原生提供商在设置中心小卡片中的分组类别：
+ * - 'subscription': 订阅免按量付费 / 会员套餐直连（ChatGPT Plus/Pro、Copilot、Google AI Ultra、GLM/千问/Kimi 套餐等）
+ * - 'api_key': 官方 API Key 按量直连与聚合网关
+ * - 'local': 本地私有离线模型（免 Key）
+ */
+export type ProviderCategory = 'subscription' | 'api_key' | 'local';
+
+/** 设置中心单张提供商小卡片的静态目录元数据（对应 src/constants/providers.ts） */
+export interface ProviderCatalogItem {
+  /** Pi 官方原生 Provider ID（必须与 auth.json / models.json / `pi auth login <id>` 严格一致） */
+  id: string;
+  /** 提供商展示名称 */
+  name: string;
+  /** 卡片右上或标题旁的类型微标文案（如 "OAuth 订阅"、"套餐 Key"、"API Key"、"本地免 Key"） */
+  badge: string;
+  /** 所属三大分类 */
+  category: ProviderCategory;
+  /** 支持的认证连接方式 */
+  authMode: ProviderAuthMode;
+  /** Pi 官方识别的环境变量名（如 ANTHROPIC_API_KEY、DEEPSEEK_API_KEY 等，纯 OAuth 或本地端点可省略） */
+  envVar?: string;
+  /** 一句话新手友好中文简介 */
+  description: string;
+  /** 代表性主力模型展示胶囊列表 */
+  featuredModels: string[];
+  /** 配置面板展开时的贴心操作提示（如设备码说明、专属套餐 Key 前缀提醒等） */
+  docHint?: string;
+}
+
+/** 单个提供商在本机原生配置中的实时就绪状态（由 Electron 主进程探测 auth.json / models.json / 环境变量生成） */
+export interface ProviderAuthStatus {
+  /** 对应的原生 Provider ID */
+  providerId: string;
+  /** 当前是否已具备可用凭证或本地端点配置 */
+  configured: boolean;
+  /** 凭证生效来源：auth.json 中的 API Key / auth.json 中的 OAuth 令牌 / 进程环境变量 / models.json 本地端点 / 未配置 */
+  source?: 'auth_json_key' | 'auth_json_oauth' | 'env' | 'local_models_json' | 'none';
+  /** 安全的首尾保留脱敏 Key 预览（如 "sk-•••9a2f"），绝不向前端暴露完整明文密钥 */
+  maskedKey?: string;
+}
+
+/** Pi 内核 CLI 版本检测与在线更新状态（用于顶栏「更新 Pi」按钮与设置中心更新页） */
+export interface PiUpdateStatus {
+  /** 本机是否已检测到可用的 Pi CLI */
+  installed: boolean;
+  /** 当前本机已安装的 Pi 版本号（如 "1.9.1"，未安装时为空或提示文本） */
+  currentVersion: string;
+  /** 从 npm 官方源探测到的最新稳定版本号（离线或超时时为 null） */
+  latestVersion: string | null;
+  /** 是否存在可升级的新版本（或本机尚未安装 Pi） */
+  hasUpdate: boolean;
+  /** 当前生效的 PI_CODING_AGENT_DIR 数据目录路径 */
+  agentDir: string;
+  /** 当前调用的 Pi 可执行入口路径 */
+  piBinaryPath: string;
+  /** 本次检测完成的时间戳（毫秒） */
+  checkedAt: number;
+  /** 网络超时或检查失败时的友好提示信息（可选） */
+  error?: string;
+}
+
+/** 一键执行 Pi 内核更新（`pi update --all` / npm 全局升级）后的返回结果 */
+export interface PiUpdateRunResult {
+  /** 更新命令是否成功完成 */
+  success: boolean;
+  /** 更新过程中的完整终端标准输出/错误日志（供界面折叠查看） */
+  output: string;
+  /** 更新完成后重新探测到的最新本机 Pi 版本号 */
+  newVersion: string;
+}
+
+/**
+ * 对话输入框（Composer）中的图片或文件附件描述对象：
+ * - 图片（kind === 'image'）：携带 base64Data，发送时直接作为 Pi 原生 `PiImageContent` 透传给多模态模型；
+ * - 文件（kind === 'file'）：仅记录路径与轻量元信息（绝不把大文件内容硬塞爆上下文），
+ *   发送时以清晰的原生路径提示头告知 Pi，由 Pi 按需调用原生 `read` 工具精准读取。
+ */
+export interface ComposerAttachment {
+  /** 前端或主进程生成的附件唯一临时 ID */
+  id: string;
+  /** 附件种类：多模态图片或普通工作区/本地文件 */
+  kind: 'image' | 'file';
+  /** 文件名（如 "App.tsx" 或 "screenshot.png"） */
+  name: string;
+  /** 磁盘绝对路径（浏览器粘贴截图无磁盘文件时可省略） */
+  filePath?: string;
+  /** 相对于当前工作目录（cwd）的相对路径（便于向 Pi 生成干净的相对路径引用） */
+  relativePath?: string;
+  /** 文件字节大小 */
+  sizeBytes: number;
+  /** MIME 类型（如 "image/png"、"text/typescript"、"application/json"） */
+  mimeType: string;
+  /** 图片纯 Base64 内容（仅 kind === 'image' 时提供，不含 data URI 前缀） */
+  base64Data?: string;
+  /** 小型纯文本文件的前 200 字轻量预览（仅用于 UI 悬停查看，不拼入发送正文） */
+  textPreview?: string;
 }
 
 /** 预加载脚本 preload.ts 通过 window.piShell 暴露给前端的完整 API */
@@ -252,6 +475,40 @@ export interface PiShellApi {
   onEvent: (listener: (event: Record<string, unknown>) => void) => () => void;
   /** 订阅桥接运行状态变化（连接/断开/stderr 提示） */
   onRuntimeChange: (listener: (info: BridgeRuntimeInfo) => void) => () => void;
+
+  // -------------------- 模型设置中心（原生 auth.json / models.json） --------------------
+  /** 读取本机 auth.json、models.json 与环境变量，返回各原生提供商的脱敏配置状态映射 */
+  getProviderStatuses: () => Promise<Record<string, ProviderAuthStatus>>;
+  /** 将指定提供商的 API Key 写入原生 <agent-dir>/auth.json（保留其他已有凭证） */
+  saveProviderApiKey: (providerId: string, apiKey: string) => Promise<{ success: boolean; error?: string }>;
+  /** 从原生 auth.json（或本地 models.json）移除指定提供商的已存凭证 */
+  removeProviderAuth: (providerId: string) => Promise<{ success: boolean; error?: string }>;
+  /** 弹出独立终端窗口执行 `pi auth login <providerId>` 完成官方原生 OAuth / 设备码订阅登录 */
+  loginProviderOAuth: (providerId: string) => Promise<void>;
+  /** 将本地 Ollama / llama.cpp 等 OpenAI 兼容端点写入原生 <agent-dir>/models.json */
+  saveLocalProviderEndpoint: (config: {
+    providerId: string;
+    baseUrl: string;
+    modelId: string;
+  }) => Promise<{ success: boolean; error?: string }>;
+
+  // -------------------- Pi 内核版本检测与一键更新 --------------------
+  /** 检测本机 Pi CLI 当前版本与 npm 官方最新稳定版 */
+  checkPiUpdate: () => Promise<PiUpdateStatus>;
+  /** 安全暂停当前 RPC 桥接、一键执行 Pi 内核升级并自动热重连 */
+  runPiUpdate: () => Promise<PiUpdateRunResult>;
+  /** 在 Windows 资源管理器中直接打开指定文件夹或路径 */
+  openPathInExplorer: (targetPath: string) => Promise<void>;
+
+  // -------------------- 对话框原生文件/图片附件与 `@` 工作区检索 --------------------
+  /** 弹出系统多选文件对话框，选择图片或代码/文档作为对话框原生附件 */
+  pickAttachments: () => Promise<ComposerAttachment[]>;
+  /** 将从 Windows 资源管理器拖入窗口的本地文件路径数组解析为附件对象列表 */
+  readDroppedFilePaths: (filePaths: string[]) => Promise<ComposerAttachment[]>;
+  /** 快速扫描当前工作目录（cwd）下的文件相对路径列表，供输入框 `@` 菜单模糊检索 */
+  listWorkspaceFiles: (query?: string) => Promise<string[]>;
+  /** Electron 32+ WebUtils 辅助方法：从拖拽的浏览器 File 对象提取本地磁盘真实路径（可选） */
+  getPathForFile?: (file: File) => string;
 }
 
 declare global {

@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  ============================================================
+  【文件说明】Pi Shell 极简品牌应用图标（build/icon.svg）
+  【设计规范】
+    - 画布尺寸：512×512 标准高清桌面应用图标网格
+    - 视觉风格：曜石黑圆角方框（Linear / Raycast 级克制质感）+ 几何精修 π 字形 + 原生状态微光点
+    - 用途：供 electron-builder Windows NSIS 安装包、Portable 便携版及应用品牌展示使用
+  ============================================================
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <defs>
+    <!-- 曜石黑微渐变底板 -->
+    <linearGradient id="pi-bg" x1="64" y1="32" x2="448" y2="480" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#232326" />
+      <stop offset="55%" stop-color="#141416" />
+      <stop offset="100%" stop-color="#09090B" />
+    </linearGradient>
+
+    <!-- 顶部高光描边渐变 -->
+    <linearGradient id="pi-border" x1="256" y1="20" x2="256" y2="492" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22" />
+      <stop offset="45%" stop-color="#FFFFFF" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.02" />
+    </linearGradient>
+
+    <!-- 暖白主字形微光泽 -->
+    <linearGradient id="pi-glyph" x1="140" y1="148" x2="372" y2="380" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#E4E4E0" />
+    </linearGradient>
+  </defs>
+
+  <!-- 外层现代桌面圆角底板 -->
+  <rect x="20" y="20" width="472" height="472" rx="112" fill="url(#pi-bg)" />
+  <rect x="21.5" y="21.5" width="469" height="469" rx="110.5" stroke="url(#pi-border)" stroke-width="3" />
+
+  <!-- 内层极淡几何网格环，烘托精密工程质感 -->
+  <circle cx="256" cy="256" r="172" stroke="#FFFFFF" stroke-opacity="0.045" stroke-width="1.5" />
+
+  <!-- 高辨识度现代几何 π 主体 -->
+  <!-- 顶部横梁（左侧带优雅微挑圆弧） -->
+  <path
+    d="M132 184C132 166.327 146.327 152 164 152H376C387.046 152 396 160.954 396 172C396 183.046 387.046 192 376 192H152C140.954 192 132 188.418 132 184Z"
+    fill="url(#pi-glyph)"
+  />
+
+  <!-- 左支柱（底部略带人文微弧收尾） -->
+  <path
+    d="M186 184H228V326C228 349.196 213.804 366 190 366H182C170.954 366 162 357.046 162 346C162 334.954 170.954 326 182 326H184C185.105 326 186 325.105 186 324V184Z"
+    fill="url(#pi-glyph)"
+  />
+
+  <!-- 右支柱（底部向右微勾，体现现代数学与终端韵律） -->
+  <path
+    d="M294 184H336V318C336 323.523 340.477 328 346 328H356C367.046 328 376 336.954 376 348C376 359.046 367.046 368 356 368H336C312.804 368 294 349.196 294 326V184Z"
+    fill="url(#pi-glyph)"
+  />
+
+  <!-- 右上角原生 RPC 在线呼吸微标（翠绿圆点，象征 100% 纯原生直连） -->
+  <circle cx="396" cy="116" r="14" fill="#10B981" />
+  <circle cx="396" cy="116" r="21" stroke="#10B981" stroke-opacity="0.28" stroke-width="4" />
+</svg>

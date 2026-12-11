@@ -1,20 +1,35 @@
 /**
  * ============================================================
  * 【模块说明】Electron 桌面应用主进程入口（electron/main.ts）
- * 【职责】
- *   1. 创建极简现代的原生桌面窗口（默认 1280×820）。
- *   2. 管理唯一原生 PiRpcBridge 实例，把 Pi 的实时事件转发给窗口前端。
- *   3. 处理系统原生交互：弹出文件夹选择器、扫描磁盘原生 .jsonl 会话、
- *      以及一键打开系统终端运行原生 `pi auth login` 登录模型账号。
- *   4. 应用退出前有序关闭 Pi 后台进程，确保不残留后台进程。
+ * 【核心职责】
+ *   1. 创建极简现代的 Windows 原生桌面窗口（默认 1280×820，纯白底色防白屏闪烁，自动隐藏传统菜单栏）。
+ *   2. 管理唯一原生 PiRpcBridge 实例，将 Pi 的流式事件与运行态实时透传给渲染层。
+ *   3. 注册全量纯原生桌面 IPC 服务：
+ *      - 原生会话树 `.jsonl` 磁盘扫描与工作区切换；
+ *      - 原生 `<agent-dir>/auth.json` 与 `models.json` 凭证读写、脱敏状态探测与 OAuth 终端登录；
+ *      - Pi 内核在线版本检测与一键热更新（自动暂停/释放锁并在更新后恢复原会话连接）；
+ *      - 对话框多选文件/图片附件、拖拽路径解析与工作区 `@` 文件极速模糊检索。
+ *   4. 应用退出前有序关闭 Pi 后台进程，绝不残留僵尸进程。
  * ============================================================
  */
 import { app, BrowserWindow, dialog, ipcMain } from 'electron';
-import { spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { PiRpcBridge, resolvePiAgentDir } from './piRpcBridge';
 import { scanNativeSessions } from './sessionScanner';
+import {
+  checkPiUpdate,
+  getProviderStatuses,
+  listWorkspaceFiles,
+  loginProviderOAuth,
+  openPathInExplorer,
+  pickAttachments,
+  readDroppedFilePaths,
+  removeProviderAuth,
+  runPiUpdate,
+  saveLocalProviderEndpoint,
+  saveProviderApiKey,
+} from './updaterAndAuth';
 
 let mainWindow: BrowserWindow | null = null;
 const bridge = new PiRpcBridge();
@@ -26,14 +41,38 @@ function getDefaultWorkspaceDir(): string {
   return process.cwd();
 }
 
-/** 创建主桌面窗口 */
+/**
+ * 当用户在设置中心修改了原生 auth.json 或 models.json 后：
+ * 若当前后台 Pi RPC 进程处于空闲态（未在流式输出中），自动无感热重启并保持当前会话文件，
+ * 让前端模型选择器立刻同步到最新解锁的模型列表！
+ */
+async function hotReloadBridgeIfIdle(): Promise<void> {
+  const runtime = bridge.getRuntimeInfo();
+  if (!runtime.connected) return;
+
+  try {
+    const state = await bridge
+      .sendCommand<{ isStreaming?: boolean; sessionFile?: string }>({ type: 'get_state' }, 2000)
+      .catch(() => null);
+    if (state?.isStreaming) {
+      // 正在流式生成时不打断任务
+      return;
+    }
+    const activeSessionFile = state?.sessionFile || bridge.getLastSessionPath();
+    await bridge.start(runtime.cwd, activeSessionFile);
+  } catch {
+    // 忽略热重载非致命异常
+  }
+}
+
+/** 创建现代极简主桌面窗口 */
 function createMainWindow(): void {
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 820,
     minWidth: 960,
     minHeight: 640,
-    title: 'Pi Shell · 纯原生桌面壳子',
+    title: 'Pi Shell · 纯原生桌面工作台',
     backgroundColor: '#FFFFFF',
     show: false,
     autoHideMenuBar: true,
@@ -44,7 +83,10 @@ function createMainWindow(): void {
     },
   });
 
-  // 界面渲染就绪后再显示，防止白屏闪烁
+  // 隐藏默认顶部传统菜单栏，保持纯净现代桌面观感
+  mainWindow.setMenuBarVisibility(false);
+
+  // 界面首帧渲染就绪后再显示，彻底杜绝白屏闪烁
   mainWindow.once('ready-to-show', () => {
     mainWindow?.show();
   });
@@ -72,7 +114,7 @@ function createMainWindow(): void {
 // 将后台 PiRpcBridge 事件实时透传给渲染进程窗口
 // ============================================================================
 bridge.on('event', (record: Record<string, unknown>) => {
-  // 如果扩展发起了原生 setTitle，同步更新桌面窗口标题
+  // 若扩展发起了原生 setTitle，同步更新桌面窗口标题
   if (
     record.type === 'extension_ui_request' &&
     record.method === 'setTitle' &&
@@ -89,9 +131,10 @@ bridge.on('runtime', (info) => {
 });
 
 // ============================================================================
-// 注册 IPC 接口供前端界面调用
+// 注册全量 IPC 接口供前端界面（window.piShell）调用
 // ============================================================================
 function registerIpcHandlers(): void {
+  // --- 1. 核心 Pi RPC 进程桥与会话控制 ---
   ipcMain.handle('pi:start-bridge', async (_e, cwd?: string, sessionPath?: string) => {
     const dir = cwd || getDefaultWorkspaceDir();
     return bridge.start(dir, sessionPath);
@@ -130,28 +173,102 @@ function registerIpcHandlers(): void {
     return result.filePaths[0];
   });
 
-  // 一键在独立系统终端里执行 Pi 原生登录向导 `pi auth login`（完全走原生鉴权，不私存密钥）
+  // 兼容旧版通用原生终端登录入口
   ipcMain.handle('pi:open-auth-terminal', async () => {
-    const agentDir = resolvePiAgentDir();
-    if (process.platform === 'win32') {
-      spawn(
-        'cmd.exe',
-        [
-          '/c',
-          'start',
-          'Pi 原生账号登录 (pi auth login)',
-          'powershell.exe',
-          '-NoExit',
-          '-Command',
-          `$env:PI_CODING_AGENT_DIR='${agentDir}'; Write-Host '正在启动 Pi 原生登录向导，登录完成后回到 Pi Shell 点击「刷新模型」即可使用...' -ForegroundColor Cyan; pi.cmd auth login`,
-        ],
-        {
-          detached: true,
-          stdio: 'ignore',
-          windowsHide: false,
-        }
-      ).unref();
+    await loginProviderOAuth();
+  });
+
+  // --- 2. 原生 Provider 凭证读写、脱敏状态探测与 OAuth 订阅登录 ---
+  ipcMain.handle('pi:get-provider-statuses', async () => {
+    return getProviderStatuses();
+  });
+
+  ipcMain.handle('pi:save-provider-api-key', async (_e, providerId: string, apiKey: string) => {
+    const res = await saveProviderApiKey(providerId, apiKey);
+    if (res.success) {
+      await hotReloadBridgeIfIdle();
     }
+    return res;
+  });
+
+  ipcMain.handle('pi:remove-provider-auth', async (_e, providerId: string) => {
+    const res = await removeProviderAuth(providerId);
+    if (res.success) {
+      await hotReloadBridgeIfIdle();
+    }
+    return res;
+  });
+
+  ipcMain.handle('pi:login-provider-oauth', async (_e, providerId: string) => {
+    await loginProviderOAuth(providerId);
+  });
+
+  ipcMain.handle(
+    'pi:save-local-provider-endpoint',
+    async (_e, config: { providerId: string; baseUrl: string; modelId: string }) => {
+      const res = await saveLocalProviderEndpoint(config);
+      if (res.success) {
+        await hotReloadBridgeIfIdle();
+      }
+      return res;
+    }
+  );
+
+  // --- 3. Pi 内核版本检查、一键热更新与资源管理器快捷打开 ---
+  ipcMain.handle('pi:check-pi-update', async () => {
+    return checkPiUpdate();
+  });
+
+  ipcMain.handle('pi:run-pi-update', async () => {
+    const prevRuntime = bridge.getRuntimeInfo();
+    const targetCwd = prevRuntime.cwd || getDefaultWorkspaceDir();
+    let activeSessionFile = bridge.getLastSessionPath();
+
+    // 更新前若后台连接在线，先读取当前会话文件路径并优雅停止 bridge，避免 Windows 文件锁占用
+    if (prevRuntime.connected) {
+      try {
+        const state = await bridge
+          .sendCommand<{ sessionFile?: string }>({ type: 'get_state' }, 2000)
+          .catch(() => null);
+        if (state?.sessionFile) {
+          activeSessionFile = state.sessionFile;
+        }
+      } catch {
+        // 忽略
+      }
+      await bridge.stop();
+    }
+
+    const updateResult = await runPiUpdate();
+
+    // 更新完成后自动重启 bridge 并无感续接原会话
+    try {
+      await bridge.start(targetCwd, activeSessionFile);
+    } catch {
+      // 若本机仍无可用 Pi，保持断开态并在 runtime 中暴露原因
+    }
+
+    return updateResult;
+  });
+
+  ipcMain.handle('pi:open-path-in-explorer', async (_e, targetPath: string) => {
+    await openPathInExplorer(targetPath);
+  });
+
+  // --- 4. 对话框原生附件/图片选择、拖拽文件解析与 `@` 工作区文件检索 ---
+  ipcMain.handle('pi:pick-attachments', async () => {
+    const cwd = bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    return pickAttachments(mainWindow, cwd);
+  });
+
+  ipcMain.handle('pi:read-dropped-file-paths', async (_e, filePaths: string[]) => {
+    const cwd = bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    return readDroppedFilePaths(filePaths, cwd);
+  });
+
+  ipcMain.handle('pi:list-workspace-files', async (_e, query?: string) => {
+    const cwd = bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    return listWorkspaceFiles(query, cwd);
   });
 }
 

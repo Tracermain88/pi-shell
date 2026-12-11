@@ -1,8 +1,11 @@
 /**
  * ============================================================
- * 【模块说明】Pi Shell 全局样式表（现代极简原生桌面质感）
- * 【设计思路】
- *   干净、克制、低干扰——让用户的注意力始终聚焦在代码、Diff 和 Pi 的思考过程上。
+ * 【模块说明】Pi Shell 全局样式表（src/index.css）
+ * 【设计语言】
+ *   致敬 Linear / Arc / Claude Desktop 的现代极简桌面软件美学：
+ *   - 温润克制的浅色纸感层次（纯白画布 #FFFFFF + 暖灰侧栏 #F8F8F6 + 1px 细线 #EAEAE6）
+ *   - 考究的中英文与等宽代码字体栈，开启抗锯齿平滑渲染
+ *   - 低干扰细窄滚动条与细腻柔和的浮层微动效，让注意力始终聚焦于代码、Diff 与思考本身
  * ============================================================
  */
 @import "tailwindcss";
@@ -17,14 +20,20 @@
     overflow: hidden;
     font-family:
       "Inter",
+      "Segoe UI Variable Text",
+      "Segoe UI",
       "PingFang SC",
+      "HarmonyOS Sans SC",
       "Microsoft YaHei UI",
       "Microsoft YaHei",
       -apple-system,
       BlinkMacSystemFont,
       sans-serif;
     background-color: #ffffff;
-    color: #1f2328;
+    color: #18181b;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
   }
 
   code,
@@ -33,15 +42,37 @@
     font-family:
       "Cascadia Code",
       "JetBrains Mono",
+      "SFMono-Regular",
       "Consolas",
       monospace;
   }
+
+  ::selection {
+    background-color: rgba(24, 24, 27, 0.1);
+    color: #18181b;
+  }
 }
 
-/* 细窄极简滚动条，还原原生桌面软件的克制美感 */
+/* 轻微优雅的上浮渐显动效（用于命令弹层、@文件菜单与提示卡片） */
+@keyframes piFadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.pi-popover-enter {
+  animation: piFadeUp 0.14s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* 细窄极简桌面级滚动条，还原原生现代应用的克制质感 */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
 }
 
 ::-webkit-scrollbar-track {
@@ -49,10 +80,10 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background-color: rgba(31, 35, 40, 0.16);
+  background-color: rgba(24, 24, 27, 0.14);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background-color: rgba(31, 35, 40, 0.3);
+  background-color: rgba(24, 24, 27, 0.28);
 }
