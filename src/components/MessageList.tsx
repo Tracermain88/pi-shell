@@ -33,6 +33,7 @@ import type {
   PiToolCallContent,
 } from '../types/pi';
 import { ToolCallCard } from './ToolCallCard';
+import { FileCard } from './FileCard';
 import { describeToolStep } from './TaskStepsTracker';
 
 export interface MessageListProps {
@@ -49,6 +50,12 @@ export interface MessageListProps {
   chatMaxWidth?: number;
   /** 来自执行轨迹面板的定位跳转请求（滚动并短暂高亮目标消息或工具卡片） */
   jumpTarget?: { messageIndex?: number; toolCallId?: string; nonce: number } | null;
+  /** 在右侧内置浏览器中打开网页链接 */
+  onOpenInBuiltInBrowser?: (url: string) => void;
+  /** 在系统外部浏览器中打开网页链接 */
+  onOpenExternalUrl?: (url: string) => void;
+  /** 在右侧文件预览面板中预览本地文件 */
+  onPreviewFile?: (filePath: string) => void;
 }
 
 /** 拆分我们发送给 Pi 的原生附件路径提示头，以便在气泡内优雅渲染文件胶囊 */
@@ -82,8 +89,173 @@ function parseAttachedFilesHeader(rawText: string): {
   };
 }
 
-/** 轻量极简 Markdown 正文与代码卡片渲染器 */
-const SimpleMarkdownText: React.FC<{ text: string }> = ({ text }) => {
+/** 严格白名单：判断行内反引号文本是否为真实本地文件路径（避免把 console.log / process.env 等代码标识符误判为文件） */
+const FILE_EXT_WHITELIST =
+  /\.(tsx|ts|jsx|js|mjs|cjs|json|jsonl|md|markdown|mdx|txt|html|htm|css|scss|py|go|rs|java|cpp|cs|sql|sh|ps1|bat|yml|yaml|toml|xml|svg|png|jpg|jpeg|webp|gif|pdf|csv)$/i;
+
+function isLikelyLocalFileToken(token: string): boolean {
+  const t = token.trim();
+  if (!t || t.length > 220) return false;
+  if (/[\s()[\]{}=<>'"*?|]/.test(t)) return false;
+  if (/^https?:\/\//i.test(t)) return false;
+  // 仅允许 Windows 盘符冒号（如 D:\...），禁止其他冒号（如 localhost:5173）
+  const withoutDrive = t.replace(/^[a-zA-Z]:[\\/]/, '');
+  if (withoutDrive.includes(':')) return false;
+  if (!FILE_EXT_WHITELIST.test(withoutDrive)) return false;
+  // 防止类似 foo.ts 方法链误判，要求基名不含连续点号或开头点号过短
+  const base = withoutDrive.replace(/\\/g, '/').split('/').pop() || '';
+  return base.length >= 4 && !base.startsWith('.');
+}
+
+/** 将一段纯文本中的行内代码、Markdown 链接、裸网址与加粗语法解析为可交互节点 */
+function renderInlineTokens(
+  raw: string,
+  callbacks: {
+    onOpenInBuiltInBrowser?: (url: string) => void;
+    onOpenExternalUrl?: (url: string) => void;
+    onPreviewFile?: (filePath: string) => void;
+  }
+): React.ReactNode[] {
+  // 统一正则按优先级匹配：行内代码 | Markdown 链接 [text](url) | 裸 http(s) 网址 | **加粗**
+  const tokenRegex =
+    /(`[^`\n]+`)|(\[([^\]\n]+)\]\(((?:https?:\/\/|file:\/\/)[^)\s]+)\))|(https?:\/\/[^\s<>()[\]"'`，。；！？、]+)|(\*\*([^*\n]+)\*\*)/g;
+
+  const nodes: React.ReactNode[] = [];
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  let keySeq = 0;
+
+  while ((match = tokenRegex.exec(raw)) !== null) {
+    if (match.index > lastIdx) {
+      nodes.push(<React.Fragment key={keySeq++}>{raw.slice(lastIdx, match.index)}</React.Fragment>);
+    }
+
+    if (match[1]) {
+      // 行内代码：若识别为明确本地文件路径，支持左键右侧预览与右键文件菜单
+      const codeInner = match[1].slice(1, -1);
+      if (isLikelyLocalFileToken(codeInner)) {
+        nodes.push(
+          <button
+            key={keySeq++}
+            type="button"
+            data-file-path={codeInner}
+            onClick={(e) => {
+              e.preventDefault();
+              callbacks.onPreviewFile?.(codeInner);
+            }}
+            className="inline-flex items-center gap-1 px-1.5 py-[1px] mx-0.5 rounded-md bg-zinc-100 hover:bg-zinc-200/80 border border-zinc-200/70 text-[12.5px] font-mono text-zinc-900 align-baseline cursor-pointer transition-colors"
+            title={`点击在右侧预览文件（右键更多选项）\n${codeInner}`}
+          >
+            <FileText className="w-3 h-3 text-zinc-500 shrink-0" />
+            <span>{codeInner}</span>
+          </button>
+        );
+      } else {
+        nodes.push(
+          <code
+            key={keySeq++}
+            className="px-1.5 py-0.5 mx-0.5 rounded bg-zinc-100 text-[12.5px] font-mono text-zinc-900"
+          >
+            {codeInner}
+          </code>
+        );
+      }
+    } else if (match[2]) {
+      // Markdown 链接 [label](url)
+      const label = match[3];
+      const href = match[4];
+      if (/^file:\/\//i.test(href)) {
+        nodes.push(
+          <button
+            key={keySeq++}
+            type="button"
+            data-file-path={href}
+            onClick={(e) => {
+              e.preventDefault();
+              callbacks.onPreviewFile?.(href);
+            }}
+            className="inline-flex items-center gap-1 px-1.5 py-[1px] mx-0.5 rounded-md bg-zinc-100 hover:bg-zinc-200/80 border border-zinc-200/80 text-[12.5px] font-mono text-zinc-800 align-baseline cursor-pointer transition-colors"
+            title={`点击在右侧预览文件（右键更多选项）\n${href}`}
+          >
+            <FileText className="w-3 h-3 text-zinc-500 shrink-0" />
+            <span>{label}</span>
+          </button>
+        );
+      } else {
+        nodes.push(
+          <a
+            key={keySeq++}
+            href={href}
+            data-link-url={href}
+            onClick={(e) => {
+              e.preventDefault();
+              if (e.ctrlKey || e.metaKey) {
+                callbacks.onOpenExternalUrl?.(href);
+              } else {
+                callbacks.onOpenInBuiltInBrowser?.(href);
+              }
+            }}
+            className="text-blue-600 hover:text-blue-700 underline decoration-blue-300/80 underline-offset-2 hover:decoration-blue-600 cursor-pointer break-all"
+            title={`左键在客户端浏览器打开 · Ctrl+左键或右键可选择外部浏览器打开\n${href}`}
+          >
+            {label}
+          </a>
+        );
+      }
+    } else if (match[5]) {
+      // 裸 http(s):// 链接（剥离末尾常见标点）
+      let url = match[5];
+      let trailing = '';
+      while (/[.,;:!?)}\]]$/.test(url) && !url.endsWith('()')) {
+        trailing = url.slice(-1) + trailing;
+        url = url.slice(0, -1);
+      }
+      nodes.push(
+        <React.Fragment key={keySeq++}>
+          <a
+            href={url}
+            data-link-url={url}
+            onClick={(e) => {
+              e.preventDefault();
+              if (e.ctrlKey || e.metaKey) {
+                callbacks.onOpenExternalUrl?.(url);
+              } else {
+                callbacks.onOpenInBuiltInBrowser?.(url);
+              }
+            }}
+            className="text-blue-600 hover:text-blue-700 underline decoration-blue-300/80 underline-offset-2 hover:decoration-blue-600 cursor-pointer break-all"
+            title={`左键在客户端浏览器打开 · 右键可选客户端内/外部浏览器打开\n${url}`}
+          >
+            {url}
+          </a>
+          {trailing}
+        </React.Fragment>
+      );
+    } else if (match[6]) {
+      // **加粗文本**
+      nodes.push(
+        <strong key={keySeq++} className="font-semibold text-zinc-900">
+          {match[7]}
+        </strong>
+      );
+    }
+
+    lastIdx = tokenRegex.lastIndex;
+  }
+
+  if (lastIdx < raw.length) {
+    nodes.push(<React.Fragment key={keySeq++}>{raw.slice(lastIdx)}</React.Fragment>);
+  }
+  return nodes;
+}
+
+/** 轻量极简 Markdown 正文与代码卡片渲染器（支持点击/右键链接与本地文件预览） */
+const SimpleMarkdownText: React.FC<{
+  text: string;
+  onOpenInBuiltInBrowser?: (url: string) => void;
+  onOpenExternalUrl?: (url: string) => void;
+  onPreviewFile?: (filePath: string) => void;
+}> = ({ text, onOpenInBuiltInBrowser, onOpenExternalUrl, onPreviewFile }) => {
   const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
 
   const segments = useMemo(() => {
@@ -117,7 +289,7 @@ const SimpleMarkdownText: React.FC<{ text: string }> = ({ text }) => {
   };
 
   return (
-    <div className="space-y-3 text-[14px] leading-7 text-zinc-800">
+    <div className="space-y-3 text-[14px] leading-7 text-zinc-800 select-text">
       {segments.map((seg, idx) => {
         if (seg.type === 'code') {
           return (
@@ -125,7 +297,7 @@ const SimpleMarkdownText: React.FC<{ text: string }> = ({ text }) => {
               key={idx}
               className="rounded-xl border border-zinc-200/80 bg-[#F8F9FA] overflow-hidden"
             >
-              <div className="px-3.5 py-1.5 border-b border-zinc-200/60 flex items-center justify-between text-[11px] text-zinc-500">
+              <div className="px-3.5 py-1.5 border-b border-zinc-200/60 flex items-center justify-between text-[11px] text-zinc-500 select-none">
                 <span className="font-mono">{seg.lang}</span>
                 <button
                   type="button"
@@ -152,27 +324,79 @@ const SimpleMarkdownText: React.FC<{ text: string }> = ({ text }) => {
           );
         }
 
-        const inlineParts = seg.value.split(/(`[^`\n]+`)/g);
         return (
           <div key={idx} className="whitespace-pre-wrap break-words">
-            {inlineParts.map((part, pIdx) =>
-              part.startsWith('`') && part.endsWith('`') && part.length > 2 ? (
-                <code
-                  key={pIdx}
-                  className="px-1.5 py-0.5 mx-0.5 rounded bg-zinc-100 text-[12.5px] font-mono text-zinc-900"
-                >
-                  {part.slice(1, -1)}
-                </code>
-              ) : (
-                <React.Fragment key={pIdx}>{part}</React.Fragment>
-              )
-            )}
+            {renderInlineTokens(seg.value, {
+              onOpenInBuiltInBrowser,
+              onOpenExternalUrl,
+              onPreviewFile,
+            })}
           </div>
         );
       })}
     </div>
   );
 };
+
+/** 从一条 AI 回复（正文 file:// 链接 + read/write/edit 工具调用）中收集去重后的关联文件卡片 */
+function collectAssistantFileCards(
+  blocks: Array<PiTextContent | PiThinkingContent | PiToolCallContent | { type: string }>
+): Array<{ filePath: string; label?: string; badge?: string }> {
+  const map = new Map<string, { filePath: string; label?: string; badge?: string }>();
+
+  const register = (rawPath: string, label?: string, badge?: string) => {
+    const clean = rawPath.trim();
+    if (!clean) return;
+    // 以去锚点路径去重，优先保留“已写入 / 已修改”状态
+    const key = clean
+      .replace(/#.*$/, '')
+      .replace(/^file:\/\/\/?/i, '')
+      .replace(/\\/g, '/')
+      .toLowerCase();
+    const prev = map.get(key);
+    if (!prev) {
+      map.set(key, { filePath: clean, label, badge });
+    } else if (badge === '已写入' || (badge === '已修改' && prev.badge !== '已写入')) {
+      map.set(key, { filePath: clean, label: label || prev.label, badge });
+    }
+  };
+
+  for (const blk of blocks) {
+    if (blk.type === 'toolCall') {
+      const tc = blk as PiToolCallContent;
+      if (tc.name === 'read' || tc.name === 'write' || tc.name === 'edit') {
+        const args = tc.arguments || {};
+        const p =
+          (typeof args.path === 'string' && args.path) ||
+          (typeof args.file_path === 'string' && args.file_path) ||
+          (typeof args.file === 'string' && args.file) ||
+          '';
+        if (p) {
+          const badge = tc.name === 'write' ? '已写入' : tc.name === 'edit' ? '已修改' : '已读取';
+          register(p, undefined, badge);
+        }
+      }
+    } else if (blk.type === 'text') {
+      const text = (blk as PiTextContent).text || '';
+      const fileLinkRe = /\[([^\]\n]+)\]\((file:\/\/[^)\s]+)\)/gi;
+      let m: RegExpExecArray | null;
+      while ((m = fileLinkRe.exec(text)) !== null) {
+        register(m[2], m[1], '文件');
+      }
+      // 同步识别回复正文中反引号包裹的明确本地文件路径，生成可点击预览卡片
+      const withoutCodeBlocks = text.replace(/```[\s\S]*?```/g, '');
+      const inlineFileRe = /`([^`\n]+)`/g;
+      while ((m = inlineFileRe.exec(withoutCodeBlocks)) !== null) {
+        const candidate = m[1].trim();
+        if (isLikelyLocalFileToken(candidate)) {
+          register(candidate, undefined, '文件');
+        }
+      }
+    }
+  }
+
+  return Array.from(map.values()).slice(0, 8);
+}
 
 /**
  * 从流式或完整思考文本中提炼一句干净可读的“实时思考摘要（Thinking Summary）”
@@ -259,10 +483,27 @@ export const MessageList: React.FC<MessageListProps> = ({
   onForkEntry,
   chatMaxWidth = 760,
   jumpTarget = null,
+  onOpenInBuiltInBrowser,
+  onOpenExternalUrl,
+  onPreviewFile,
 }) => {
   const bottomRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const [highlightedKey, setHighlightedKey] = useState<string | null>(null);
+  const [copiedReplyIndex, setCopiedReplyIndex] = useState<number | null>(null);
+
+  const handleCopyReply = async (replyText: string, idx: number) => {
+    if (!replyText.trim()) return;
+    try {
+      await navigator.clipboard.writeText(replyText);
+      setCopiedReplyIndex(idx);
+      window.setTimeout(() => {
+        setCopiedReplyIndex((cur) => (cur === idx ? null : cur));
+      }, 1800);
+    } catch {
+      // 忽略剪贴板权限异常
+    }
+  };
 
   const toolResultById = useMemo(() => {
     const map = new Map<string, { text: string; isError: boolean }>();
@@ -390,21 +631,20 @@ export const MessageList: React.FC<MessageListProps> = ({
                   )}
 
                   {attachedPaths.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5 mb-2">
+                    <div className="flex flex-wrap gap-2 mb-2.5">
                       {attachedPaths.map((p, i) => (
-                        <span
+                        <FileCard
                           key={i}
-                          className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-white/90 border border-zinc-200/80 text-[11.5px] font-mono text-zinc-700"
-                          title={p}
-                        >
-                          <FileText className="w-3 h-3 text-zinc-400 shrink-0" />
-                          <span className="truncate max-w-[220px]">{p}</span>
-                        </span>
+                          filePath={p}
+                          badge="附件"
+                          compact
+                          onPreview={(fp) => onPreviewFile?.(fp)}
+                        />
                       ))}
                     </div>
                   )}
 
-                  <div className="whitespace-pre-wrap break-words">{bodyText}</div>
+                  <div className="whitespace-pre-wrap break-words select-text">{bodyText}</div>
                 </div>
               </div>
             );
@@ -435,11 +675,19 @@ export const MessageList: React.FC<MessageListProps> = ({
               }
             }
 
+            const fullReplyText = blocks
+              .filter((b): b is PiTextContent => b.type === 'text')
+              .map((b) => b.text)
+              .join('\n\n')
+              .trim();
+            const replyFileCards = collectAssistantFileCards(blocks);
+
             return (
               <div
                 key={index}
                 data-trace-msg-index={origIndex}
-                className={`space-y-1.5 rounded-xl transition-all duration-300 ${
+                data-assistant-reply-text={fullReplyText || undefined}
+                className={`group/reply space-y-1.5 rounded-xl transition-all duration-300 ${
                   isMsgHighlighted ? 'ring-2 ring-blue-400/50 bg-blue-50/30 p-2 -m-2' : ''
                 }`}
               >
@@ -501,6 +749,7 @@ export const MessageList: React.FC<MessageListProps> = ({
                             status={status}
                             resultText={resultText}
                             durationMs={live?.durationMs}
+                            onPreviewFile={onPreviewFile}
                           />
                         </div>
                       );
@@ -510,16 +759,58 @@ export const MessageList: React.FC<MessageListProps> = ({
                         <SimpleMarkdownText
                           key={bIdx}
                           text={(block as PiTextContent).text}
+                          onOpenInBuiltInBrowser={onOpenInBuiltInBrowser}
+                          onOpenExternalUrl={onOpenExternalUrl}
+                          onPreviewFile={onPreviewFile}
                         />
                       );
                     }
                     return null;
                   })}
 
+                  {/* 本条回复关联的文件卡片组（支持点击直接在右侧预览） */}
+                  {replyFileCards.length > 0 && (
+                    <div className="pt-1 flex flex-wrap gap-2">
+                      {replyFileCards.map((fc) => (
+                        <FileCard
+                          key={fc.filePath}
+                          filePath={fc.filePath}
+                          label={fc.label}
+                          badge={fc.badge}
+                          onPreview={(fp) => onPreviewFile?.(fp)}
+                        />
+                      ))}
+                    </div>
+                  )}
+
                   {msg.stopReason === 'error' && msg.errorMessage && (
                     <div className="p-3 rounded-lg bg-red-50/70 border border-red-200/80 text-xs text-red-900 flex items-start gap-2">
                       <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
                       <span className="leading-relaxed">{msg.errorMessage}</span>
+                    </div>
+                  )}
+
+                  {/* 回复底部极简工具条：一键复制回复内容（流式结束后展示） */}
+                  {!isStreamingThis && fullReplyText && (
+                    <div className="pt-0.5 flex items-center gap-1 select-none opacity-65 group-hover/reply:opacity-100 transition-opacity">
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyReply(fullReplyText, index)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11.5px] text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100 transition-colors cursor-pointer"
+                        title="复制整条回复内容（也可以选中部分文字后右键复制）"
+                      >
+                        {copiedReplyIndex === index ? (
+                          <>
+                            <Check className="w-3.5 h-3.5 text-emerald-600" />
+                            <span className="text-emerald-700">已复制</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>复制</span>
+                          </>
+                        )}
+                      </button>
                     </div>
                   )}
                 </div>

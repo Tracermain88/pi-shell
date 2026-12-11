@@ -2216,3 +2216,315 @@ export function saveGlobalAgentsMd(
     };
   }
 }
+
+// ============================================================================
+// 七、外部浏览器打开、文件预览读取与资源管理器定位
+// ============================================================================
+
+export interface NativeFilePreviewResult {
+  ok: boolean;
+  error?: string;
+  filePath: string;
+  relativePath: string;
+  name: string;
+  ext: string;
+  sizeBytes: number;
+  modifiedAt?: number;
+  kind: 'text' | 'markdown' | 'html' | 'image' | 'pdf' | 'binary';
+  content?: string;
+  truncated?: boolean;
+  lineCount?: number;
+  dataUrl?: string;
+  fileUrl?: string;
+  startLine?: number;
+  endLine?: number;
+}
+
+/** 安全解析 file:/// URI 或普通路径（同时支持提取 #L10-L25 行号锚点） */
+function parsePreviewTargetPath(
+  rawTarget: string,
+  workspaceCwd?: string
+): { absPath: string; startLine?: number; endLine?: number } {
+  let raw = (rawTarget || '').trim();
+  let startLine: number | undefined;
+  let endLine: number | undefined;
+
+  // 解析尾部 #L10 或 #L10-L25 锚点
+  const hashMatch = raw.match(/#L(\d+)(?:-L?(\d+))?$/i);
+  if (hashMatch) {
+    startLine = parseInt(hashMatch[1], 10);
+    endLine = hashMatch[2] ? parseInt(hashMatch[2], 10) : startLine;
+    raw = raw.slice(0, hashMatch.index);
+  } else {
+    // 去掉其他无关 hash
+    const hashIdx = raw.indexOf('#');
+    if (hashIdx > 0 && raw.startsWith('file://')) {
+      raw = raw.slice(0, hashIdx);
+    }
+  }
+
+  // 解析 file:/// URI 为真实 Windows / POSIX 路径
+  if (/^file:\/\//i.test(raw)) {
+    try {
+      const parsed = new URL(raw);
+      let decoded = decodeURIComponent(parsed.pathname);
+      if (process.platform === 'win32' && /^\/[a-zA-Z]:/.test(decoded)) {
+        decoded = decoded.slice(1);
+      }
+      raw = decoded;
+    } catch {
+      raw = raw.replace(/^file:\/\/\/?/i, '');
+      try {
+        raw = decodeURIComponent(raw);
+      } catch {
+        // 保持原样
+      }
+    }
+  }
+
+  const baseDir = workspaceCwd && fs.existsSync(workspaceCwd) ? workspaceCwd : process.cwd();
+  const absPath = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(baseDir, raw);
+  return { absPath, startLine, endLine };
+}
+
+/** 将绝对路径转为规范 file:/// URL（供 HTML/PDF 交由内置浏览器渲染） */
+function toStandardFileUrl(absPath: string): string {
+  const normalized = absPath.replace(/\\/g, '/');
+  const prefixed = normalized.startsWith('/') ? normalized : `/${normalized}`;
+  return `file://${encodeURI(prefixed)}`;
+}
+
+/**
+ * 读取本地文件以供右侧「文件预览抽屉」展示：
+ * - 支持图片内联 DataURL、Markdown 排版/源码、HTML 源码/浏览器预览、代码文本（上限 512KB）与 PDF
+ * - 绝不修改原文件，对超大文件自动友好截断
+ */
+export async function readFileForPreview(
+  rawTarget: string,
+  workspaceCwd?: string
+): Promise<NativeFilePreviewResult> {
+  const { absPath, startLine, endLine } = parsePreviewTargetPath(rawTarget, workspaceCwd);
+  const name = path.basename(absPath) || rawTarget;
+  const ext = path.extname(absPath).toLowerCase();
+  const relativePath = toWorkspaceDisplayPath(absPath, workspaceCwd);
+
+  try {
+    const stat = await fs.promises.stat(absPath);
+    if (!stat.isFile()) {
+      return {
+        ok: false,
+        error: '目标路径是文件夹而非文件',
+        filePath: absPath,
+        relativePath,
+        name,
+        ext,
+        sizeBytes: 0,
+        kind: 'binary',
+      };
+    }
+
+    const fileUrl = toStandardFileUrl(absPath);
+
+    // 1. 图片文件（含 SVG）
+    const imageMimeMap: Record<string, string> = {
+      ...IMAGE_MIME_BY_EXT,
+      '.svg': 'image/svg+xml',
+      '.ico': 'image/x-icon',
+      '.bmp': 'image/bmp',
+    };
+    if (ext in imageMimeMap) {
+      if (stat.size > 12 * 1024 * 1024) {
+        return {
+          ok: true,
+          filePath: absPath,
+          relativePath,
+          name,
+          ext,
+          sizeBytes: stat.size,
+          modifiedAt: stat.mtimeMs,
+          kind: 'binary',
+          fileUrl,
+          error: '图片体积超过 12MB，请点击使用系统默认应用打开查看',
+        };
+      }
+      const buf = await fs.promises.readFile(absPath);
+      return {
+        ok: true,
+        filePath: absPath,
+        relativePath,
+        name,
+        ext,
+        sizeBytes: stat.size,
+        modifiedAt: stat.mtimeMs,
+        kind: 'image',
+        dataUrl: `data:${imageMimeMap[ext]};base64,${buf.toString('base64')}`,
+        fileUrl,
+      };
+    }
+
+    // 2. PDF 文件
+    if (ext === '.pdf') {
+      return {
+        ok: true,
+        filePath: absPath,
+        relativePath,
+        name,
+        ext,
+        sizeBytes: stat.size,
+        modifiedAt: stat.mtimeMs,
+        kind: 'pdf',
+        fileUrl,
+      };
+    }
+
+    // 3. 文本 / 代码 / Markdown / HTML 文件（最大读取 512KB）
+    const MAX_PREVIEW_BYTES = 512 * 1024;
+    const truncated = stat.size > MAX_PREVIEW_BYTES;
+    const readSize = Math.min(stat.size, MAX_PREVIEW_BYTES);
+    const fd = await fs.promises.open(absPath, 'r');
+    const buf = Buffer.alloc(readSize);
+    try {
+      await fd.read(buf, 0, readSize, 0);
+    } finally {
+      await fd.close();
+    }
+
+    const isKnownText =
+      ext in FILE_MIME_BY_EXT ||
+      ['.md', '.markdown', '.mdx', '.env', '.gitignore', '.toml', '.ini', '.conf', '.xml', '.vue', '.svelte', '.tsx', '.ts', '.jsx', '.js'].includes(ext) ||
+      looksLikeUtf8Text(buf);
+
+    if (!isKnownText) {
+      return {
+        ok: true,
+        filePath: absPath,
+        relativePath,
+        name,
+        ext,
+        sizeBytes: stat.size,
+        modifiedAt: stat.mtimeMs,
+        kind: 'binary',
+        fileUrl,
+      };
+    }
+
+    const content = buf.toString('utf8');
+    const lineCount = content ? content.split(/\r?\n/).length : 0;
+    const kind: NativeFilePreviewResult['kind'] =
+      ext === '.md' || ext === '.markdown' || ext === '.mdx'
+        ? 'markdown'
+        : ext === '.html' || ext === '.htm'
+          ? 'html'
+          : 'text';
+
+    return {
+      ok: true,
+      filePath: absPath,
+      relativePath,
+      name,
+      ext,
+      sizeBytes: stat.size,
+      modifiedAt: stat.mtimeMs,
+      kind,
+      content,
+      truncated,
+      lineCount,
+      fileUrl,
+      startLine,
+      endLine,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : '读取文件失败，文件可能已被移动或删除',
+      filePath: absPath,
+      relativePath,
+      name,
+      ext,
+      sizeBytes: 0,
+      kind: 'binary',
+    };
+  }
+}
+
+/** 安全使用系统默认外部浏览器打开 http(s) 或 mailto 链接 */
+export async function openExternalUrl(
+  rawUrl: string
+): Promise<{ success: boolean; error?: string }> {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return { success: false, error: '链接地址为空' };
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { success: false, error: '无效的链接格式' };
+  }
+  if (!['http:', 'https:', 'mailto:'].includes(parsed.protocol)) {
+    return { success: false, error: `不支持的链接协议：${parsed.protocol}` };
+  }
+
+  const electron = getElectronModule();
+  if (!electron?.shell) {
+    return { success: false, error: '当前处于非桌面环境' };
+  }
+  try {
+    await electron.shell.openExternal(parsed.toString());
+    return { success: true };
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : '无法打开外部浏览器',
+    };
+  }
+}
+
+/** 在 Windows 资源管理器中高亮选中指定本地文件 */
+export async function revealFileInExplorer(
+  rawTarget: string,
+  workspaceCwd?: string
+): Promise<{ success: boolean; error?: string }> {
+  const { absPath } = parsePreviewTargetPath(rawTarget, workspaceCwd);
+  const electron = getElectronModule();
+  if (!electron?.shell) {
+    return { success: false, error: '当前处于非桌面环境' };
+  }
+  try {
+    if (fs.existsSync(absPath)) {
+      electron.shell.showItemInFolder(absPath);
+      return { success: true };
+    }
+    const parentDir = path.dirname(absPath);
+    if (fs.existsSync(parentDir)) {
+      await electron.shell.openPath(parentDir);
+      return { success: true };
+    }
+    return { success: false, error: '目标文件或所在目录不存在' };
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : '无法在资源管理器中显示',
+    };
+  }
+}
+
+/** 使用系统默认应用打开本地文件 */
+export async function openFileExternal(
+  rawTarget: string,
+  workspaceCwd?: string
+): Promise<{ success: boolean; error?: string }> {
+  const { absPath } = parsePreviewTargetPath(rawTarget, workspaceCwd);
+  const electron = getElectronModule();
+  if (!electron?.shell) {
+    return { success: false, error: '当前处于非桌面环境' };
+  }
+  try {
+    const errMsg = await electron.shell.openPath(absPath);
+    if (errMsg) return { success: false, error: errMsg };
+    return { success: true };
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : '无法用默认应用打开文件',
+    };
+  }
+}

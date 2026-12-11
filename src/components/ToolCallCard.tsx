@@ -13,6 +13,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Eye,
   FileDiff,
   FilePlus2,
   FileText,
@@ -33,6 +34,8 @@ export interface ToolCallCardProps {
   resultText?: string;
   /** 执行耗时（毫秒） */
   durationMs?: number;
+  /** 点击关联文件路径直接打开右侧文件预览 */
+  onPreviewFile?: (filePath: string) => void;
 }
 
 function pickStr(args: Record<string, unknown>, keys: string[]): string {
@@ -64,9 +67,17 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
   status,
   resultText,
   durationMs,
+  onPreviewFile,
 }) => {
   const [expanded, setExpanded] = useState<boolean>(toolName === 'edit' || status === 'error');
   const meta = getToolMeta(toolName);
+
+  const fileTargetPath = useMemo(() => {
+    if (toolName === 'read' || toolName === 'write' || toolName === 'edit') {
+      return pickStr(args, ['path', 'file_path', 'filePath', 'file']);
+    }
+    return '';
+  }, [toolName, args]);
 
   const summaryTarget = useMemo(() => {
     if (toolName === 'bash') {
@@ -112,6 +123,29 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
         </div>
 
         <div className="flex items-center gap-2 shrink-0 text-[11px]">
+          {fileTargetPath && onPreviewFile && (
+            <span
+              role="button"
+              tabIndex={0}
+              data-file-path={fileTargetPath}
+              onClick={(e) => {
+                e.stopPropagation();
+                onPreviewFile(fileTargetPath);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onPreviewFile(fileTargetPath);
+                }
+              }}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white border border-zinc-200/80 text-zinc-600 hover:text-zinc-900 hover:border-zinc-300 text-[10.5px] cursor-pointer transition-colors"
+              title={`在右侧预览 ${fileTargetPath}`}
+            >
+              <Eye className="w-3 h-3" />
+              <span>预览</span>
+            </span>
+          )}
           {typeof durationMs === 'number' && status !== 'running' && (
             <span className="text-zinc-400 tabular-nums font-mono text-[10.5px]">
               {durationMs < 1000 ? `${durationMs}ms` : `${(durationMs / 1000).toFixed(1)}s`}

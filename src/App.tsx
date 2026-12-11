@@ -21,6 +21,9 @@ import { Composer } from './components/Composer';
 import { TaskStepsTracker } from './components/TaskStepsTracker';
 import { TreeDrawer } from './components/TreeDrawer';
 import { ExecutionTraceDrawer } from './components/ExecutionTraceDrawer';
+import { BrowserDrawer } from './components/BrowserDrawer';
+import { FilePreviewDrawer } from './components/FilePreviewDrawer';
+import { ContextMenu } from './components/ContextMenu';
 import { ResizeHandle } from './components/ResizeHandle';
 import { SettingsModal } from './components/SettingsModal';
 import { ExtensionUiHost, type NotifyToast } from './components/ExtensionUiHost';
@@ -52,11 +55,13 @@ const LAYOUT_STORAGE_KEY = 'pi-shell:layout-widths-v1';
 const DEFAULT_SIDEBAR_WIDTH = 248;
 const DEFAULT_CHAT_WIDTH = 760;
 const DEFAULT_RIGHT_DRAWER_WIDTH = 360;
+const DEFAULT_WIDE_DRAWER_WIDTH = 540;
 
 interface LayoutWidths {
   sidebarWidth: number;
   chatWidth: number;
   rightDrawerWidth: number;
+  wideDrawerWidth: number;
 }
 
 /** 从 localStorage 安全恢复上次拖动保存的各模块宽度 */
@@ -65,6 +70,7 @@ function loadSavedLayoutWidths(): LayoutWidths {
     sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
     chatWidth: DEFAULT_CHAT_WIDTH,
     rightDrawerWidth: DEFAULT_RIGHT_DRAWER_WIDTH,
+    wideDrawerWidth: DEFAULT_WIDE_DRAWER_WIDTH,
   };
   try {
     const raw = window.localStorage.getItem(LAYOUT_STORAGE_KEY);
@@ -81,8 +87,12 @@ function loadSavedLayoutWidths(): LayoutWidths {
           : fallback.chatWidth,
       rightDrawerWidth:
         typeof parsed.rightDrawerWidth === 'number'
-          ? Math.min(600, Math.max(280, parsed.rightDrawerWidth))
+          ? Math.min(640, Math.max(280, parsed.rightDrawerWidth))
           : fallback.rightDrawerWidth,
+      wideDrawerWidth:
+        typeof parsed.wideDrawerWidth === 'number'
+          ? Math.min(980, Math.max(340, parsed.wideDrawerWidth))
+          : fallback.wideDrawerWidth,
     };
   } catch {
     return fallback;
@@ -130,7 +140,17 @@ export function App() {
 
   // 界面工作台面板、3 区域拖拽宽度与设置弹窗状态
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(false);
-  const [rightPanel, setRightPanel] = useState<'none' | 'trace' | 'tree'>('none');
+  const [rightPanel, setRightPanel] = useState<'none' | 'trace' | 'tree' | 'browser' | 'file'>(
+    'none'
+  );
+  const [browserNavRequest, setBrowserNavRequest] = useState<{
+    url: string;
+    nonce: number;
+  } | null>(null);
+  const [filePreviewRequest, setFilePreviewRequest] = useState<{
+    filePath: string;
+    nonce: number;
+  } | null>(null);
   const [layoutWidths, setLayoutWidths] = useState<LayoutWidths>(() => loadSavedLayoutWidths());
   const [activeResizeZone, setActiveResizeZone] = useState<'sidebar' | 'chat' | 'right' | null>(
     null
@@ -1176,12 +1196,57 @@ export function App() {
     });
   }, []);
 
-  const handleResizeRightDrawer = useCallback((dx: number) => {
-    setLayoutWidths((prev) => ({
-      ...prev,
-      rightDrawerWidth: Math.min(600, Math.max(280, Math.round(prev.rightDrawerWidth - dx))),
-    }));
+  /** 在右侧客户端内置浏览器中打开指定网页 */
+  const handleOpenInBuiltInBrowser = useCallback((url: string) => {
+    setBrowserNavRequest({ url, nonce: Date.now() });
+    setRightPanel('browser');
   }, []);
+
+  /** 在系统外部默认浏览器中打开指定网页 */
+  const handleOpenExternalUrl = useCallback(
+    async (url: string) => {
+      if (api?.openExternalUrl) {
+        const res = await api.openExternalUrl(url);
+        if (!res.success && res.error) {
+          pushToast(res.error, 'error');
+        }
+      } else {
+        window.open(url, '_blank', 'noopener,noreferrer');
+      }
+    },
+    [api, pushToast]
+  );
+
+  /** 在右侧文件预览面板打开指定本地文件 */
+  const handlePreviewFile = useCallback((filePath: string) => {
+    if (!filePath.trim()) return;
+    setFilePreviewRequest({ filePath, nonce: Date.now() });
+    setRightPanel('file');
+  }, []);
+
+  const isWideRightPanel = rightPanel === 'browser' || rightPanel === 'file';
+  const activeRightWidth = isWideRightPanel
+    ? layoutWidths.wideDrawerWidth
+    : layoutWidths.rightDrawerWidth;
+
+  const handleResizeRightDrawer = useCallback(
+    (dx: number) => {
+      setLayoutWidths((prev) => {
+        if (isWideRightPanel) {
+          const maxW = Math.min(980, Math.max(420, window.innerWidth - 360));
+          return {
+            ...prev,
+            wideDrawerWidth: Math.min(maxW, Math.max(340, Math.round(prev.wideDrawerWidth - dx))),
+          };
+        }
+        return {
+          ...prev,
+          rightDrawerWidth: Math.min(640, Math.max(280, Math.round(prev.rightDrawerWidth - dx))),
+        };
+      });
+    },
+    [isWideRightPanel]
+  );
 
   const activeResizeBadgeText =
     activeResizeZone === 'sidebar'
@@ -1189,7 +1254,13 @@ export function App() {
       : activeResizeZone === 'chat'
         ? `对话区 ${layoutWidths.chatWidth} px`
         : activeResizeZone === 'right'
-          ? `右侧面板 ${layoutWidths.rightDrawerWidth} px`
+          ? `${
+              rightPanel === 'browser'
+                ? '内置浏览器'
+                : rightPanel === 'file'
+                  ? '文件预览'
+                  : '右侧面板'
+            } ${activeRightWidth} px`
           : null;
 
   return (
@@ -1238,6 +1309,7 @@ export function App() {
         <TopHeader
           sessionTitle={activeSessionTitle}
           isSidebarCollapsed={isSidebarCollapsed}
+          isBrowserOpen={rightPanel === 'browser'}
           isTreeOpen={rightPanel === 'tree'}
           isTraceOpen={rightPanel === 'trace'}
           traceStepCount={liveTraceStepCount}
@@ -1245,6 +1317,9 @@ export function App() {
           hasMessages={hasConversation}
           hasUpdate={hasAnyUpdate}
           onToggleSidebar={() => setIsSidebarCollapsed((v) => !v)}
+          onToggleBrowser={() =>
+            setRightPanel((cur) => (cur === 'browser' ? 'none' : 'browser'))
+          }
           onToggleTrace={() => {
             setRightPanel((cur) => {
               const next = cur === 'trace' ? 'none' : 'trace';
@@ -1317,6 +1392,9 @@ export function App() {
                 chatMaxWidth={layoutWidths.chatWidth}
                 jumpTarget={jumpTarget}
                 onForkEntry={(entryId) => void handleForkEntry(entryId)}
+                onOpenInBuiltInBrowser={handleOpenInBuiltInBrowser}
+                onOpenExternalUrl={(url) => void handleOpenExternalUrl(url)}
+                onPreviewFile={handlePreviewFile}
               />
             ) : (
               <div className="flex-1 min-h-0" />
@@ -1391,6 +1469,7 @@ export function App() {
                   onCompact={() => void handleCompact()}
                   onOpenModelSettings={() => handleOpenSettings('providers')}
                   onRunBuiltinSlash={(cmd, arg) => void handleRunBuiltinSlash(cmd, arg)}
+                  onPreviewFile={handlePreviewFile}
                 />
               </div>
             </div>
@@ -1407,13 +1486,34 @@ export function App() {
               onDelta={handleResizeRightDrawer}
               onDragStateChange={(dragging) => setActiveResizeZone(dragging ? 'right' : null)}
               onReset={() =>
-                setLayoutWidths((prev) => ({
-                  ...prev,
-                  rightDrawerWidth: DEFAULT_RIGHT_DRAWER_WIDTH,
-                }))
+                setLayoutWidths((prev) =>
+                  isWideRightPanel
+                    ? { ...prev, wideDrawerWidth: DEFAULT_WIDE_DRAWER_WIDTH }
+                    : { ...prev, rightDrawerWidth: DEFAULT_RIGHT_DRAWER_WIDTH }
+                )
               }
             />
           )}
+
+          {/* 右侧可随时开关的内置浏览器面板（保活驻留，切换其他面板不丢页面进度） */}
+          <BrowserDrawer
+            isOpen={rightPanel === 'browser'}
+            width={layoutWidths.wideDrawerWidth}
+            requestedNavigation={browserNavRequest}
+            isResizing={activeResizeZone !== null}
+            onClose={() => setRightPanel('none')}
+            onOpenExternal={(url) => void handleOpenExternalUrl(url)}
+          />
+
+          {/* 右侧点击文件卡片展开的实时文件预览抽屉 */}
+          <FilePreviewDrawer
+            isOpen={rightPanel === 'file'}
+            width={layoutWidths.wideDrawerWidth}
+            fileRequest={filePreviewRequest}
+            cwd={runtime.cwd}
+            onClose={() => setRightPanel('none')}
+            onOpenInBuiltInBrowser={handleOpenInBuiltInBrowser}
+          />
 
           {/* 右侧按需展开的「执行轨迹摘要」面板 */}
           <ExecutionTraceDrawer
@@ -1433,6 +1533,7 @@ export function App() {
             onJumpToStep={(target) => {
               setJumpTarget({ ...target, nonce: Date.now() });
             }}
+            onPreviewFile={handlePreviewFile}
             onOpenExtensionsSettings={() => handleOpenSettings('extensions')}
           />
 
@@ -1448,6 +1549,14 @@ export function App() {
           />
         </div>
       </div>
+
+      {/* 全局自定义右键菜单：支持选中文本复制、链接本客户端/外部浏览器打开、文件卡片预览 */}
+      <ContextMenu
+        onOpenInBuiltInBrowser={handleOpenInBuiltInBrowser}
+        onOpenExternalUrl={(url) => void handleOpenExternalUrl(url)}
+        onPreviewFile={handlePreviewFile}
+        onNotify={(msg) => pushToast(msg)}
+      />
 
       {/* 3. 可视化设置中心（模型与账号 / 软件更新 / 常规） */}
       <SettingsModal

@@ -68,6 +68,8 @@ export interface ExecutionTraceDrawerProps {
   onRefresh: () => void;
   /** 点击某条步骤定位主聊天区对应消息或工具卡 */
   onJumpToStep: (target: { messageIndex?: number; toolCallId?: string }) => void;
+  /** 点击文件读写清单中的某条文件在右侧直接预览 */
+  onPreviewFile?: (filePath: string) => void;
   /** 快捷前往设置里的“扩展与习惯（MCP / AGENTS.md）”页签 */
   onOpenExtensionsSettings: () => void;
 }
@@ -180,6 +182,7 @@ export const ExecutionTraceDrawer: React.FC<ExecutionTraceDrawerProps> = ({
   onClose,
   onRefresh,
   onJumpToStep,
+  onPreviewFile,
   onOpenExtensionsSettings,
 }) => {
   const [scope, setScope] = useState<'current_turn' | 'full_session'>('current_turn');
@@ -616,17 +619,20 @@ export const ExecutionTraceDrawer: React.FC<ExecutionTraceDrawerProps> = ({
                       新增 / 修改 ({report.modifiedFiles.length})
                     </div>
                     {report.modifiedFiles.map((f) => (
-                      <div
+                      <button
                         key={`mod-${f.path}`}
-                        className="flex items-center justify-between gap-2 font-mono text-[10.5px]"
-                        title={f.path}
+                        type="button"
+                        data-file-path={f.path}
+                        onClick={() => onPreviewFile?.(f.path)}
+                        className="w-full flex items-center justify-between gap-2 font-mono text-[10.5px] px-1.5 py-1 -mx-1.5 rounded hover:bg-zinc-100/80 transition-colors cursor-pointer text-left"
+                        title={`点击在右侧预览\n${f.path}`}
                       >
                         <span className="truncate text-zinc-800">{f.basename}</span>
                         <span className="px-1.5 py-0.2 rounded bg-amber-50 text-amber-700 text-[9.5px] shrink-0">
                           {f.action === 'write' ? '写入' : '修改'}
                           {f.count > 1 ? ` ×${f.count}` : ''}
                         </span>
-                      </div>
+                      </button>
                     ))}
                   </div>
                 )}
@@ -637,16 +643,19 @@ export const ExecutionTraceDrawer: React.FC<ExecutionTraceDrawerProps> = ({
                       读取 ({report.readFiles.length})
                     </div>
                     {report.readFiles.map((f) => (
-                      <div
+                      <button
                         key={`read-${f.path}`}
-                        className="flex items-center justify-between gap-2 font-mono text-[10.5px]"
-                        title={f.path}
+                        type="button"
+                        data-file-path={f.path}
+                        onClick={() => onPreviewFile?.(f.path)}
+                        className="w-full flex items-center justify-between gap-2 font-mono text-[10.5px] px-1.5 py-1 -mx-1.5 rounded hover:bg-zinc-100/80 transition-colors cursor-pointer text-left"
+                        title={`点击在右侧预览\n${f.path}`}
                       >
                         <span className="truncate text-zinc-600">{f.basename}</span>
                         {f.count > 1 && (
                           <span className="text-[10px] text-zinc-400 shrink-0">×{f.count}</span>
                         )}
-                      </div>
+                      </button>
                     ))}
                   </div>
                 )}

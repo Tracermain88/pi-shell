@@ -30,11 +30,15 @@ import {
   getWorkspaces,
   listWorkspaceFiles,
   loginProviderOAuth,
+  openExternalUrl,
+  openFileExternal,
   openPathInExplorer,
   pickAttachments,
   readDroppedFilePaths,
+  readFileForPreview,
   removeProviderAuth,
   removeWorkspace,
+  revealFileInExplorer,
   runPiUpdate,
   runShellUpdate,
   saveGlobalAgentsMd,
@@ -54,6 +58,17 @@ if (
   fs.existsSync('D:\\aiwork\\piwork')
 ) {
   process.env.PI_CODING_AGENT_DIR = 'D:\\aiwork\\piwork\\pi-agent';
+}
+
+// 将 Electron 浏览器缓存与会话数据重定向至 D 盘（确保内置浏览器绝不向 C 盘膨胀缓存）
+if (fs.existsSync('D:\\aiwork\\dev-env')) {
+  const dSessionDir = 'D:\\aiwork\\dev-env\\pishell-browser-data';
+  try {
+    fs.mkdirSync(dSessionDir, { recursive: true });
+    app.setPath('sessionData', dSessionDir);
+  } catch {
+    // 忽略目录设置失败，回退默认路径
+  }
 }
 
 let mainWindow: BrowserWindow | null = null;
@@ -112,11 +127,29 @@ function createMainWindow(): void {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      // 开启原生 <webview> 标签以支持右侧内置浏览器面板（缓存与 Cookie 已锁在 D 盘 sessionData）
+      webviewTag: true,
     },
   });
 
   // 隐藏默认顶部传统菜单栏，保持纯净现代桌面观感
   mainWindow.setMenuBarVisibility(false);
+
+  // 安全防护：阻止外部链接意外导航劫持主窗口，未拦截的新窗口默认交由外部浏览器处理
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) {
+      void openExternalUrl(url);
+    }
+    return { action: 'deny' };
+  });
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    const isLocalDev = targetUrl.startsWith('http://127.0.0.1:') || targetUrl.startsWith('http://localhost:');
+    const isLocalFile = targetUrl.startsWith('file://');
+    if (!isLocalDev && !isLocalFile) {
+      event.preventDefault();
+      void openExternalUrl(targetUrl);
+    }
+  });
 
   // 界面首帧渲染就绪后再显示，彻底杜绝白屏闪烁
   mainWindow.once('ready-to-show', () => {
@@ -383,6 +416,26 @@ function registerIpcHandlers(): void {
       await hotReloadBridgeIfIdle();
     }
     return res;
+  });
+
+  // --- 7. 外部浏览器打开、右侧文件预览读取与资源管理器定位 ---
+  ipcMain.handle('pi:open-external-url', async (_e, url: string) => {
+    return openExternalUrl(url);
+  });
+
+  ipcMain.handle('pi:read-file-preview', async (_e, targetPath: string, cwdOverride?: string) => {
+    const cwd = cwdOverride || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    return readFileForPreview(targetPath, cwd);
+  });
+
+  ipcMain.handle('pi:reveal-file-in-explorer', async (_e, filePath: string) => {
+    const cwd = bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    return revealFileInExplorer(filePath, cwd);
+  });
+
+  ipcMain.handle('pi:open-file-external', async (_e, filePath: string) => {
+    const cwd = bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    return openFileExternal(filePath, cwd);
   });
 }
 

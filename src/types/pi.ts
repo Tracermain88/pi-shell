@@ -604,6 +604,50 @@ export interface PiShellApi {
   saveGlobalAgentsMd: (
     content: string
   ) => Promise<{ success: boolean; filePath: string; error?: string }>;
+
+  // -------------------- 内置浏览器、外部浏览器打开与右侧文件预览 --------------------
+  /** 调用系统默认外部浏览器打开 http(s) / mailto 链接 */
+  openExternalUrl: (url: string) => Promise<{ success: boolean; error?: string }>;
+  /** 读取本地文件用于右侧预览抽屉展示（支持代码/Markdown/图片/HTML/PDF 与 #L 行号锚点） */
+  readFileForPreview: (targetPath: string, cwd?: string) => Promise<FilePreviewResult>;
+  /** 在 Windows 资源管理器中定位并选中指定文件 */
+  revealFileInExplorer: (filePath: string) => Promise<{ success: boolean; error?: string }>;
+  /** 使用系统默认应用程序打开指定本地文件 */
+  openFileExternal: (filePath: string) => Promise<{ success: boolean; error?: string }>;
+}
+
+/** 右侧文件预览抽屉加载结果 */
+export interface FilePreviewResult {
+  ok: boolean;
+  error?: string;
+  /** 文件规范绝对路径 */
+  filePath: string;
+  /** 相对于工作区的显示路径 */
+  relativePath: string;
+  /** 文件名 */
+  name: string;
+  /** 小写扩展名（如 .tsx / .md / .png） */
+  ext: string;
+  /** 文件大小（字节） */
+  sizeBytes: number;
+  /** 最近修改时间戳（毫秒） */
+  modifiedAt?: number;
+  /** 预览渲染类型 */
+  kind: 'text' | 'markdown' | 'html' | 'image' | 'pdf' | 'binary';
+  /** 文本或源码内容（超过 512KB 时截断） */
+  content?: string;
+  /** 是否因文件较大而截断预览 */
+  truncated?: boolean;
+  /** 总行数 */
+  lineCount?: number;
+  /** 图片内联 Data URL */
+  dataUrl?: string;
+  /** 标准 file:/// URL（供 HTML/PDF 移交内置浏览器查看） */
+  fileUrl?: string;
+  /** 可选高亮起始行号（来自 #L10-L20 锚点） */
+  startLine?: number;
+  /** 可选高亮结束行号 */
+  endLine?: number;
 }
 
 /** Pi 原生 MCP 工具暴露策略（严格对齐 Pi docs/mcp.md） */

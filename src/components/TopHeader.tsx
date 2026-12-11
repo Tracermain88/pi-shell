@@ -10,13 +10,15 @@
  * ============================================================
  */
 import React from 'react';
-import { Activity, Download, GitBranch, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
+import { Activity, Download, GitBranch, Globe, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 
 export interface TopHeaderProps {
   /** 当前活跃会话显示标题 */
   sessionTitle: string;
   /** 左侧会话导航栏是否处于收起状态 */
   isSidebarCollapsed: boolean;
+  /** 右侧内置浏览器面板是否展开 */
+  isBrowserOpen: boolean;
   /** 右侧原生分支树抽屉是否展开 */
   isTreeOpen: boolean;
   /** 右侧执行轨迹摘要面板是否展开 */
@@ -31,6 +33,8 @@ export interface TopHeaderProps {
   hasUpdate: boolean;
   /** 切换左侧栏展开/收起 */
   onToggleSidebar: () => void;
+  /** 切换右侧内置浏览器面板 */
+  onToggleBrowser: () => void;
   /** 切换右侧执行轨迹摘要抽屉 */
   onToggleTrace: () => void;
   /** 切换右侧原生分支树抽屉 */
@@ -44,6 +48,7 @@ export interface TopHeaderProps {
 export const TopHeader: React.FC<TopHeaderProps> = ({
   sessionTitle,
   isSidebarCollapsed,
+  isBrowserOpen,
   isTreeOpen,
   isTraceOpen,
   traceStepCount,
@@ -51,6 +56,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   hasMessages,
   hasUpdate,
   onToggleSidebar,
+  onToggleBrowser,
   onToggleTrace,
   onToggleTree,
   onExportHtml,
@@ -96,7 +102,22 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
           </button>
         )}
 
-        {/* 2. 执行轨迹摘要面板开关（随时展开或折叠，运行中实时呼吸提示） */}
+        {/* 2. 右侧内置浏览器快捷开关（随时点击展开/收起） */}
+        <button
+          type="button"
+          onClick={onToggleBrowser}
+          className={`app-no-drag inline-flex items-center gap-1 h-7 px-2 rounded-md text-[12px] transition-colors cursor-pointer ${
+            isBrowserOpen
+              ? 'bg-zinc-100 text-zinc-900 font-medium'
+              : 'text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900'
+          }`}
+          title={isBrowserOpen ? '收起内置浏览器' : '打开客户端内置浏览器'}
+        >
+          <Globe className="w-3.5 h-3.5" />
+          <span>浏览器</span>
+        </button>
+
+        {/* 3. 执行轨迹摘要面板开关（随时展开或折叠，运行中实时呼吸提示） */}
         <button
           type="button"
           onClick={onToggleTrace}

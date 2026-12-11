@@ -139,4 +139,16 @@ contextBridge.exposeInMainWorld('piShell', {
 
   saveGlobalAgentsMd: (content: string) =>
     ipcRenderer.invoke('pi:save-global-agents-md', content),
+
+  // --- 新增：外部浏览器打开、右侧文件预览读取与资源管理器定位 ---
+  openExternalUrl: (url: string) => ipcRenderer.invoke('pi:open-external-url', url),
+
+  readFileForPreview: (targetPath: string, cwd?: string) =>
+    ipcRenderer.invoke('pi:read-file-preview', targetPath, cwd),
+
+  revealFileInExplorer: (filePath: string) =>
+    ipcRenderer.invoke('pi:reveal-file-in-explorer', filePath),
+
+  openFileExternal: (filePath: string) =>
+    ipcRenderer.invoke('pi:open-file-external', filePath),
 });

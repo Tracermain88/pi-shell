@@ -89,6 +89,8 @@ export interface ComposerProps {
   onOpenModelSettings: () => void;
   /** 执行桌面壳子映射到原生 RPC 的高频内置斜杠命令（/new /compact /name /tree /clone /export /copy /settings） */
   onRunBuiltinSlash?: (cmdName: string, argText: string) => void;
+  /** 点击已添加的文件附件直接在右侧预览 */
+  onPreviewFile?: (filePath: string) => void;
 }
 
 /**
@@ -284,6 +286,7 @@ export const Composer: React.FC<ComposerProps> = ({
   onCompact,
   onOpenModelSettings,
   onRunBuiltinSlash,
+  onPreviewFile,
 }) => {
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [isDragging, setIsDragging] = useState(false);
@@ -947,23 +950,33 @@ export const Composer: React.FC<ComposerProps> = ({
             {fileAttachments.map((file) => {
               const sizeText = formatFileSize(file.sizeBytes);
               const relHint = file.relativePath?.replace(/\\/g, '/');
+              const previewTarget = file.filePath || relHint;
               return (
                 <div
                   key={file.id}
-                  title={file.filePath || relHint || file.name}
-                  className="group inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-lg bg-white border border-zinc-200/90 text-xs max-w-[230px]"
+                  data-file-path={previewTarget || undefined}
+                  title={previewTarget ? `点击在右侧预览\n${previewTarget}` : file.name}
+                  className="group inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-xl bg-white border border-zinc-200/90 hover:border-zinc-300 text-xs max-w-[240px] transition-colors"
                 >
-                  {isCodeFileName(file.name) ? (
-                    <FileCode2 className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
-                  ) : (
-                    <FileText className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-                  )}
-                  <span className="font-medium text-zinc-800 truncate">{file.name}</span>
-                  {sizeText && (
-                    <span className="text-[10px] text-zinc-400 shrink-0 tabular-nums">
-                      {sizeText}
-                    </span>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (previewTarget) onPreviewFile?.(previewTarget);
+                    }}
+                    className="inline-flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer"
+                  >
+                    {isCodeFileName(file.name) ? (
+                      <FileCode2 className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                    ) : (
+                      <FileText className="w-3.5 h-3.5 text-violet-600 shrink-0" />
+                    )}
+                    <span className="font-medium text-zinc-800 truncate">{file.name}</span>
+                    {sizeText && (
+                      <span className="text-[10px] text-zinc-400 shrink-0 tabular-nums">
+                        {sizeText}
+                      </span>
+                    )}
+                  </button>
                   <button
                     type="button"
                     onClick={() => removeAttachment(file.id)}
