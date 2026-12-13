@@ -15,15 +15,11 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { SessionSidebar } from './components/SessionSidebar';
-import { TopHeader } from './components/TopHeader';
+import { TopHeader, type MainViewTab } from './components/TopHeader';
 import { MessageList } from './components/MessageList';
 import { Composer } from './components/Composer';
 import { TaskStepsTracker } from './components/TaskStepsTracker';
 import { TreeDrawer } from './components/TreeDrawer';
-import {
-  ExecutionTraceDrawer,
-  type TraceDrawerFilter,
-} from './components/ExecutionTraceDrawer';
 import { TracePanoramaView } from './components/trace/TracePanoramaView';
 import { BrowserDrawer } from './components/BrowserDrawer';
 import { FilePreviewDrawer } from './components/FilePreviewDrawer';
@@ -148,12 +144,10 @@ export function App() {
   const [updateStatus, setUpdateStatus] = useState<PiUpdateStatus | null>(null);
   const [hasShellUpdate, setHasShellUpdate] = useState<boolean>(false);
 
-  // 界面工作台面板、主画布模式（对话 / 全景轨迹）、3 区域拖拽宽度与设置弹窗状态
+  // 界面工作台面板、主视图标签（对话 / 轨迹）、3 区域拖拽宽度与设置弹窗状态
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(false);
   const [mainCanvasMode, setMainCanvasMode] = useState<'chat' | 'trace_panorama'>('chat');
-  const [rightPanel, setRightPanel] = useState<'none' | 'trace' | 'tree' | 'browser' | 'file'>(
-    'none'
-  );
+  const [rightPanel, setRightPanel] = useState<'none' | 'tree' | 'browser' | 'file'>('none');
   const [browserNavRequest, setBrowserNavRequest] = useState<{
     url: string;
     reqId?: string;
@@ -178,8 +172,8 @@ export function App() {
   const [liveTelemetryTick, setLiveTelemetryTick] = useState<number>(0);
   /** 与 activeSessionIdRef 严格同步的遥测桶 ID，确保事件写入与快照读取 100% 指向同一会话桶 */
   const [telemetrySessionId, setTelemetrySessionId] = useState<string>('__default__');
-  const [traceScope, setTraceScope] = useState<'current_turn' | 'full_session'>('current_turn');
-  const [traceDrawerFilter, setTraceDrawerFilter] = useState<TraceDrawerFilter>('all');
+  const [traceDetailMode, setTraceDetailMode] = useState<'simple' | 'full'>('simple');
+  const [traceScope, setTraceScope] = useState<'current_turn' | 'full_session'>('full_session');
   const [traceSelectedNodeId, setTraceSelectedNodeId] = useState<string | null>(null);
   const [traceInspectorTab, setTraceInspectorTab] = useState<'plain' | 'json'>('plain');
   const [traceScrollRequest, setTraceScrollRequest] = useState<{
@@ -1481,15 +1475,13 @@ export function App() {
     return fullReport.steps.length;
   }, [sessionTraceModel]);
 
-  /** 切入主画布「全景轨迹」工作台（可选指定节点自动选中并滚入视口中央） */
-  const handleOpenTracePanorama = useCallback(
-    (nodeId?: string) => {
-      if (nodeId) {
-        setTraceSelectedNodeId(nodeId);
-        setTraceScrollRequest({ nodeId, nonce: Date.now() });
+  /** 切换顶栏主视图（对话 | 轨迹）：切到轨迹时原地保活聊天区并刷新最新原生条目与环境快照 */
+  const handleChangeMainView = useCallback(
+    (view: MainViewTab) => {
+      if (view === 'chat') {
+        setMainCanvasMode('chat');
+        return;
       }
-      // 简版抽屉自动退让隐藏，避免同屏出现双份轨迹
-      setRightPanel((cur) => (cur === 'trace' ? 'none' : cur));
       setMainCanvasMode('trace_panorama');
       void refreshEnvironmentSnapshot();
       if (api) {
@@ -1498,11 +1490,6 @@ export function App() {
     },
     [api, fetchEntriesIncremental, refreshEnvironmentSnapshot]
   );
-
-  /** 退出「全景轨迹」工作台返回聊天（原聊天区通过 hidden 保活，附件草稿与滚动位零丢失） */
-  const handleExitTracePanorama = useCallback(() => {
-    setMainCanvasMode('chat');
-  }, []);
 
   /** 从简版抽屉或全景工作台点击「定位到对话」：立即切回聊天并定位高亮（跨压缩归档节点弹温和提示） */
   const handleJumpToChatFromTrace = useCallback(
@@ -1651,35 +1638,19 @@ export function App() {
       <div className="flex-1 min-w-0 h-full flex flex-col bg-white">
         <TopHeader
           sessionTitle={activeSessionTitle}
+          activeView={mainCanvasMode === 'trace_panorama' ? 'trace' : 'chat'}
+          onChangeView={handleChangeMainView}
           isSidebarCollapsed={isSidebarCollapsed}
           isBrowserOpen={rightPanel === 'browser'}
           isTreeOpen={rightPanel === 'tree'}
-          isTraceOpen={rightPanel === 'trace' && mainCanvasMode === 'chat'}
-          isTracePanoramaOpen={mainCanvasMode === 'trace_panorama'}
           traceStepCount={liveTraceStepCount}
           isStreaming={Boolean(sessionState?.isStreaming)}
           hasMessages={hasConversation}
           hasUpdate={hasAnyUpdate}
           onToggleSidebar={() => setIsSidebarCollapsed((v) => !v)}
-          onExitTracePanorama={handleExitTracePanorama}
           onToggleBrowser={() =>
             setRightPanel((cur) => (cur === 'browser' ? 'none' : 'browser'))
           }
-          onToggleTrace={() => {
-            // 全景模式下点「轨迹」直接退出全景回对话；关闭状态点「轨迹」严格默认进入简版窄抽屉
-            if (mainCanvasMode === 'trace_panorama') {
-              setMainCanvasMode('chat');
-              return;
-            }
-            setRightPanel((cur) => {
-              const next = cur === 'trace' ? 'none' : 'trace';
-              if (next === 'trace') {
-                void refreshEnvironmentSnapshot();
-                if (api) void fetchEntriesIncremental();
-              }
-              return next;
-            });
-          }}
           onToggleTree={() => {
             setRightPanel((cur) => {
               const next = cur === 'tree' ? 'none' : 'tree';
@@ -1833,10 +1804,12 @@ export function App() {
             {!hasConversation && <div className="flex-[1.25] min-h-0" />}
           </main>
 
-          {/* 主画布宽屏「全量分层轨迹」全景工作台（与右侧 FilePreviewDrawer / BrowserDrawer / TreeDrawer 共存） */}
+          {/* 独立「轨迹」主画布工作台（默认简版、支持一键切全量，与右侧文件预览/浏览器/分支树共存） */}
           {mainCanvasMode === 'trace_panorama' && (
             <TracePanoramaView
               model={sessionTraceModel}
+              detailMode={traceDetailMode}
+              onDetailModeChange={setTraceDetailMode}
               scope={traceScope}
               onScopeChange={setTraceScope}
               selectedNodeId={traceSelectedNodeId}
@@ -1859,22 +1832,21 @@ export function App() {
           )}
 
           {/* 右侧抽屉左边界拖拽调宽把手 */}
-          {rightPanel !== 'none' &&
-            !(rightPanel === 'trace' && mainCanvasMode === 'trace_panorama') && (
-              <ResizeHandle
-                className="-ml-[4px] -mr-[4px]"
-                title="左右拖动调整右侧面板宽度（双击恢复默认）"
-                onDelta={handleResizeRightDrawer}
-                onDragStateChange={(dragging) => setActiveResizeZone(dragging ? 'right' : null)}
-                onReset={() =>
-                  setLayoutWidths((prev) =>
-                    isWideRightPanel
-                      ? { ...prev, wideDrawerWidth: DEFAULT_WIDE_DRAWER_WIDTH }
-                      : { ...prev, rightDrawerWidth: DEFAULT_RIGHT_DRAWER_WIDTH }
-                  )
-                }
-              />
-            )}
+          {rightPanel !== 'none' && (
+            <ResizeHandle
+              className="-ml-[4px] -mr-[4px]"
+              title="左右拖动调整右侧面板宽度（双击恢复默认）"
+              onDelta={handleResizeRightDrawer}
+              onDragStateChange={(dragging) => setActiveResizeZone(dragging ? 'right' : null)}
+              onReset={() =>
+                setLayoutWidths((prev) =>
+                  isWideRightPanel
+                    ? { ...prev, wideDrawerWidth: DEFAULT_WIDE_DRAWER_WIDTH }
+                    : { ...prev, rightDrawerWidth: DEFAULT_RIGHT_DRAWER_WIDTH }
+                )
+              }
+            />
+          )}
 
           {/* 右侧可随时开关的内置浏览器面板（保活驻留，切换其他面板不丢页面进度） */}
           <BrowserDrawer
@@ -1894,28 +1866,6 @@ export function App() {
             cwd={runtime.cwd}
             onClose={() => setRightPanel('none')}
             onOpenInBuiltInBrowser={handleOpenInBuiltInBrowser}
-          />
-
-          {/* 右侧按需展开的「执行轨迹摘要」简版窄抽屉（与全景共享统一单源模型与控制态） */}
-          <ExecutionTraceDrawer
-            isOpen={rightPanel === 'trace' && mainCanvasMode === 'chat'}
-            width={layoutWidths.rightDrawerWidth}
-            traceModel={sessionTraceModel}
-            scope={traceScope}
-            onScopeChange={setTraceScope}
-            filter={traceDrawerFilter}
-            onFilterChange={setTraceDrawerFilter}
-            sessionState={sessionState}
-            envSnapshot={envSnapshot}
-            onClose={() => setRightPanel('none')}
-            onRefresh={() => {
-              void refreshEnvironmentSnapshot();
-              if (api) void syncFullSessionFromPi();
-            }}
-            onOpenPanorama={handleOpenTracePanorama}
-            onJumpToStep={handleJumpToChatFromTrace}
-            onPreviewFile={handlePreviewFile}
-            onOpenExtensionsSettings={() => handleOpenSettings('extensions')}
           />
 
           {/* 右侧按需展开的原生树状会话分支抽屉 */}

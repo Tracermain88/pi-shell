@@ -17,24 +17,27 @@
  *      支持关键词搜索高亮与计数、一键复制完整原始 JSON，以及按需展开已折叠的 Base64 / 大文本字段。
  * ============================================================
  */
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { diffLines, type Change } from 'diff';
 import {
   AlertCircle,
   Archive,
   ArrowRight,
   Bookmark,
+  BookOpen,
   Brain,
   Check,
   ChevronDown,
   ChevronRight,
   Code2,
   Copy,
+  Cpu,
   Eye,
   FileCode2,
   FileDiff,
   FileText,
   GitBranch,
+  Globe,
   Image as ImageIcon,
   Layers,
   Loader2,
@@ -42,10 +45,12 @@ import {
   Maximize2,
   Scissors,
   Search,
+  Settings,
   Sparkles,
   Terminal,
   Wrench,
   X,
+  Zap,
 } from 'lucide-react';
 import type { PiToolDeclaration, PiUsage } from '../../types/pi';
 import type {
@@ -54,6 +59,7 @@ import type {
   TraceEventPlainDetail,
   TraceImageDescriptor,
   TraceJumpAnchor,
+  TraceLoadoutLayer,
   TraceNodeRecord,
   TraceSummaryPlainDetail,
   TraceSystemPlainDetail,
@@ -76,16 +82,22 @@ import {
 export interface TraceInspectorPanelProps {
   /** 当前选中的节点记录（无选中时渲染温和空态引导） */
   node: TraceNodeRecord | null;
+  /** 第 0 层开局装配信息（点击左侧第 0 行「开局装配」时直接在右侧优雅展开） */
+  loadout?: TraceLoadoutLayer;
+  /** 是否正选中「开局装配」节点（兼容尚无持久化 system 条目的空会话） */
+  isLoadoutSelected?: boolean;
   /** 当前激活页签：白话详情 / 原始 JSON（跨视图共享状态） */
   activeTab: 'plain' | 'json';
   /** 切换页签回调 */
   onTabChange: (tab: 'plain' | 'json') => void;
-  /** 选中另一个关联节点（如上下文裁剪编辑节点、目标节点） */
+  /** 选中另一个关联节点（如上下文裁剪编辑节点、热变更补丁） */
   onSelectNode?: (nodeId: string) => void;
   /** 点击「定位到对话」切回聊天并定位高亮 */
   onJumpToChat?: (anchor: TraceJumpAnchor) => void;
   /** 点击「预览文件」在右侧 FilePreviewDrawer 打开 */
   onPreviewFile?: (filePath: string) => void;
+  /** 打开设置中心的「扩展与习惯」页签 */
+  onOpenExtensionsSettings?: () => void;
 }
 
 const MAX_SYSTEM_DIFF_LINES = 1200;
@@ -487,8 +499,275 @@ const ToolDeclarationCard: React.FC<{ tool: PiToolDeclaration }> = ({ tool }) =>
 // 7 类节点的专属白话详情子视图
 // ============================================================
 
+/** 扁平清爽的开局装配总览区（身份 / 规矩 / 工具与 MCP / 技能点亮 / 中途热变更） */
+const LoadoutOverviewBlock: React.FC<{
+  loadout: TraceLoadoutLayer;
+  onSelectNode?: (nodeId: string) => void;
+  onPreviewFile?: (filePath: string) => void;
+  onOpenExtensionsSettings?: () => void;
+}> = ({ loadout, onSelectNode, onPreviewFile, onOpenExtensionsSettings }) => {
+  const hotPatches = loadout.patches.filter((p) => !p.isInitial);
+  const litSkillCount = loadout.skills.filter((s) => s.hitCount > 0).length;
+  const modelDisplay = loadout.identity.modelId || loadout.identity.modelName || '未选模型';
+  const thinkingDisplay = loadout.identity.thinkingLevel || 'off';
+
+  const sortedSkills = [...loadout.skills].sort((a, b) => {
+    if (a.hitCount > 0 && b.hitCount === 0) return -1;
+    if (a.hitCount === 0 && b.hitCount > 0) return 1;
+    return b.hitCount - a.hitCount || a.name.localeCompare(b.name);
+  });
+
+  const sortedMcps = [...loadout.mcpServers].sort((a, b) => {
+    if (a.hitCount !== b.hitCount) return b.hitCount - a.hitCount;
+    if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+
+  return (
+    <div className="divide-y divide-[#F1F2F4] border-b border-[#ECECEE] pb-1">
+      {/* 1. 身份与工作区 */}
+      <div className="pb-3 space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-zinc-800">
+            <Cpu className="w-3.5 h-3.5 text-zinc-400" />
+            身份与工作区
+          </span>
+          {onOpenExtensionsSettings && (
+            <button
+              type="button"
+              onClick={onOpenExtensionsSettings}
+              className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-zinc-800 cursor-pointer"
+            >
+              <Settings className="w-3 h-3" />
+              <span>管理配置</span>
+            </button>
+          )}
+        </div>
+        <div className="space-y-1 text-[12px]">
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-zinc-400 shrink-0">模型</span>
+            <span className="font-mono text-[11.5px] text-zinc-800 truncate">{modelDisplay}</span>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-zinc-400 shrink-0">思考强度</span>
+            <span className="text-zinc-700">
+              {thinkingDisplay}
+              {loadout.identity.provider ? (
+                <span className="text-zinc-400 ml-1">({loadout.identity.provider})</span>
+              ) : null}
+            </span>
+          </div>
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-zinc-400 shrink-0">工作目录</span>
+            <span
+              className="font-mono text-[11px] text-zinc-600 truncate"
+              title={loadout.identity.cwd || '未指定'}
+            >
+              {loadout.identity.cwd || '未指定'}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {/* 2. 遵守的规矩 */}
+      <div className="py-3 space-y-1.5">
+        <div className="flex items-center justify-between text-[11.5px]">
+          <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-800">
+            <FileText className="w-3.5 h-3.5 text-zinc-400" />
+            遵守的规矩 (AGENTS.md)
+          </span>
+          <span className="text-[11px] text-zinc-400">
+            {loadout.ruleFiles.length > 0 ? `${loadout.ruleFiles.length} 份` : '未配置'}
+          </span>
+        </div>
+        {loadout.ruleFiles.length === 0 ? (
+          <p className="text-[11.5px] text-zinc-400">未检测到全局或项目规矩文件。</p>
+        ) : (
+          <div className="space-y-1">
+            {loadout.ruleFiles.map((rule) => (
+              <div
+                key={rule.filePath}
+                className="flex items-center justify-between gap-2 text-[11.5px]"
+              >
+                <button
+                  type="button"
+                  data-file-path={rule.filePath}
+                  onClick={() => onPreviewFile?.(rule.filePath)}
+                  title={`点击预览规则文件\n${rule.filePath}`}
+                  className="inline-flex items-center gap-1.5 min-w-0 text-left text-zinc-700 hover:text-zinc-950 cursor-pointer"
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                      rule.hitCount > 0
+                        ? 'bg-emerald-500'
+                        : rule.inSystemPrompt
+                          ? 'bg-amber-400'
+                          : 'bg-zinc-300'
+                    }`}
+                  />
+                  <span className="font-mono text-[11px] truncate">{rule.label}</span>
+                </button>
+                <span className="text-[10.5px] text-zinc-400 shrink-0">
+                  {rule.scope === 'global' ? '全局' : '项目'}
+                  {rule.inSystemPrompt ? ' · 开局已装' : ''}
+                  {rule.hitCount > 0 ? ` · ×${rule.hitCount}` : ''}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* 3. 随身工具箱与 MCP */}
+      <div className="py-3 space-y-1.5">
+        <div className="flex items-center justify-between text-[11.5px]">
+          <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-800">
+            <Wrench className="w-3.5 h-3.5 text-zinc-400" />
+            工具箱与 MCP
+          </span>
+          <span className="text-[11px] text-zinc-400">
+            内置 {loadout.toolGroups.builtin.length}
+            {loadout.toolGroups.mcp.length > 0 ? ` · MCP ${loadout.toolGroups.mcp.length}` : ''}
+            {loadout.toolGroups.extension.length > 0
+              ? ` · 扩展 ${loadout.toolGroups.extension.length}`
+              : ''}
+          </span>
+        </div>
+        {sortedMcps.length === 0 ? (
+          <p className="text-[11.5px] text-zinc-400">
+            已装备 {loadout.toolGroups.builtin.length} 个 Pi 内置基础工具，未挂载外部 MCP。
+          </p>
+        ) : (
+          <div className="space-y-1">
+            {sortedMcps.map((mcp) => (
+              <div
+                key={mcp.name}
+                className="flex items-center justify-between gap-2 text-[11.5px]"
+                title={mcp.description || mcp.exposureLabel}
+              >
+                <span className="inline-flex items-center gap-1.5 min-w-0">
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                      !mcp.enabled
+                        ? 'bg-zinc-300'
+                        : mcp.hitCount > 0
+                          ? 'bg-emerald-500'
+                          : 'bg-cyan-500'
+                    }`}
+                  />
+                  <Globe className="w-3 h-3 text-zinc-400 shrink-0" />
+                  <span
+                    className={`truncate ${
+                      mcp.enabled ? 'text-zinc-800 font-medium' : 'text-zinc-400 line-through'
+                    }`}
+                  >
+                    {mcp.name}
+                  </span>
+                </span>
+                <span className="text-[10.5px] text-zinc-400 shrink-0">
+                  {!mcp.enabled
+                    ? '已停用'
+                    : mcp.exposure === 'deferred'
+                      ? '按需检索'
+                      : mcp.exposure === 'direct'
+                        ? '直连可用'
+                        : mcp.exposure === 'codemode'
+                          ? '脚本调用'
+                          : '隐藏'}
+                  {mcp.hitCount > 0 ? ` · ×${mcp.hitCount}` : ''}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* 4. 技能包（点亮 vs 待命） */}
+      <div className="py-3 space-y-1.5">
+        <div className="flex items-center justify-between text-[11.5px]">
+          <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-800">
+            <BookOpen className="w-3.5 h-3.5 text-zinc-400" />
+            技能包 (Skills)
+          </span>
+          <span className="text-[11px] text-zinc-400">
+            已点亮 {litSkillCount} / 共 {loadout.skills.length}
+          </span>
+        </div>
+        {sortedSkills.length === 0 ? (
+          <p className="text-[11.5px] text-zinc-400">暂未发现已安装的 Skills 指南包。</p>
+        ) : (
+          <div className="flex flex-wrap gap-1.5">
+            {sortedSkills.map((sk) => {
+              const isLit = sk.hitCount > 0;
+              return (
+                <button
+                  key={sk.filePath || sk.name}
+                  type="button"
+                  data-file-path={sk.filePath || undefined}
+                  onClick={() => sk.filePath && onPreviewFile?.(sk.filePath)}
+                  title={`${sk.name}${sk.description ? `\n${sk.description}` : ''}\n点击预览 SKILL.md`}
+                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] border transition-colors cursor-pointer ${
+                    isLit
+                      ? 'bg-emerald-50/70 border-emerald-200/80 text-emerald-800 font-medium'
+                      : 'bg-[#FAFAFB] border-[#ECECEE] text-zinc-500 hover:text-zinc-800 hover:border-zinc-300'
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                      isLit ? 'bg-emerald-500' : 'bg-zinc-300'
+                    }`}
+                  />
+                  <span className="truncate max-w-[160px]">{sk.name}</span>
+                  {isLit && <span className="font-mono text-[10px]">×{sk.hitCount}</span>}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* 5. 中途热变更直达 */}
+      {hotPatches.length > 0 && (
+        <div className="py-3 space-y-1.5">
+          <div className="flex items-center justify-between text-[11.5px]">
+            <span className="inline-flex items-center gap-1.5 font-semibold text-zinc-800">
+              <Zap className="w-3.5 h-3.5 text-violet-500" />
+              本场中途热变更 ({hotPatches.length})
+            </span>
+            <span className="text-[10.5px] text-zinc-400">点击查看分段 Diff</span>
+          </div>
+          <div className="space-y-1">
+            {hotPatches.map((patch, idx) => (
+              <button
+                key={patch.id}
+                type="button"
+                onClick={() => onSelectNode?.(patch.id)}
+                className="w-full px-2.5 py-1.5 rounded-md bg-[#FAFAFB] hover:bg-[#F4F4F5] flex items-center justify-between gap-2 text-left text-[11.5px] text-zinc-700 cursor-pointer transition-colors"
+              >
+                <span className="truncate">
+                  <span className="font-mono text-[10.5px] text-violet-600 mr-1.5">#{idx + 1}</span>
+                  {patch.summary}
+                </span>
+                <span className="text-[10.5px] font-mono text-zinc-400 shrink-0">
+                  {formatTraceClock(patch.timestamp)}
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
 /** 1. System / 开局装备 / 中途热变更视图 */
-const SystemPlainView: React.FC<{ detail: TraceSystemPlainDetail }> = ({ detail }) => {
+const SystemPlainView: React.FC<{
+  detail: TraceSystemPlainDetail;
+  loadout?: TraceLoadoutLayer;
+  onSelectNode?: (nodeId: string) => void;
+  onPreviewFile?: (filePath: string) => void;
+  onOpenExtensionsSettings?: () => void;
+}> = ({ detail, loadout, onSelectNode, onPreviewFile, onOpenExtensionsSettings }) => {
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({});
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -502,20 +781,32 @@ const SystemPlainView: React.FC<{ detail: TraceSystemPlainDetail }> = ({ detail 
 
   return (
     <div className="space-y-4">
-      {/* 顶栏白话说明卡 */}
-      <div className="rounded-xl border border-[#ECECEE] bg-[#F8F9FA]/80 p-3 space-y-1">
-        <div className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-500">
-          <Sparkles className="w-3.5 h-3.5 text-violet-500" />
-          <span>
-            {detail.fromCompactionCheckpoint
-              ? '上下文压缩检查点 · 完整系统提示词快照'
-              : detail.isInitial
-                ? '开局系统提示词与初始工具装备'
-                : '运行中途环境热更新补丁'}
-          </span>
+      {/* 开局系统节点上方直接融入扁平开局装配总览 */}
+      {detail.isInitial && loadout && (
+        <LoadoutOverviewBlock
+          loadout={loadout}
+          onSelectNode={onSelectNode}
+          onPreviewFile={onPreviewFile}
+          onOpenExtensionsSettings={onOpenExtensionsSettings}
+        />
+      )}
+
+      {/* 顶栏白话说明（仅非初始热补丁或压缩检查点时展示，初始节点已由装配总览说明） */}
+      {(!detail.isInitial || !loadout) && (
+        <div className="rounded-lg border border-[#ECECEE] bg-[#FAFAFB] p-3 space-y-1">
+          <div className="flex items-center gap-1.5 text-[11px] font-medium text-zinc-500">
+            <Sparkles className="w-3.5 h-3.5 text-violet-500" />
+            <span>
+              {detail.fromCompactionCheckpoint
+                ? '上下文压缩检查点 · 完整系统提示词快照'
+                : detail.isInitial
+                  ? '开局系统提示词与初始工具装备'
+                  : '运行中途环境热更新补丁'}
+            </span>
+          </div>
+          <p className="text-[12.5px] text-zinc-800 leading-relaxed">{detail.summary}</p>
         </div>
-        <p className="text-[12.5px] text-zinc-800 leading-relaxed">{detail.summary}</p>
-      </div>
+      )}
 
       {/* 工具增删区 */}
       {(detail.toolsAdded.length > 0 || detail.toolsRemoved.length > 0) && (
@@ -1506,23 +1797,61 @@ const EventPlainView: React.FC<{
 
 export const TraceInspectorPanel: React.FC<TraceInspectorPanelProps> = ({
   node,
+  loadout,
+  isLoadoutSelected = false,
   activeTab,
   onTabChange,
   onSelectNode,
   onJumpToChat,
   onPreviewFile,
+  onOpenExtensionsSettings,
 }) => {
   const [copiedHeader, setCopiedHeader] = useState(false);
   const [copiedJson, setCopiedJson] = useState(false);
   const [jsonSearch, setJsonSearch] = useState('');
   const [expandedJsonPaths, setExpandedJsonPaths] = useState<Set<string>>(() => new Set());
   const [lightboxImage, setLightboxImage] = useState<TraceImageDescriptor | null>(null);
+  const bodyScrollRef = useRef<HTMLDivElement>(null);
 
-  // 切换选中节点时重置 JSON 局部展开与搜索态，防串状态
+  // 空会话选中第 0 行「开局装配」时，构造轻量合成节点以统一支持「白话详情 | 原始 JSON」双页签
+  const effectiveNode: TraceNodeRecord | null = useMemo(() => {
+    if (node) return node;
+    if (!isLoadoutSelected || !loadout) return null;
+    return {
+      id: '__loadout__',
+      kind: 'system',
+      category: 'system',
+      title: '开局装配与环境快照',
+      subtitle: loadout.identity.cwd || undefined,
+      badge: '开局装配',
+      status: 'info',
+      compactionRegion: 'active',
+      plainDetail: {
+        kind: 'system',
+        isInitial: true,
+        fromCompactionCheckpoint: false,
+        summary: '首条消息发送后将自动记录完整分段系统提示词与工具声明。',
+        sections: loadout.sections,
+        sectionDiffs: [],
+        toolsAdded: loadout.activeTools.map((t) => ({
+          name: t.name,
+          description: t.description,
+          parameters: t.parameters,
+        })),
+        toolsRemoved: [],
+      },
+      rawJsonPayload: loadout,
+    };
+  }, [node, isLoadoutSelected, loadout]);
+
+  // 切换选中节点时重置 JSON 局部展开、搜索态与详情滚动位置，防串状态
   useEffect(() => {
     setExpandedJsonPaths(new Set());
     setJsonSearch('');
-  }, [node?.id]);
+    if (bodyScrollRef.current) {
+      bodyScrollRef.current.scrollTop = 0;
+    }
+  }, [effectiveNode?.id]);
 
   // 图片灯箱打开时按 Esc 优先关闭灯箱，避免误退出全景
   useEffect(() => {
@@ -1539,11 +1868,11 @@ export const TraceInspectorPanel: React.FC<TraceInspectorPanelProps> = ({
 
   // JSON 安全脱敏预览（自动折叠 Base64 大图与 >16KB 大文本，0 卡顿）
   const sanitizedJson = useMemo(() => {
-    if (!node || activeTab !== 'json') return null;
-    return sanitizeLargeJsonForPreview(node.rawJsonPayload, {
+    if (!effectiveNode || activeTab !== 'json') return null;
+    return sanitizeLargeJsonForPreview(effectiveNode.rawJsonPayload, {
       expandedPaths: expandedJsonPaths,
     });
-  }, [node, activeTab, expandedJsonPaths]);
+  }, [effectiveNode, activeTab, expandedJsonPaths]);
 
   const jsonMatchCount = useMemo(
     () => (sanitizedJson ? countOccurrences(sanitizedJson.jsonText, jsonSearch) : 0),
@@ -1561,16 +1890,16 @@ export const TraceInspectorPanel: React.FC<TraceInspectorPanelProps> = ({
 
   /** 一键复制当前页签对应的核心内容 */
   const handleCopyCurrent = async () => {
-    if (!node) return;
+    if (!effectiveNode) return;
     let payloadText = '';
     if (activeTab === 'json') {
       try {
-        payloadText = JSON.stringify(node.rawJsonPayload, null, 2);
+        payloadText = JSON.stringify(effectiveNode.rawJsonPayload, null, 2);
       } catch {
-        payloadText = String(node.rawJsonPayload);
+        payloadText = String(effectiveNode.rawJsonPayload);
       }
     } else {
-      const d = node.plainDetail;
+      const d = effectiveNode.plainDetail;
       if (d.kind === 'thinking') payloadText = d.thinkingText;
       else if (d.kind === 'user') payloadText = d.text;
       else if (d.kind === 'assistant') payloadText = d.text;
@@ -1580,7 +1909,8 @@ export const TraceInspectorPanel: React.FC<TraceInspectorPanelProps> = ({
       } else if (d.kind === 'system') {
         payloadText =
           d.forcedPromptContent ||
-          d.sections.map((s) => `## ${s.title} (${s.key})\n${s.cleanContent}`).join('\n\n');
+          d.sections.map((s) => `## ${s.title} (${s.key})\n${s.cleanContent}`).join('\n\n') ||
+          JSON.stringify(loadout, null, 2);
       } else {
         payloadText = `${d.triggerReason}\n${d.contextImpact}\n${d.tokenImpact}`;
       }
@@ -1594,12 +1924,12 @@ export const TraceInspectorPanel: React.FC<TraceInspectorPanelProps> = ({
   };
 
   const handleCopyFullRawJson = async () => {
-    if (!node) return;
+    if (!effectiveNode) return;
     let full = '';
     try {
-      full = JSON.stringify(node.rawJsonPayload, null, 2);
+      full = JSON.stringify(effectiveNode.rawJsonPayload, null, 2);
     } catch {
-      full = String(node.rawJsonPayload);
+      full = String(effectiveNode.rawJsonPayload);
     }
     const ok = await copyPlainText(full);
     if (ok) {
@@ -1608,15 +1938,15 @@ export const TraceInspectorPanel: React.FC<TraceInspectorPanelProps> = ({
     }
   };
 
-  if (!node) {
+  if (!effectiveNode) {
     return (
       <aside className="h-full bg-white flex flex-col items-center justify-center p-8 text-center select-none">
-        <div className="w-10 h-10 rounded-full bg-[#F8F9FA] border border-[#ECECEE] flex items-center justify-center text-zinc-400 mb-3">
+        <div className="w-9 h-9 rounded-full bg-[#FAFAFB] border border-[#ECECEE] flex items-center justify-center text-zinc-400 mb-2.5">
           <Code2 className="w-4 h-4" />
         </div>
-        <p className="text-[13px] font-medium text-zinc-700">点击左侧任意节点查看详情</p>
+        <p className="text-[13px] font-medium text-zinc-700">选择左侧任意步骤查看详情</p>
         <p className="mt-1 text-[12px] text-zinc-400 max-w-[260px] leading-relaxed">
-          支持查看大白话解读、代码红绿 Diff、内联截图、Token 账单以及 100% 原始 JSON 数据。
+          支持白话解读、代码 Diff、内联截图、Token 账单与完整原始 JSON。
         </p>
       </aside>
     );
@@ -1624,73 +1954,74 @@ export const TraceInspectorPanel: React.FC<TraceInspectorPanelProps> = ({
 
   return (
     <aside className="@container h-full bg-white flex flex-col min-w-0 overflow-hidden">
-      {/* ==================== 1. 顶部固定栏 ==================== */}
-      <div className="px-4 py-3 border-b border-[#ECECEE] bg-white space-y-2.5 shrink-0">
-        {/* 第一行：类型微色标 + 标题 + 快捷动作 */}
+      {/* ==================== 1. 扁平固定顶栏 + 下划线双页签 ==================== */}
+      <div className="px-4 pt-2.5 border-b border-[#ECECEE] bg-white shrink-0">
+        {/* 第一行：类型标 + 标题 + 轻巧幽灵动作 */}
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0 flex-1 space-y-0.5">
             <div className="flex items-center gap-1.5 min-w-0">
               <span
                 className={`px-1.5 py-[1px] rounded text-[10.5px] font-medium shrink-0 ${getTraceCategoryBadgeClass(
-                  node.category,
-                  node.status
+                  effectiveNode.category,
+                  effectiveNode.status
                 )}`}
               >
-                {node.badge}
+                {effectiveNode.badge}
               </span>
               <h3
                 className="text-[13px] font-semibold text-zinc-900 truncate"
-                title={node.title}
+                title={effectiveNode.title}
               >
-                {node.title}
+                {effectiveNode.title}
               </h3>
             </div>
-            {(node.subtitle || node.timestamp || node.turnNo) && (
+            {(effectiveNode.subtitle || effectiveNode.timestamp || effectiveNode.turnNo) && (
               <div className="flex items-center gap-2 text-[11px] text-zinc-400 min-w-0">
-                {typeof node.turnNo === 'number' && (
-                  <span className="shrink-0">第 {node.turnNo} 轮</span>
+                {typeof effectiveNode.turnNo === 'number' && (
+                  <span className="shrink-0">第 {effectiveNode.turnNo} 轮</span>
                 )}
-                {node.timestamp && (
-                  <span className="font-mono shrink-0">{formatTraceClock(node.timestamp)}</span>
+                {effectiveNode.timestamp && (
+                  <span className="font-mono shrink-0">
+                    {formatTraceClock(effectiveNode.timestamp)}
+                  </span>
                 )}
-                {node.subtitle && (
-                  <span className="truncate font-mono text-[10.5px]" title={node.subtitle}>
-                    {node.subtitle}
+                {effectiveNode.subtitle && (
+                  <span className="truncate font-mono text-[10.5px]" title={effectiveNode.subtitle}>
+                    {effectiveNode.subtitle}
                   </span>
                 )}
               </div>
             )}
           </div>
 
-          {/* 右侧快捷动作组 */}
           <div className="flex items-center gap-1 shrink-0">
-            {node.jumpAnchor && onJumpToChat && (
+            {effectiveNode.jumpAnchor && onJumpToChat && (
               <button
                 type="button"
-                onClick={() => onJumpToChat(node.jumpAnchor!)}
-                className="inline-flex items-center gap-1 h-7 px-2 rounded-lg border border-[#ECECEE] bg-white hover:bg-[#F8F9FA] text-[11px] text-zinc-700 hover:text-zinc-950 transition-colors cursor-pointer"
+                onClick={() => onJumpToChat(effectiveNode.jumpAnchor!)}
+                className="inline-flex items-center gap-1 h-6 px-2 rounded text-[11px] text-zinc-500 hover:text-zinc-900 hover:bg-[#F4F4F5] transition-colors cursor-pointer"
                 title="切回对话并滚动高亮此节点所在位置"
               >
                 <MessageSquare className="w-3 h-3" />
-                <span className="hidden @[430px]:inline">定位到对话</span>
+                <span className="hidden @[410px]:inline">定位到对话</span>
               </button>
             )}
-            {node.filePath && onPreviewFile && (
+            {effectiveNode.filePath && onPreviewFile && (
               <button
                 type="button"
-                data-file-path={node.filePath}
-                onClick={() => onPreviewFile(node.filePath!)}
-                className="inline-flex items-center gap-1 h-7 px-2 rounded-lg border border-[#ECECEE] bg-white hover:bg-[#F8F9FA] text-[11px] text-zinc-700 hover:text-zinc-950 transition-colors cursor-pointer"
-                title={`在右侧预览 ${node.filePath}`}
+                data-file-path={effectiveNode.filePath}
+                onClick={() => onPreviewFile(effectiveNode.filePath!)}
+                className="inline-flex items-center gap-1 h-6 px-2 rounded text-[11px] text-zinc-500 hover:text-zinc-900 hover:bg-[#F4F4F5] transition-colors cursor-pointer"
+                title={`在右侧预览 ${effectiveNode.filePath}`}
               >
                 <Eye className="w-3 h-3" />
-                <span className="hidden @[430px]:inline">预览文件</span>
+                <span className="hidden @[410px]:inline">预览文件</span>
               </button>
             )}
             <button
               type="button"
               onClick={() => void handleCopyCurrent()}
-              className="inline-flex items-center gap-1 h-7 px-2 rounded-lg border border-[#ECECEE] bg-white hover:bg-[#F8F9FA] text-[11px] text-zinc-600 hover:text-zinc-950 transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1 h-6 px-2 rounded text-[11px] text-zinc-500 hover:text-zinc-900 hover:bg-[#F4F4F5] transition-colors cursor-pointer"
               title={activeTab === 'json' ? '复制完整原始 JSON' : '复制本节点主要内容'}
             >
               {copiedHeader ? (
@@ -1708,16 +2039,56 @@ export const TraceInspectorPanel: React.FC<TraceInspectorPanelProps> = ({
           </div>
         </div>
 
-        {/* 第二行：双 Tab 切换 [白话详情] | [原始数据 (JSON)] */}
-        <div className="flex items-center justify-between gap-2">
-          <div className="inline-flex items-center p-0.5 rounded-lg bg-[#F1F2F4] text-[11.5px]">
+        {/* 可选上下文状态微提示（纯文字轻标，无厚重胶囊） */}
+        {(effectiveNode.compactionRegion === 'archived_before_compaction' ||
+          effectiveNode.label ||
+          effectiveNode.contextEdit ||
+          effectiveNode.branchFork) && (
+          <div className="mt-1.5 flex items-center gap-2.5 flex-wrap text-[10.5px]">
+            {effectiveNode.compactionRegion === 'archived_before_compaction' && (
+              <span className="inline-flex items-center gap-1 text-amber-700">
+                <Archive className="w-3 h-3" />
+                压缩前归档
+              </span>
+            )}
+            {effectiveNode.label && (
+              <span className="inline-flex items-center gap-1 text-amber-700">
+                <Bookmark className="w-3 h-3" />
+                {effectiveNode.label}
+              </span>
+            )}
+            {effectiveNode.contextEdit && (
+              <button
+                type="button"
+                onClick={() =>
+                  effectiveNode.contextEdit?.editNodeId &&
+                  onSelectNode?.(effectiveNode.contextEdit.editNodeId)
+                }
+                className="inline-flex items-center gap-1 text-zinc-500 hover:text-zinc-900 cursor-pointer"
+              >
+                <Scissors className="w-3 h-3" />
+                {effectiveNode.contextEdit.mode === 'omitted' ? '已从上下文剔除' : '上下文已替换'}
+              </button>
+            )}
+            {effectiveNode.branchFork && (
+              <span className="inline-flex items-center gap-1 text-teal-700">
+                <GitBranch className="w-3 h-3" />
+                含 {effectiveNode.branchFork.branchCount} 条分支
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* 第二行：极简下划线双页签（零盒装套娃） */}
+        <div className="mt-2 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-4 text-[12px]">
             <button
               type="button"
               onClick={() => onTabChange('plain')}
-              className={`px-3 py-1 rounded-md transition-colors cursor-pointer ${
+              className={`pb-2 border-b-2 transition-colors cursor-pointer ${
                 activeTab === 'plain'
-                  ? 'bg-white text-zinc-900 font-medium shadow-2xs'
-                  : 'text-zinc-500 hover:text-zinc-800'
+                  ? 'border-zinc-900 text-zinc-900 font-medium'
+                  : 'border-transparent text-zinc-400 hover:text-zinc-700'
               }`}
             >
               白话详情
@@ -1725,96 +2096,63 @@ export const TraceInspectorPanel: React.FC<TraceInspectorPanelProps> = ({
             <button
               type="button"
               onClick={() => onTabChange('json')}
-              className={`px-3 py-1 rounded-md transition-colors cursor-pointer ${
+              className={`pb-2 border-b-2 transition-colors cursor-pointer ${
                 activeTab === 'json'
-                  ? 'bg-white text-zinc-900 font-medium shadow-2xs'
-                  : 'text-zinc-500 hover:text-zinc-800'
+                  ? 'border-zinc-900 text-zinc-900 font-medium'
+                  : 'border-transparent text-zinc-400 hover:text-zinc-700'
               }`}
             >
               原始数据 (JSON)
             </button>
           </div>
 
-          {node.entryId && (
-            <span className="text-[10.5px] font-mono text-zinc-400 truncate">
-              id: {node.entryId}
+          {effectiveNode.entryId && (
+            <span className="pb-2 text-[10.5px] font-mono text-zinc-400 truncate">
+              id: {effectiveNode.entryId}
             </span>
           )}
         </div>
-
-        {/* 可选上下文状态微提示条（归档 / 书签 / 上下文裁剪 / 分叉） */}
-        {(node.compactionRegion === 'archived_before_compaction' ||
-          node.label ||
-          node.contextEdit ||
-          node.branchFork) && (
-          <div className="flex items-center gap-1.5 flex-wrap text-[10.5px]">
-            {node.compactionRegion === 'archived_before_compaction' && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200/70 text-amber-800">
-                <Archive className="w-2.5 h-2.5" />
-                压缩前已归档历史
-              </span>
-            )}
-            {node.label && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200/70 text-amber-800">
-                <Bookmark className="w-2.5 h-2.5" />
-                书签：{node.label}
-              </span>
-            )}
-            {node.contextEdit && (
-              <button
-                type="button"
-                onClick={() =>
-                  node.contextEdit?.editNodeId && onSelectNode?.(node.contextEdit.editNodeId)
-                }
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-zinc-100 hover:bg-zinc-200/80 text-zinc-600 cursor-pointer"
-              >
-                <Scissors className="w-2.5 h-2.5" />
-                {node.contextEdit.mode === 'omitted'
-                  ? '已被 context_edit 从后续上下文剔除'
-                  : '已被 context_edit 替换内容'}
-              </button>
-            )}
-            {node.branchFork && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-teal-50 border border-teal-200/70 text-teal-800">
-                <GitBranch className="w-2.5 h-2.5" />
-                此处有 {node.branchFork.branchCount} 条分支
-              </span>
-            )}
-          </div>
-        )}
       </div>
 
       {/* ==================== 2. 主体内容滚动区 ==================== */}
-      <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3.5">
+      <div ref={bodyScrollRef} className="flex-1 min-h-0 overflow-y-auto px-4 py-3.5">
         {activeTab === 'plain' ? (
           <>
-            {node.plainDetail.kind === 'system' && <SystemPlainView detail={node.plainDetail} />}
-            {node.plainDetail.kind === 'user' && (
+            {effectiveNode.plainDetail.kind === 'system' && (
+              <SystemPlainView
+                detail={effectiveNode.plainDetail}
+                loadout={loadout}
+                onSelectNode={onSelectNode}
+                onPreviewFile={onPreviewFile}
+                onOpenExtensionsSettings={onOpenExtensionsSettings}
+              />
+            )}
+            {effectiveNode.plainDetail.kind === 'user' && (
               <UserPlainView
-                detail={node.plainDetail}
+                detail={effectiveNode.plainDetail}
                 onPreviewFile={onPreviewFile}
                 onZoomImage={setLightboxImage}
               />
             )}
-            {node.plainDetail.kind === 'thinking' && (
-              <ThinkingPlainView detail={node.plainDetail} />
+            {effectiveNode.plainDetail.kind === 'thinking' && (
+              <ThinkingPlainView detail={effectiveNode.plainDetail} />
             )}
-            {node.plainDetail.kind === 'tool' && (
+            {effectiveNode.plainDetail.kind === 'tool' && (
               <ToolPlainView
-                detail={node.plainDetail}
+                detail={effectiveNode.plainDetail}
                 onPreviewFile={onPreviewFile}
                 onZoomImage={setLightboxImage}
               />
             )}
-            {node.plainDetail.kind === 'assistant' && (
-              <AssistantPlainView detail={node.plainDetail} />
+            {effectiveNode.plainDetail.kind === 'assistant' && (
+              <AssistantPlainView detail={effectiveNode.plainDetail} />
             )}
-            {node.plainDetail.kind === 'summary' && (
-              <SummaryPlainView detail={node.plainDetail} onPreviewFile={onPreviewFile} />
+            {effectiveNode.plainDetail.kind === 'summary' && (
+              <SummaryPlainView detail={effectiveNode.plainDetail} onPreviewFile={onPreviewFile} />
             )}
-            {node.plainDetail.kind === 'event' && (
+            {effectiveNode.plainDetail.kind === 'event' && (
               <EventPlainView
-                detail={node.plainDetail}
+                detail={effectiveNode.plainDetail}
                 onSelectNode={onSelectNode}
                 onZoomImage={setLightboxImage}
               />

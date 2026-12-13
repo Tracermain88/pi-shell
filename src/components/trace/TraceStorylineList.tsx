@@ -1,13 +1,12 @@
 /**
  * ============================================================
- * 【模块说明】第 2 层：按轮次故事线 + 压缩归档夹 + 里程碑横幅（src/components/trace/TraceStorylineList.tsx）
- * 【核心职责】
- *   1. 顶部紧凑控制栏：关键词搜索框 + 4 个白话筛选胶囊（全部 / 只看动手 / 只看改文件 / 只看报错）
- *      + 本轮/全会话切换 + 一键全展/全折 + 底层状态微开关（默认关闭）；
- *   2. 压缩归档夹：将压缩点前的早期历史（archivedStoryStream）收拢于默认折叠的归档箱中，
- *      平时保持当前活跃上下文清爽，随时可展开或搜索/点击自动展开回看；
- *   3. 轮次故事卡片（TraceTurnCard）：「你问」头部 + 左侧 1px 引导线串联「AI 想 / AI 做（含 nestedCalls 缩进子树与重复项展开）/ AI 答」；
- *   4. 原位穿插纤薄中轴里程碑横幅（compaction / branch_summary / bash_execution / model_thinking_change / usage / system_patch / custom_message / retry / extension_error）。
+ * 【模块说明】扁平化轨迹故事线账本（src/components/trace/TraceStorylineList.tsx）
+ * 【布局美学】
+ *   参照 DeepSeek Harness (dsh) + Linear + Antigravity 2.0 极简平铺设计：
+ *   - 彻底去除嵌套圆角卡片与彩色药丸堆叠，采用纯白画布 + 1px 细分割线 + 左侧 2px 深色选中指示条；
+ *   - 顶部仅保留 34px 极简搜索/筛选发丝条；
+ *   - 第 0 行「开局装配」单行收口，点击即可在右侧检查器完整查看规矩、工具、技能与系统提示词；
+ *   - 支持「简版」（默认：聚焦每轮核心动手、改文件、答复与压缩/报错，3 秒看懂）与「全量」（100% 展开 Pi 全部 11 类原生条目、思考、子调用树与全部里程碑）。
  * ============================================================
  */
 import React, { useEffect, useMemo, useRef, useState } from 'react';
@@ -19,12 +18,10 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
-  ChevronsDownUp,
-  ChevronsUpDown,
   CornerDownRight,
+  Cpu,
   Database,
   EyeOff,
-  FilePenLine,
   GitBranch,
   Image as ImageIcon,
   Loader2,
@@ -35,9 +32,6 @@ import {
   RefreshCw,
   Scissors,
   Search,
-  SlidersHorizontal,
-  Sparkles,
-  Terminal,
   Wrench,
   X,
   Zap,
@@ -55,32 +49,46 @@ import {
   formatTokenCount,
   formatTraceClock,
   formatTraceDuration,
-  getTraceCategoryBadgeClass,
+  shortPathBase,
   TIME_CATEGORY_STYLE,
 } from './traceUiUtils';
 
 export type StorylineQuickFilter = 'all' | 'tools' | 'files' | 'errors';
+export type TraceDetailMode = 'simple' | 'full';
+
+/** 空会话尚无系统消息条目时用于选中「开局装配」的合成节点 ID */
+export const LOADOUT_VIRTUAL_NODE_ID = '__loadout__';
 
 export interface TraceStorylineListProps {
   /** 统一 4 层轨迹模型 */
   model: SessionTraceModel;
-  /** 视角范围：本轮 / 全会话（与简版抽屉共享） */
+  /** 详情模式：简版（默认）/ 全量 */
+  detailMode: TraceDetailMode;
+  /** 当定位目标在简版下被隐藏时，自动切到全量确保必达 */
+  onDetailModeChange: (mode: TraceDetailMode) => void;
+  /** 视角范围：全会话 / 本轮 */
   scope: 'current_turn' | 'full_session';
-  /** 切换本轮 / 全会话 */
+  /** 切换全会话 / 本轮 */
   onScopeChange: (scope: 'current_turn' | 'full_session') => void;
   /** 当前右侧检查器选中的节点 ID */
   selectedNodeId: string | null;
-  /** 点击任意节点在右侧第 3 层检查器展示详情 */
+  /** 点击任意行在右侧检查器展示详情 */
   onSelectNode: (nodeId: string) => void;
-  /** 第 1 层耗时图例触发的耗时类目筛选（null 表示不限） */
+  /** 顶部耗时条图例触发的耗时类目筛选（null 表示不限） */
   activeTimeCategory: TraceTimeCategory | null;
-  /** 清除第 1 层耗时类目筛选 */
+  /** 清除耗时类目筛选 */
   onClearTimeCategory: () => void;
-  /** 外部请求平滑滚动定位到指定节点（来自耗时条点击、热变更点击或简版抽屉详情直达） */
+  /** 由顶栏控制的轮次折叠映射表 */
+  collapsedTurns: Record<string, boolean>;
+  /** 切换单个轮次的折叠状态 */
+  onToggleTurnCollapse: (turnId: string) => void;
+  /** 确保某轮次处于展开状态（供跳转定位时使用） */
+  onEnsureTurnExpanded: (turnId: string) => void;
+  /** 外部请求平滑滚动定位到指定节点 */
   scrollToNodeRequest?: { nodeId: string; nonce: number } | null;
-  /** 点击轮次头部「定位到对话」切回聊天流并高亮 */
+  /** 点击轮次头部快捷按钮跳回对话 */
   onJumpToChat?: (anchor: TraceJumpAnchor) => void;
-  /** 点击分叉徽章可打开原生分支树抽屉 */
+  /** 点击分叉徽章打开原生分支树抽屉 */
   onOpenTreeDrawer?: () => void;
 }
 
@@ -92,6 +100,33 @@ function isFileModifyItem(item: TraceTimelineItem): boolean {
     return true;
   }
   return false;
+}
+
+/** 简版模式下是否展示该轮内节点（聚焦动手、答复与异常，隐藏中间思考与补丁噪音） */
+function isVisibleInDetailMode(item: TraceTimelineItem, detailMode: TraceDetailMode): boolean {
+  if (detailMode === 'full') return true;
+  if (item.status === 'error') return true;
+  return (
+    item.kind === 'tool' ||
+    item.kind === 'bash_execution' ||
+    item.kind === 'assistant' ||
+    item.kind === 'retry' ||
+    item.kind === 'extension_error'
+  );
+}
+
+/** 简版模式下是否展示该里程碑（仅保留上下文瘦身、分支摘要、报错与重试） */
+function isMilestoneVisibleInDetailMode(
+  m: TraceMilestoneBanner,
+  detailMode: TraceDetailMode
+): boolean {
+  if (detailMode === 'full') return true;
+  return (
+    m.kind === 'compaction' ||
+    m.kind === 'branch_summary' ||
+    m.kind === 'extension_error' ||
+    m.kind === 'retry'
+  );
 }
 
 /** 判断某条时间线项是否命中搜索关键词 */
@@ -121,14 +156,16 @@ function itemMatchesQuery(item: TraceTimelineItem, q: string): boolean {
   return false;
 }
 
-/** 判断某条时间线项是否满足当前白话快捷筛选与耗时类目筛选 */
+/** 判断某条时间线项是否满足当前筛选、耗时类目与模式条件 */
 function itemMatchesFilter(
   item: TraceTimelineItem,
+  detailMode: TraceDetailMode,
   quickFilter: StorylineQuickFilter,
   activeTimeCategory: TraceTimeCategory | null,
   showLowLevelCustom: boolean
 ): boolean {
   if (item.isLowLevelCustom && !showLowLevelCustom) return false;
+  if (!isVisibleInDetailMode(item, detailMode)) return false;
   if (activeTimeCategory && item.timeCategory !== activeTimeCategory) return false;
 
   if (quickFilter === 'tools') {
@@ -148,15 +185,17 @@ function itemMatchesFilter(
   return true;
 }
 
-/** 判断里程碑横幅是否匹配当前筛选与搜索条件 */
+/** 判断里程碑是否匹配当前模式、筛选与搜索条件 */
 function milestoneMatches(
   m: TraceMilestoneBanner,
+  detailMode: TraceDetailMode,
   quickFilter: StorylineQuickFilter,
   activeTimeCategory: TraceTimeCategory | null,
   showLowLevelCustom: boolean,
   q: string
 ): boolean {
   if (m.isLowLevelCustom && !showLowLevelCustom) return false;
+  if (!isMilestoneVisibleInDetailMode(m, detailMode)) return false;
 
   if (activeTimeCategory) {
     if (activeTimeCategory === 'overhead') {
@@ -185,95 +224,75 @@ function milestoneMatches(
   return true;
 }
 
-/** 里程碑横幅克制语义色调 */
-function getMilestoneToneClasses(tone: TraceMilestoneBanner['tone'], selected: boolean): string {
-  const baseRing = selected ? 'ring-1 ring-blue-400 border-blue-300 shadow-2xs' : '';
+/** 里程碑行极简色点（克制无彩虹块） */
+function getMilestoneDotClass(tone: TraceMilestoneBanner['tone']): string {
   switch (tone) {
     case 'amber':
-      return `bg-amber-50/75 border-amber-200/80 text-amber-900 hover:bg-amber-50 ${baseRing}`;
+      return 'bg-amber-400';
     case 'teal':
-      return `bg-teal-50/75 border-teal-200/80 text-teal-900 hover:bg-teal-50 ${baseRing}`;
+      return 'bg-teal-500';
     case 'blue':
-      return `bg-blue-50/70 border-blue-200/80 text-blue-900 hover:bg-blue-50 ${baseRing}`;
+      return 'bg-blue-400';
     case 'rose':
-      return `bg-rose-50/80 border-rose-200/80 text-rose-900 hover:bg-rose-50 ${baseRing}`;
+      return 'bg-rose-500';
     case 'violet':
-      return `bg-violet-50/70 border-violet-200/80 text-violet-900 hover:bg-violet-50 ${baseRing}`;
+      return 'bg-violet-400';
     case 'zinc':
     default:
-      return `bg-[#F8F9FA] border-[#ECECEE] text-zinc-700 hover:bg-zinc-100/80 ${baseRing}`;
-  }
-}
-
-/** 里程碑横幅图标 */
-function renderMilestoneIcon(kind: TraceMilestoneBanner['kind']): React.ReactNode {
-  switch (kind) {
-    case 'compaction':
-      return <Archive className="w-3.5 h-3.5 shrink-0" />;
-    case 'branch_summary':
-      return <GitBranch className="w-3.5 h-3.5 shrink-0" />;
-    case 'bash_execution':
-      return <Terminal className="w-3.5 h-3.5 shrink-0" />;
-    case 'model_thinking_change':
-      return <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />;
-    case 'usage':
-      return <Zap className="w-3.5 h-3.5 shrink-0" />;
-    case 'system_patch':
-      return <Sparkles className="w-3.5 h-3.5 shrink-0" />;
-    case 'custom_message':
-      return <Puzzle className="w-3.5 h-3.5 shrink-0" />;
-    case 'retry':
-      return <RefreshCw className="w-3.5 h-3.5 shrink-0" />;
-    case 'extension_error':
-      return <AlertCircle className="w-3.5 h-3.5 shrink-0" />;
-    case 'custom_state':
-      return <Database className="w-3.5 h-3.5 shrink-0" />;
-    case 'session_info':
-    default:
-      return <FilePenLine className="w-3.5 h-3.5 shrink-0" />;
+      return 'bg-zinc-400';
   }
 }
 
 export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
   model,
+  detailMode,
+  onDetailModeChange,
   scope,
   onScopeChange,
   selectedNodeId,
   onSelectNode,
   activeTimeCategory,
   onClearTimeCategory,
+  collapsedTurns,
+  onToggleTurnCollapse,
+  onEnsureTurnExpanded,
   scrollToNodeRequest,
   onJumpToChat,
   onOpenTreeDrawer,
 }) => {
-  const containerRef = useRef<HTMLDivElement>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
   const handledScrollNonceRef = useRef<number | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [quickFilter, setQuickFilter] = useState<StorylineQuickFilter>('all');
   const [showLowLevelCustom, setShowLowLevelCustom] = useState(false);
   const [archivedOpen, setArchivedOpen] = useState(false);
-  const [collapsedTurns, setCollapsedTurns] = useState<Record<string, boolean>>({});
   const [expandedRepeatGroups, setExpandedRepeatGroups] = useState<Record<string, boolean>>({});
   const [collapsedNestedIds, setCollapsedNestedIds] = useState<Record<string, boolean>>({});
 
-  // 持有定位所需最新上下文引用，确保 scrollToNodeRequest 变更时仅消费一次且不被自身触发的展开重渲染 cancelAnimationFrame
+  // 持有定位所需最新上下文引用，严格按 nonce 去重，防止切视角或流式刷新时误劫持滚动/清空搜索
   const scrollCtxRef = useRef({
     model,
+    detailMode,
+    onDetailModeChange,
     scope,
     onScopeChange,
     activeTimeCategory,
     onClearTimeCategory,
     searchQuery,
     quickFilter,
+    onEnsureTurnExpanded,
   });
   scrollCtxRef.current = {
     model,
+    detailMode,
+    onDetailModeChange,
     scope,
     onScopeChange,
     activeTimeCategory,
     onClearTimeCategory,
     searchQuery,
     quickFilter,
+    onEnsureTurnExpanded,
   };
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
@@ -284,7 +303,9 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
       const allTurns = [...model.archivedTurns, ...model.turns];
       const latestTurn = allTurns[allTurns.length - 1];
       return {
-        activeElements: latestTurn ? ([{ kind: 'turn', turn: latestTurn }] as TraceStoryElement[]) : [],
+        activeElements: latestTurn
+          ? ([{ kind: 'turn', turn: latestTurn }] as TraceStoryElement[])
+          : [],
         archivedElements: [] as TraceStoryElement[],
       };
     }
@@ -294,7 +315,7 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
     };
   }, [scope, model.archivedTurns, model.turns, model.storyStream, model.archivedStoryStream]);
 
-  // 过滤故事流：对每个轮次按筛选与关键词过滤其时间线节点
+  // 过滤故事流：按 简版/全量、快捷筛选、耗时类目与搜索关键词过滤
   const filterStream = useMemo(() => {
     const run = (elements: TraceStoryElement[]) => {
       const result: Array<
@@ -307,6 +328,7 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
           if (
             milestoneMatches(
               elem.milestone,
+              detailMode,
               quickFilter,
               activeTimeCategory,
               showLowLevelCustom,
@@ -326,7 +348,15 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
           (turn.label && turn.label.toLowerCase().includes(normalizedQuery));
 
         const matchedItems = turn.collapsedItems.filter((item) => {
-          if (!itemMatchesFilter(item, quickFilter, activeTimeCategory, showLowLevelCustom)) {
+          if (
+            !itemMatchesFilter(
+              item,
+              detailMode,
+              quickFilter,
+              activeTimeCategory,
+              showLowLevelCustom
+            )
+          ) {
             return false;
           }
           if (!normalizedQuery) return true;
@@ -355,38 +385,14 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
   }, [
     activeElements,
     archivedElements,
+    detailMode,
     quickFilter,
     activeTimeCategory,
     showLowLevelCustom,
     normalizedQuery,
   ]);
 
-  // 统计当前可视轮次 ID 集合，供「全展 / 全折」按钮使用
-  const allVisibleTurnIds = useMemo(() => {
-    const ids: string[] = [];
-    for (const el of filterStream.archived) {
-      if (el.kind === 'turn') ids.push(el.turn.id);
-    }
-    for (const el of filterStream.active) {
-      if (el.kind === 'turn') ids.push(el.turn.id);
-    }
-    return ids;
-  }, [filterStream]);
-
-  const areAllCollapsed =
-    allVisibleTurnIds.length > 0 && allVisibleTurnIds.every((id) => Boolean(collapsedTurns[id]));
-
-  const handleToggleCollapseAll = () => {
-    if (areAllCollapsed) {
-      setCollapsedTurns({});
-    } else {
-      const next: Record<string, boolean> = {};
-      for (const id of allVisibleTurnIds) next[id] = true;
-      setCollapsedTurns(next);
-    }
-  };
-
-  // 搜索或筛选命中压缩归档历史时，自动展开归档夹方便查看
+  // 搜索或筛选命中压缩归档历史时，自动展开归档区
   useEffect(() => {
     if (
       (normalizedQuery || quickFilter !== 'all' || activeTimeCategory !== null) &&
@@ -396,9 +402,7 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
     }
   }, [normalizedQuery, quickFilter, activeTimeCategory, filterStream.archived.length]);
 
-  // 响应外部平滑滚动定位请求（耗时条点击 / 热变更点击 / 简版抽屉详情直达）
-  // 仅依赖 scrollToNodeRequest 并按 nonce 去重：既绝不在切「本轮」/流式刷新时劫持用户，
-  // 也不会因自身触发 setArchivedOpen / onScopeChange 重渲染而误 cancel 尚未执行的滚动帧
+  // 响应外部平滑滚动定位请求（耗时条点击 / 热变更点击等）
   useEffect(() => {
     if (!scrollToNodeRequest?.nodeId) return;
     if (handledScrollNonceRef.current === scrollToNodeRequest.nonce) return;
@@ -406,31 +410,44 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
 
     const {
       model: curModel,
+      detailMode: curDetailMode,
+      onDetailModeChange: changeDetailMode,
       scope: curScope,
       onScopeChange: changeScope,
       activeTimeCategory: curTimeCat,
       onClearTimeCategory: clearTimeCat,
       searchQuery: curQuery,
       quickFilter: curFilter,
+      onEnsureTurnExpanded: ensureTurnExpanded,
     } = scrollCtxRef.current;
 
     const targetId = scrollToNodeRequest.nodeId;
-
-    // 0. 若目标节点被当前搜索/筛选/耗时类目/底层开关隐藏，自动放开筛选确保平滑滚动必达
     const targetRecord = curModel.nodeMap[targetId];
+
+    // 0. 若目标节点仅在全量模式可见（例如思考块、系统热更新、缓存预热、底层 custom），自动切至全量确保可见
+    if (targetRecord && curDetailMode === 'simple') {
+      const k = targetRecord.plainDetail.kind;
+      const isHiddenEvent =
+        k === 'thinking' ||
+        (k === 'system' && !targetRecord.plainDetail.isInitial) ||
+        (k === 'event' &&
+          !['retry', 'extension_error'].includes(targetRecord.plainDetail.eventType));
+      if (isHiddenEvent) {
+        changeDetailMode('full');
+      }
+    }
+
     if (
       targetRecord &&
       targetRecord.plainDetail.kind === 'event' &&
       targetRecord.plainDetail.eventType.startsWith('custom:')
     ) {
       setShowLowLevelCustom(true);
+      if (curDetailMode === 'simple') changeDetailMode('full');
     }
-    if (curQuery.trim()) {
-      setSearchQuery('');
-    }
-    if (curFilter !== 'all') {
-      setQuickFilter('all');
-    }
+
+    if (curQuery.trim()) setSearchQuery('');
+    if (curFilter !== 'all') setQuickFilter('all');
     if (curTimeCat !== null) {
       const matchedSeg = curModel.summary.timeBarSegments.find((s) => s.nodeId === targetId);
       if (!matchedSeg || matchedSeg.category !== curTimeCat) {
@@ -438,7 +455,7 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
       }
     }
 
-    // 1. 若目标位于压缩归档区，自动切全会话并展开归档夹
+    // 1. 若目标位于压缩归档区，自动切全会话并展开归档区
     const inArchived = curModel.archivedStoryStream.some((el) => {
       if (el.kind === 'milestone') return el.milestone.id === targetId;
       const t = el.turn;
@@ -451,7 +468,6 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
       if (curScope === 'current_turn') changeScope('full_session');
       setArchivedOpen(true);
     } else if (curScope === 'current_turn') {
-      // 若目标位于历史活跃轮次（非最后一轮），自动切至全会话确保可见
       const allTurns = [...curModel.archivedTurns, ...curModel.turns];
       const latestTurn = allTurns[allTurns.length - 1];
       const inLatest =
@@ -461,12 +477,12 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
           latestTurn.collapsedItems.some(
             (it) => it.id === targetId || it.collapsedChildren?.some((c) => c.id === targetId)
           ));
-      if (!inLatest) {
+      if (!inLatest && targetId !== curModel.loadout.initialSystemNodeId && targetId !== LOADOUT_VIRTUAL_NODE_ID) {
         changeScope('full_session');
       }
     }
 
-    // 2. 若目标所在轮次被折叠或位于同类折叠组内，自动展开
+    // 2. 若目标所在轮次被折叠或位于同类重复折叠组内，自动展开
     const allTurns = [...curModel.archivedTurns, ...curModel.turns];
     for (const t of allTurns) {
       let hitTurn = t.userNodeId === targetId || t.id === targetId;
@@ -479,16 +495,16 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
         }
       }
       if (hitTurn) {
-        setCollapsedTurns((prev) => (prev[t.id] ? { ...prev, [t.id]: false } : prev));
+        ensureTurnExpanded(t.id);
         break;
       }
     }
 
-    // 3. 双 rAF 等待上述展开/切视角完成 DOM 提交后平滑滚入视口中央
+    // 3. 双 rAF 等待 DOM 提交后平滑滚入视口中央
     let raf2 = 0;
     const raf1 = window.requestAnimationFrame(() => {
       raf2 = window.requestAnimationFrame(() => {
-        const root = containerRef.current;
+        const root = scrollContainerRef.current;
         if (!root) return;
         const escaped = targetId.replace(/"/g, '\\"');
         const el = root.querySelector(`[data-trace-node-id="${escaped}"]`);
@@ -504,146 +520,154 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
     };
   }, [scrollToNodeRequest]);
 
-  /** 渲染单条时间线步骤行（AI 想 / AI 做 / AI 答 / 瞬态与补丁事件） */
-  const renderTimelineItem = (item: TraceTimelineItem, isChild = false) => {
+  // 第 0 行「开局装配」数据
+  const loadout = model.loadout;
+  const loadoutTargetId = loadout.initialSystemNodeId || LOADOUT_VIRTUAL_NODE_ID;
+  const isLoadoutRowSelected =
+    selectedNodeId === loadoutTargetId || selectedNodeId === LOADOUT_VIRTUAL_NODE_ID;
+  const hotPatches = loadout.patches.filter((p) => !p.isInitial);
+  const litSkillCount = loadout.skills.filter((s) => s.hitCount > 0).length;
+  const modelDisplay = loadout.identity.modelId || loadout.identity.modelName || '未选模型';
+  const thinkingDisplay = loadout.identity.thinkingLevel || 'off';
+  const workspaceShort = shortPathBase(loadout.identity.cwd);
+
+  /** 扁平行选中态通用样式：柔和浅灰底 + 左侧 2px 深墨色竖条（Linear/Antigravity 克制高亮） */
+  const flatRowClasses = (isSelected: boolean, extraPadding = 'pl-8 pr-4 py-[7px]') =>
+    `relative w-full text-left transition-colors cursor-pointer ${extraPadding} ${
+      isSelected
+        ? 'bg-[#F4F4F5] before:absolute before:left-0 before:top-0 before:bottom-0 before:w-[2px] before:bg-zinc-900'
+        : 'bg-white hover:bg-[#FAFAFA]'
+    }`;
+
+  /** 渲染单条扁平动作行（思考 / 工具 / 答复 / 轮内热补丁与异常） */
+  const renderTimelineRow = (item: TraceTimelineItem, isChild = false) => {
     const isSelected = selectedNodeId === item.id;
     const dur = formatTraceDuration(item.durationMs, item.isDurationEstimated);
     const hasRepeats = !isChild && item.repeatCount > 1 && Boolean(item.collapsedChildren?.length);
     const isRepeatExpanded = Boolean(expandedRepeatGroups[item.id]);
     const hasNested = Boolean(item.nestedCalls && item.nestedCalls.calls.length > 0);
     const isNestedCollapsed = Boolean(collapsedNestedIds[item.id]);
+    const padClass = isChild ? 'pl-12 pr-4 py-[6px]' : 'pl-8 pr-4 py-[7px]';
 
-    const rowBaseClass = `group/row w-full rounded-lg px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
-      isSelected
-        ? 'bg-blue-50/75 ring-1 ring-inset ring-blue-300/90'
-        : 'hover:bg-[#F8F9FA] ring-1 ring-inset ring-transparent'
-    }`;
-
-    // 1. 【AI 想】思考节点
+    // 1. 思考行（仅全量模式展示）
     if (item.kind === 'thinking') {
       const intentText = item.thinkingMeta?.redacted
-        ? '安全折叠思考块（模型厂商已脱敏隐藏明文）'
+        ? '安全折叠思考块（厂商已脱敏）'
         : item.thinkingMeta?.intent || item.title;
       return (
-        <div key={item.id} data-trace-node-id={item.id}>
-          <button type="button" onClick={() => onSelectNode(item.id)} className={rowBaseClass}>
-            <div className="flex items-start gap-2 min-w-0">
-              <span className="mt-[2px] w-4 h-4 rounded-full bg-violet-50 text-violet-600 flex items-center justify-center shrink-0">
-                {item.isStreaming ? (
-                  <Loader2 className="w-2.5 h-2.5 animate-spin" />
-                ) : (
-                  <Brain className="w-2.5 h-2.5" />
-                )}
+        <div
+          key={item.id}
+          data-trace-node-id={item.id}
+          className="border-b border-[#F4F4F6] last:border-b-0"
+        >
+          <button
+            type="button"
+            onClick={() => onSelectNode(item.id)}
+            className={flatRowClasses(isSelected, padClass)}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              {item.isStreaming ? (
+                <Loader2 className="w-3.5 h-3.5 text-violet-500 animate-spin shrink-0" />
+              ) : (
+                <Brain className="w-3.5 h-3.5 text-violet-500/90 shrink-0" />
+              )}
+              <span className="w-[46px] text-[11px] font-medium text-violet-600/90 shrink-0">
+                思考
               </span>
-              <div className="flex-1 min-w-0">
-                <div className="flex items-center gap-1.5 min-w-0">
-                  <span className="px-1.5 py-[0.5px] rounded bg-violet-50 text-violet-700 text-[10px] font-medium shrink-0">
-                    AI 想
-                  </span>
-                  <span className="text-[12px] text-zinc-700 truncate flex-1">{intentText}</span>
-                  {item.thinkingMeta && item.thinkingMeta.charCount > 0 && (
-                    <span className="text-[10px] font-mono text-zinc-400 shrink-0">
-                      {item.thinkingMeta.charCount >= 1000
-                        ? `${(item.thinkingMeta.charCount / 1000).toFixed(1)}k字`
-                        : `${item.thinkingMeta.charCount}字`}
-                    </span>
-                  )}
-                  {dur && (
-                    <span className="text-[10.5px] font-mono text-zinc-400 tabular-nums shrink-0">
-                      {dur}
-                    </span>
-                  )}
-                </div>
-              </div>
+              <span className="text-[12.5px] text-zinc-600 truncate flex-1">{intentText}</span>
+              {item.thinkingMeta && item.thinkingMeta.charCount > 0 && (
+                <span className="text-[10.5px] font-mono text-zinc-400 shrink-0 tabular-nums">
+                  {item.thinkingMeta.charCount >= 1000
+                    ? `${(item.thinkingMeta.charCount / 1000).toFixed(1)}k字`
+                    : `${item.thinkingMeta.charCount}字`}
+                </span>
+              )}
+              {dur && (
+                <span className="text-[11px] font-mono text-zinc-400 shrink-0 tabular-nums w-[46px] text-right">
+                  {dur}
+                </span>
+              )}
             </div>
           </button>
         </div>
       );
     }
 
-    // 2. 【AI 答】助手文本回复节点
+    // 2. 答复行
     if (item.kind === 'assistant') {
       const meta = item.assistantMeta;
       const isAbnormalStop =
         meta?.stopReason && !['stop', 'toolUse', 'pending'].includes(meta.stopReason);
-
       return (
-        <div key={item.id} data-trace-node-id={item.id}>
-          <button type="button" onClick={() => onSelectNode(item.id)} className={rowBaseClass}>
+        <div
+          key={item.id}
+          data-trace-node-id={item.id}
+          className="border-b border-[#F4F4F6] last:border-b-0"
+        >
+          <button
+            type="button"
+            onClick={() => onSelectNode(item.id)}
+            className={flatRowClasses(isSelected, padClass)}
+          >
             <div className="flex items-start gap-2 min-w-0">
-              <span
-                className={`mt-[2px] w-4 h-4 rounded-full flex items-center justify-center shrink-0 ${
-                  item.status === 'error'
-                    ? 'bg-rose-50 text-rose-600'
-                    : 'bg-blue-50 text-blue-600'
-                }`}
-              >
+              <span className="mt-[2px] shrink-0">
                 {item.isStreaming ? (
-                  <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                  <Loader2 className="w-3.5 h-3.5 text-blue-500 animate-spin" />
                 ) : item.status === 'error' ? (
-                  <AlertCircle className="w-2.5 h-2.5" />
+                  <AlertCircle className="w-3.5 h-3.5 text-rose-500" />
                 ) : (
-                  <MessageSquareText className="w-2.5 h-2.5" />
+                  <MessageSquareText className="w-3.5 h-3.5 text-blue-500/90" />
                 )}
               </span>
 
-              <div className="flex-1 min-w-0 space-y-1">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-                    <span
-                      className={`px-1.5 py-[0.5px] rounded text-[10px] font-medium shrink-0 ${
-                        item.status === 'error'
-                          ? 'bg-rose-50 text-rose-700'
-                          : 'bg-blue-50 text-blue-700'
-                      }`}
-                    >
-                      AI 答
-                    </span>
-                    {isAbnormalStop && meta?.stopReasonLabel && (
-                      <span
-                        className={`px-1.5 py-[0.5px] rounded text-[10px] font-medium shrink-0 ${
-                          meta.stopReason === 'error'
-                            ? 'bg-rose-50 text-rose-700'
-                            : 'bg-amber-50 text-amber-800'
-                        }`}
-                      >
-                        {meta.stopReasonLabel}
-                      </span>
-                    )}
-                    {item.label && (
-                      <span className="inline-flex items-center gap-0.5 px-1.5 py-[0.5px] rounded bg-amber-50 text-amber-800 text-[10px]">
-                        <Bookmark className="w-2.5 h-2.5" />
-                        {item.label}
-                      </span>
-                    )}
-                    {item.contextEdit && (
-                      <span className="inline-flex items-center gap-0.5 px-1.5 py-[0.5px] rounded bg-zinc-100 text-zinc-500 text-[10px]">
-                        <Scissors className="w-2.5 h-2.5" />
-                        {item.contextEdit.mode === 'omitted' ? '已从上下文剔除' : '上下文已替换'}
-                      </span>
-                    )}
-                  </div>
+              <span
+                className={`mt-[1px] w-[46px] text-[11px] font-medium shrink-0 ${
+                  item.status === 'error' ? 'text-rose-600' : 'text-blue-600/90'
+                }`}
+              >
+                答复
+              </span>
 
-                  <div className="flex items-center gap-1.5 text-[10px] font-mono text-zinc-400 shrink-0 tabular-nums">
-                    {typeof meta?.tokensPerSecond === 'number' && (
-                      <span>{meta.tokensPerSecond} tok/s</span>
-                    )}
-                    {typeof meta?.ttftMs === 'number' && (
-                      <span>首字 {formatTraceDuration(meta.ttftMs)}</span>
-                    )}
-                    {typeof meta?.totalTokens === 'number' && meta.totalTokens > 0 && (
-                      <span>{formatTokenCount(meta.totalTokens)} tok</span>
-                    )}
-                    {dur && <span>{dur}</span>}
-                  </div>
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span
+                    className={`text-[12.5px] truncate flex-1 ${
+                      item.status === 'error' ? 'text-rose-700 font-medium' : 'text-zinc-800'
+                    }`}
+                  >
+                    {meta?.preview || item.title}
+                  </span>
+                  {isAbnormalStop && meta?.stopReasonLabel && (
+                    <span className="text-[10.5px] text-amber-700 shrink-0">
+                      {meta.stopReasonLabel}
+                    </span>
+                  )}
+                  {item.label && (
+                    <span className="inline-flex items-center gap-0.5 text-[10.5px] text-amber-700 shrink-0">
+                      <Bookmark className="w-2.5 h-2.5" />
+                      {item.label}
+                    </span>
+                  )}
+                  {item.contextEdit && (
+                    <span className="inline-flex items-center gap-0.5 text-[10.5px] text-zinc-400 shrink-0">
+                      <Scissors className="w-2.5 h-2.5" />
+                      {item.contextEdit.mode === 'omitted' ? '已剔除' : '已替换'}
+                    </span>
+                  )}
+                  {detailMode === 'full' && typeof meta?.totalTokens === 'number' && meta.totalTokens > 0 && (
+                    <span className="hidden sm:inline text-[10.5px] font-mono text-zinc-400 shrink-0 tabular-nums">
+                      {formatTokenCount(meta.totalTokens)}
+                    </span>
+                  )}
+                  {dur && (
+                    <span className="text-[11px] font-mono text-zinc-400 shrink-0 tabular-nums w-[46px] text-right">
+                      {dur}
+                    </span>
+                  )}
                 </div>
 
-                <p className="text-[12px] text-zinc-700 leading-relaxed line-clamp-2 break-words">
-                  {meta?.preview || item.title}
-                </p>
-
                 {item.errorSnippet && (
-                  <div className="px-2 py-1 rounded bg-rose-50/80 border-l-2 border-rose-400 text-[11px] font-mono text-rose-700 truncate">
+                  <div className="mt-1 text-[11px] font-mono text-rose-600 truncate">
                     {item.errorSnippet}
                   </div>
                 )}
@@ -654,11 +678,16 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
       );
     }
 
-    // 3. 【AI 做】工具调用 / 直接命令 / 轮内瞬态事件与热更新
+    // 3. 工具调用 / 直接命令 / 轮内热变更与异常
     const isToolKind = item.kind === 'tool' || item.kind === 'bash_execution';
+    const roleLabel = isToolKind ? item.actionBadge : item.originTag;
 
     return (
-      <div key={item.id} data-trace-node-id={item.id} className="space-y-1">
+      <div
+        key={item.id}
+        data-trace-node-id={item.id}
+        className="border-b border-[#F4F4F6] last:border-b-0"
+      >
         <div
           role="button"
           tabIndex={0}
@@ -669,10 +698,10 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
               onSelectNode(item.id);
             }
           }}
-          className={rowBaseClass}
+          className={flatRowClasses(isSelected, padClass)}
         >
-          <div className="flex items-center gap-1.5 min-w-0">
-            {/* 状态图标 */}
+          <div className="flex items-center gap-2 min-w-0">
+            {/* 克制语义状态图标 */}
             {item.status === 'running' ? (
               <Loader2 className="w-3.5 h-3.5 text-blue-500 animate-spin shrink-0" />
             ) : item.status === 'error' ? (
@@ -680,39 +709,36 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
             ) : item.status === 'warning' ? (
               <RefreshCw className="w-3.5 h-3.5 text-amber-500 shrink-0" />
             ) : item.status === 'done' ? (
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500/90 shrink-0" />
             ) : item.kind === 'system_patch' ? (
               <Zap className="w-3.5 h-3.5 text-violet-500 shrink-0" />
             ) : item.kind === 'custom_message' ? (
               <Puzzle className="w-3.5 h-3.5 text-teal-600 shrink-0" />
             ) : (
-              <span className="w-2 h-2 rounded-full bg-zinc-300 mx-[3px] shrink-0" />
+              <span className="w-1.5 h-1.5 rounded-full bg-zinc-300 mx-[4px] shrink-0" />
             )}
 
-            {/* 动作微色标 */}
+            {/* 固定列宽克制动作标（无彩虹药丸底色，对齐如工程账本） */}
             <span
-              className={`px-1.5 py-[0.5px] rounded text-[10px] font-medium shrink-0 ${getTraceCategoryBadgeClass(
-                item.category,
-                item.status
-              )}`}
+              className={`w-[46px] text-[11px] font-medium truncate shrink-0 ${
+                item.status === 'error'
+                  ? 'text-rose-600'
+                  : item.category === 'mcp'
+                    ? 'text-cyan-700'
+                    : item.category === 'skill'
+                      ? 'text-violet-600'
+                      : item.category === 'rule'
+                        ? 'text-amber-700'
+                        : 'text-zinc-500'
+              }`}
+              title={roleLabel}
             >
-              {isToolKind ? item.actionBadge : item.originTag}
+              {roleLabel}
             </span>
 
-            {/* 若为 MCP / Skill / 规则 / 扩展，附带短来源标 */}
-            {isToolKind &&
-              (item.category === 'mcp' ||
-                item.category === 'skill' ||
-                item.category === 'rule' ||
-                item.category === 'extension') && (
-                <span className="text-[10px] text-zinc-400 font-medium shrink-0 truncate max-w-[110px]">
-                  {item.originTag}
-                </span>
-              )}
-
-            {/* 单行人话动作描述 */}
+            {/* 单行大白话动作标题 */}
             <span
-              className={`text-[12px] truncate flex-1 ${
+              className={`text-[12.5px] truncate flex-1 ${
                 item.status === 'error' ? 'text-rose-700 font-medium' : 'text-zinc-800'
               }`}
               title={item.subtitle ? `${item.title}\n${item.subtitle}` : item.title}
@@ -720,9 +746,16 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
               {item.title}
             </span>
 
-            {/* 红绿 Diff 行统计微字 */}
+            {/* 仅在简版下对嵌套子调用展示轻巧步数提示；全量下直接展示下方缩进子树 */}
+            {detailMode === 'simple' && hasNested && item.nestedCalls && (
+              <span className="text-[10.5px] text-cyan-700/80 shrink-0">
+                含 {item.nestedCalls.calls.length} 步
+              </span>
+            )}
+
+            {/* 红绿 Diff 行数统计 */}
             {item.diffStat && (item.diffStat.added > 0 || item.diffStat.removed > 0) && (
-              <span className="inline-flex items-center gap-1 text-[10.5px] font-mono shrink-0 tabular-nums">
+              <span className="inline-flex items-center gap-1 text-[11px] font-mono shrink-0 tabular-nums">
                 {item.diffStat.added > 0 && (
                   <span className="text-emerald-600">+{item.diffStat.added}</span>
                 )}
@@ -735,45 +768,41 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
             {/* 内联截图微标 */}
             {item.hasInlineImages && (
               <span
-                className="inline-flex items-center gap-0.5 px-1.5 py-[0.5px] rounded bg-cyan-50 text-cyan-700 text-[9.5px] shrink-0"
-                title="包含内联图片/截图，点击在右侧查看高清预览"
+                className="inline-flex items-center gap-0.5 text-[10.5px] text-cyan-700 shrink-0"
+                title="包含内联图片/截图，点击在右侧查看"
               >
-                <ImageIcon className="w-2.5 h-2.5" />
-                图
+                <ImageIcon className="w-3 h-3" />
               </span>
             )}
 
-            {/* 仅本地命令 / 隐式注入微标 */}
-            {item.excludeFromContext && (
-              <span className="px-1.5 py-[0.5px] rounded bg-zinc-100 text-zinc-500 text-[9.5px] shrink-0">
-                仅本地
-              </span>
+            {/* 隐式注入/仅本地微标（仅全量展示，简版保持极致干净） */}
+            {detailMode === 'full' && item.excludeFromContext && (
+              <span className="text-[10px] text-zinc-400 shrink-0">仅本地</span>
             )}
-            {item.isHiddenFromTui && (
+            {detailMode === 'full' && item.isHiddenFromTui && (
               <span
-                className="inline-flex items-center gap-0.5 px-1.5 py-[0.5px] rounded bg-violet-50 text-violet-700 text-[9.5px] shrink-0"
+                className="inline-flex items-center gap-0.5 text-[10px] text-violet-600 shrink-0"
                 title="此扩展消息未在主聊天流显示，但已注入给 AI 可见"
               >
                 <EyeOff className="w-2.5 h-2.5" />
-                隐式注入·AI可见
+                隐式
               </span>
             )}
 
-            {/* 书签与上下文裁剪标注 */}
+            {/* 书签/裁剪微标 */}
             {item.label && (
-              <span className="inline-flex items-center gap-0.5 px-1.5 py-[0.5px] rounded bg-amber-50 text-amber-800 text-[9.5px] shrink-0">
+              <span className="inline-flex items-center gap-0.5 text-[10.5px] text-amber-700 shrink-0">
                 <Bookmark className="w-2.5 h-2.5" />
                 {item.label}
               </span>
             )}
             {item.contextEdit && (
-              <span className="inline-flex items-center gap-0.5 px-1.5 py-[0.5px] rounded bg-zinc-100 text-zinc-500 text-[9.5px] shrink-0">
+              <span className="inline-flex items-center gap-0.5 text-[10.5px] text-zinc-400 shrink-0">
                 <Scissors className="w-2.5 h-2.5" />
-                {item.contextEdit.mode === 'omitted' ? '已剔除' : '已替换'}
               </span>
             )}
 
-            {/* 连续同类折叠展开按钮（全景支持点击逐条查看 N 次明细） */}
+            {/* 同类重复折叠按钮 */}
             {hasRepeats && (
               <button
                 type="button"
@@ -784,67 +813,62 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
                     [item.id]: !prev[item.id],
                   }));
                 }}
-                className="inline-flex items-center gap-0.5 px-1.5 py-[0.5px] rounded bg-zinc-200/75 hover:bg-zinc-300/80 text-[10px] font-mono text-zinc-700 shrink-0 cursor-pointer transition-colors"
-                title={`点击${isRepeatExpanded ? '收起' : '展开'}这 ${item.repeatCount} 次同类动作明细`}
+                className="px-1.5 py-[1px] rounded bg-[#F1F2F4] hover:bg-zinc-200 text-[10.5px] font-mono text-zinc-600 shrink-0 cursor-pointer transition-colors"
+                title={`点击${isRepeatExpanded ? '收起' : '展开'}这 ${item.repeatCount} 次同类动作`}
               >
-                <span>×{item.repeatCount}</span>
-                <span>{isRepeatExpanded ? '收起' : '明细'}</span>
+                ×{item.repeatCount}
               </button>
             )}
 
-            {/* 右对齐耗时 */}
+            {/* 右对齐等宽耗时 */}
             {dur && (
-              <span className="text-[10.5px] font-mono text-zinc-400 tabular-nums shrink-0">
+              <span className="text-[11px] font-mono text-zinc-400 shrink-0 tabular-nums w-[46px] text-right">
                 {dur}
               </span>
             )}
           </div>
 
-          {/* 报错精简首行 */}
           {item.errorSnippet && (
-            <div className="mt-1 ml-5 px-2 py-0.5 rounded bg-rose-50/80 border-l-2 border-rose-400 text-[10.5px] font-mono text-rose-700 truncate">
+            <div className="mt-1 ml-[62px] text-[11px] font-mono text-rose-600 truncate">
               {item.errorSnippet}
             </div>
           )}
         </div>
 
-        {/* 同类重复项展开明细列表 */}
+        {/* 展开的重复同类明细 */}
         {hasRepeats && isRepeatExpanded && item.collapsedChildren && (
-          <div className="ml-5 pl-2.5 border-l border-dashed border-zinc-200 space-y-0.5">
-            {item.collapsedChildren.map((child) => renderTimelineItem(child, true))}
+          <div className="bg-[#FAFAFB] border-t border-[#F4F4F6]">
+            {item.collapsedChildren.map((child) => renderTimelineRow(child, true))}
           </div>
         )}
 
-        {/* 工具内部嵌套子调用缩进子树（nestedCalls） */}
-        {hasNested && item.nestedCalls && (
-          <div className="ml-5 pl-2.5 border-l border-cyan-200/80 space-y-0.5">
+        {/* 全量模式下展开的工具内部嵌套子调用树（nestedCalls） */}
+        {detailMode === 'full' && hasNested && item.nestedCalls && (
+          <div className="pl-12 pr-4 py-1 bg-[#FAFAFB]/70 border-t border-[#F4F4F6] space-y-0.5">
             <button
               type="button"
               onClick={() =>
                 setCollapsedNestedIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
               }
-              className="inline-flex items-center gap-1 py-0.5 text-[10.5px] text-cyan-800/80 hover:text-cyan-950 cursor-pointer"
+              className="inline-flex items-center gap-1 py-0.5 text-[11px] text-zinc-500 hover:text-zinc-800 cursor-pointer"
             >
               {isNestedCollapsed ? (
                 <ChevronRight className="w-3 h-3" />
               ) : (
                 <ChevronDown className="w-3 h-3" />
               )}
-              <CornerDownRight className="w-3 h-3 opacity-70" />
+              <CornerDownRight className="w-3 h-3 text-cyan-600/80" />
               <span>内部连招 {item.nestedCalls.calls.length} 步</span>
-              {!item.nestedCalls.complete && (
-                <span className="text-zinc-400">（仅展示前段摘要）</span>
-              )}
             </button>
 
             {!isNestedCollapsed && (
-              <div className="space-y-0.5 pl-1">
+              <div className="pl-4 border-l border-[#E4E4E7] space-y-0.5">
                 {item.nestedCalls.calls.map((sub) => (
                   <button
                     key={sub.id}
                     type="button"
                     onClick={() => onSelectNode(item.id)}
-                    className="w-full px-2 py-1 rounded-md hover:bg-cyan-50/50 flex items-center justify-between gap-2 text-left text-[11px] text-zinc-600 cursor-pointer transition-colors"
+                    className="w-full py-1 px-2 rounded hover:bg-[#F1F2F4]/80 flex items-center justify-between gap-2 text-left text-[11.5px] text-zinc-600 cursor-pointer transition-colors"
                   >
                     <span className="flex items-center gap-1.5 min-w-0">
                       <span
@@ -859,7 +883,7 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
                       <span className="truncate">{sub.humanTitle}</span>
                     </span>
                     {typeof sub.durationMs === 'number' && (
-                      <span className="text-[10px] font-mono text-zinc-400 shrink-0 tabular-nums">
+                      <span className="text-[10.5px] font-mono text-zinc-400 shrink-0 tabular-nums">
                         {formatTraceDuration(sub.durationMs)}
                       </span>
                     )}
@@ -873,43 +897,34 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
     );
   };
 
-  /** 渲染单张轮次故事卡片（你问 → AI 想 → AI 做 → AI 答） */
-  const renderTurnCard = (turn: TraceTurnCard, visibleItems: TraceTimelineItem[]) => {
+  /** 渲染扁平轮次分段（零圆角卡片套娃：干净的分段头 + 平铺步骤行） */
+  const renderTurnSection = (turn: TraceTurnCard, visibleItems: TraceTimelineItem[]) => {
     const isCollapsed = Boolean(collapsedTurns[turn.id]);
     const isUserSelected = Boolean(turn.userNodeId && selectedNodeId === turn.userNodeId);
-    const hasSelectedChild =
-      isUserSelected ||
-      turn.collapsedItems.some(
-        (it) =>
-          it.id === selectedNodeId ||
-          it.collapsedChildren?.some((child) => child.id === selectedNodeId)
-      );
-
     const turnDur = formatTraceDuration(turn.durationMs, turn.isDurationEstimated);
     const imageAttachCount = turn.userAttachments.filter((a) => a.kind === 'image').length;
     const fileAttachCount = turn.userAttachments.filter((a) => a.kind === 'file').length;
 
     return (
-      <article
+      <section
         key={turn.id}
         data-trace-node-id={turn.userNodeId || turn.id}
-        className={`rounded-xl border bg-white transition-colors ${
-          hasSelectedChild ? 'border-zinc-300 shadow-[0_1px_4px_rgba(0,0,0,0.03)]' : 'border-[#ECECEE]'
-        }`}
+        className="border-b border-[#ECECEE]"
       >
-        {/* 轮次头部：【你问】 */}
+        {/* 轮次分段头：干净浅灰底 + 左侧 2px 选中指示 */}
         <div
-          className={`px-3 py-2.5 flex items-start justify-between gap-2 rounded-t-xl transition-colors ${
-            isUserSelected ? 'bg-blue-50/70' : 'bg-[#F8F9FA]/70 hover:bg-[#F8F9FA]'
-          } ${isCollapsed ? 'rounded-b-xl' : 'border-b border-[#ECECEE]/80'}`}
+          className={`group/turn relative px-3.5 py-2 flex items-center justify-between gap-2 transition-colors ${
+            isUserSelected
+              ? 'bg-[#EFEFF2] before:absolute before:left-0 before:top-0 before:bottom-0 before:w-[2px] before:bg-zinc-900'
+              : 'bg-[#FAFAFB] hover:bg-[#F4F4F6]'
+          } ${isCollapsed ? '' : 'border-b border-[#F1F2F4]'}`}
         >
-          <div className="flex items-start gap-2 min-w-0 flex-1">
-            {/* 独立折叠开关 */}
+          <div className="flex items-center gap-1.5 min-w-0 flex-1">
             <button
               type="button"
-              onClick={() => setCollapsedTurns((prev) => ({ ...prev, [turn.id]: !prev[turn.id] }))}
-              className="mt-0.5 p-0.5 rounded text-zinc-400 hover:text-zinc-800 hover:bg-zinc-200/60 transition-colors cursor-pointer shrink-0"
-              title={isCollapsed ? '展开本轮故事线' : '收起本轮故事线'}
+              onClick={() => onToggleTurnCollapse(turn.id)}
+              className="p-0.5 rounded text-zinc-400 hover:text-zinc-800 transition-colors cursor-pointer shrink-0"
+              title={isCollapsed ? '展开本轮' : '收起本轮'}
             >
               {isCollapsed ? (
                 <ChevronRight className="w-3.5 h-3.5" />
@@ -918,7 +933,6 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
               )}
             </button>
 
-            {/* 点击提问主体选中用户节点 */}
             <div
               role="button"
               tabIndex={0}
@@ -935,93 +949,74 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
                   if (turn.userNodeId) onSelectNode(turn.userNodeId);
                 }
               }}
-              className="min-w-0 flex-1 cursor-pointer space-y-1"
+              className="flex items-center gap-2 min-w-0 flex-1 cursor-pointer"
             >
-              <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
-                <span className="inline-flex items-center justify-center px-1.5 h-4 rounded-full bg-zinc-900 text-white text-[10px] font-mono font-medium shrink-0">
-                  #{turn.turnNo}
-                </span>
-                <span className="text-[10.5px] font-medium text-zinc-500 shrink-0">你问</span>
-                <span className="text-[12.5px] font-medium text-zinc-900 truncate flex-1 min-w-[120px]">
-                  {turn.userPreview || '（继续执行）'}
-                </span>
-              </div>
-
-              {/* 附属微胶囊行：图片/文件附件、分叉点、书签、上下文裁剪 */}
-              {(imageAttachCount > 0 ||
-                fileAttachCount > 0 ||
-                turn.branchFork ||
-                turn.label ||
-                turn.contextEdit ||
-                turn.counts.errors > 0) && (
-                <div className="flex items-center gap-1.5 flex-wrap text-[10px]">
-                  {imageAttachCount > 0 && (
-                    <span className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded bg-white border border-[#ECECEE] text-zinc-600">
-                      <ImageIcon className="w-2.5 h-2.5 text-zinc-400" />
-                      {imageAttachCount} 张附图
-                    </span>
-                  )}
-                  {fileAttachCount > 0 && (
-                    <span className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded bg-white border border-[#ECECEE] text-zinc-600">
-                      <Paperclip className="w-2.5 h-2.5 text-zinc-400" />
-                      {fileAttachCount} 份附件
-                    </span>
-                  )}
-                  {turn.branchFork && (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onOpenTreeDrawer?.();
-                      }}
-                      title={`该处共有 ${turn.branchFork.branchCount} 条分支（含 ${
-                        turn.branchFork.siblingCount
-                      } 条旁路）：\n${turn.branchFork.siblings
-                        .map((s) => `• ${s.preview}`)
-                        .join('\n')}\n点击打开分支树`}
-                      className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded bg-teal-50 border border-teal-200/80 text-teal-800 hover:bg-teal-100/70 transition-colors cursor-pointer"
-                    >
-                      <GitBranch className="w-2.5 h-2.5" />
-                      分支 ({turn.branchFork.branchCount})
-                    </button>
-                  )}
-                  {turn.label && (
-                    <span className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded bg-amber-50 border border-amber-200/70 text-amber-800">
-                      <Bookmark className="w-2.5 h-2.5" />
-                      {turn.label}
-                    </span>
-                  )}
-                  {turn.contextEdit && (
-                    <span className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded bg-zinc-100 text-zinc-500">
-                      <Scissors className="w-2.5 h-2.5" />
-                      {turn.contextEdit.mode === 'omitted' ? '已从后续上下文剔除' : '上下文已替换'}
-                    </span>
-                  )}
-                  {turn.counts.errors > 0 && (
-                    <span className="inline-flex items-center gap-0.5 px-1.5 py-[1px] rounded bg-rose-50 text-rose-700 font-medium">
-                      <AlertCircle className="w-2.5 h-2.5" />
-                      {turn.counts.errors} 异常
-                    </span>
-                  )}
-                </div>
-              )}
+              <span className="font-mono text-[11px] font-semibold text-zinc-400 shrink-0">
+                #{turn.turnNo}
+              </span>
+              <span
+                className="text-[12.5px] font-medium text-zinc-900 truncate flex-1"
+                title={turn.userPreview}
+              >
+                {turn.userPreview || '（继续执行）'}
+              </span>
             </div>
           </div>
 
-          {/* 右侧：模型名、耗时、流式呼吸与快捷定位对话 */}
-          <div className="flex items-center gap-1.5 shrink-0 text-[10.5px] text-zinc-400">
-            {turn.isStreaming && (
-              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-blue-50 text-blue-600 text-[10px] font-medium">
-                <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-pulse" />
-                运行中
+          {/* 轮次右侧克制附属信息（无重框药丸） */}
+          <div className="flex items-center gap-2 shrink-0 text-[11px] text-zinc-400">
+            {imageAttachCount > 0 && (
+              <span className="inline-flex items-center gap-0.5 text-zinc-500" title="附带图片">
+                <ImageIcon className="w-3 h-3 text-zinc-400" />
+                {imageAttachCount}
               </span>
             )}
-            {turn.modelLabel && (
-              <span
-                className="hidden sm:inline font-mono text-[10px] text-zinc-400 truncate max-w-[120px]"
-                title={turn.modelLabel}
+            {fileAttachCount > 0 && (
+              <span className="inline-flex items-center gap-0.5 text-zinc-500" title="关联附件">
+                <Paperclip className="w-3 h-3 text-zinc-400" />
+                {fileAttachCount}
+              </span>
+            )}
+            {turn.branchFork && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenTreeDrawer?.();
+                }}
+                title={`该处共有 ${turn.branchFork.branchCount} 条分支，点击打开分支树`}
+                className="inline-flex items-center gap-0.5 text-teal-700 hover:text-teal-900 cursor-pointer"
               >
-                {turn.modelLabel}
+                <GitBranch className="w-3 h-3" />
+                <span>分支 {turn.branchFork.branchCount}</span>
+              </button>
+            )}
+            {turn.label && (
+              <span className="inline-flex items-center gap-0.5 text-amber-700">
+                <Bookmark className="w-3 h-3" />
+                <span className="max-w-[72px] truncate">{turn.label}</span>
+              </span>
+            )}
+            {detailMode === 'simple' && turn.counts.thinking > 0 && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDetailModeChange('full');
+                }}
+                className="hidden sm:inline text-[10.5px] text-zinc-400 hover:text-violet-600 transition-colors cursor-pointer"
+                title="点击切至「全量」展开本轮思考推理步骤"
+              >
+                {turn.counts.thinking} 思考
+              </button>
+            )}
+            {turn.counts.errors > 0 && (
+              <span className="text-rose-600 font-medium">{turn.counts.errors} 异常</span>
+            )}
+            {turn.isStreaming && (
+              <span className="inline-flex items-center gap-1 text-blue-600 font-medium">
+                <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-pulse" />
+                运行中
               </span>
             )}
             {turnDur && (
@@ -1034,8 +1029,8 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
                   e.stopPropagation();
                   onJumpToChat(turn.jumpAnchor!);
                 }}
-                className="p-1 rounded-md text-zinc-400 hover:text-zinc-900 hover:bg-zinc-200/70 transition-colors cursor-pointer"
-                title="回到聊天流定位此轮对话"
+                className="p-1 rounded text-zinc-400 opacity-70 group-hover/turn:opacity-100 hover:text-zinc-900 hover:bg-zinc-200/70 transition-all cursor-pointer"
+                title="回到对话流定位此轮"
               >
                 <MessageSquare className="w-3 h-3" />
               </button>
@@ -1043,64 +1038,75 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
           </div>
         </div>
 
-        {/* 轮次内部：左侧 1px 引导线串联【AI 想】【AI 做】【AI 答】 */}
+        {/* 轮次平铺步骤列表 */}
         {!isCollapsed && (
-          <div className="px-3 py-2">
+          <div className="bg-white">
             {visibleItems.length === 0 ? (
-              <div className="ml-2 pl-3 border-l border-[#E4E4E7] py-1 text-[11.5px] text-zinc-400">
-                {turn.isStreaming ? '正在等待模型响应…' : '本轮无匹配筛选条件的步骤'}
+              <div className="pl-8 pr-4 py-2 text-[11.5px] text-zinc-400">
+                {turn.isStreaming
+                  ? '正在等待模型响应…'
+                  : detailMode === 'simple' && turn.collapsedItems.length > 0
+                    ? '本轮仅含中间思考步骤，切至「全量」可查看明细'
+                    : '本轮无匹配筛选条件的步骤'}
               </div>
             ) : (
-              <div className="ml-2 pl-3 border-l border-[#E4E4E7] space-y-1">
-                {visibleItems.map((item) => renderTimelineItem(item))}
-              </div>
+              visibleItems.map((item) => renderTimelineRow(item))
             )}
           </div>
         )}
-      </article>
+      </section>
     );
   };
 
-  /** 渲染纤薄中轴里程碑横幅 */
-  const renderMilestone = (m: TraceMilestoneBanner) => {
+  /** 渲染克制 30px 扁平里程碑行（彻底告别悬浮彩虹大胶囊，并自动去除与 badge 重复的前缀词） */
+  const renderMilestoneRow = (m: TraceMilestoneBanner) => {
     const isSelected = selectedNodeId === m.id;
+    let displayTitle = m.title;
+    if (m.badge) {
+      const escapedBadge = m.badge.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const stripped = displayTitle
+        .replace(new RegExp(`^${escapedBadge}[：:\\s·-]+`), '')
+        .replace(/^分支切换摘要[：:\\s]+/, '');
+      if (stripped.trim()) displayTitle = stripped.trim();
+    }
     return (
       <div
         key={m.id}
         data-trace-node-id={m.id}
-        className="flex items-center gap-2.5 py-0.5"
+        className="border-b border-[#F1F2F4]"
       >
-        <div className="flex-1 h-px bg-[#ECECEE]" />
         <button
           type="button"
           onClick={() => onSelectNode(m.id)}
-          className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-[11.5px] transition-all cursor-pointer max-w-[88%] ${getMilestoneToneClasses(
-            m.tone,
+          className={`relative w-full px-4 py-1.5 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer ${
             isSelected
-          )}`}
+              ? 'bg-[#F4F4F5] before:absolute before:left-0 before:top-0 before:bottom-0 before:w-[2px] before:bg-zinc-900'
+              : 'bg-[#FAFAFB]/60 hover:bg-[#F4F4F6]'
+          }`}
           title={m.subtitle ? `${m.title}\n${m.subtitle}` : m.title}
         >
-          {renderMilestoneIcon(m.kind)}
-          {m.badge && (
-            <span className="text-[10px] font-semibold opacity-80 shrink-0">{m.badge}</span>
-          )}
-          <span className="truncate font-medium">{m.title}</span>
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${getMilestoneDotClass(m.tone)}`} />
+            {m.badge && (
+              <span className="text-[11px] font-medium text-zinc-500 shrink-0">{m.badge}</span>
+            )}
+            <span className="text-[11.5px] text-zinc-700 truncate">{displayTitle}</span>
+          </div>
           {m.timestamp && (
-            <span className="text-[10px] font-mono opacity-60 shrink-0 hidden sm:inline">
+            <span className="text-[10.5px] font-mono text-zinc-400 shrink-0 tabular-nums">
               {formatTraceClock(m.timestamp)}
             </span>
           )}
         </button>
-        <div className="flex-1 h-px bg-[#ECECEE]" />
       </div>
     );
   };
 
-  const quickFilterPills: Array<{ id: StorylineQuickFilter; label: string }> = [
+  const quickFilterTabs: Array<{ id: StorylineQuickFilter; label: string }> = [
     { id: 'all', label: '全部' },
-    { id: 'tools', label: '只看动手' },
-    { id: 'files', label: '只看改文件' },
-    { id: 'errors', label: '只看报错' },
+    { id: 'tools', label: '动手' },
+    { id: 'files', label: '改文件' },
+    { id: 'errors', label: '报错' },
   ];
 
   const hasAnyStoryData =
@@ -1113,149 +1119,143 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
       : model.archivedCompaction?.archivedTurnCount || 0;
 
   return (
-    <section className="flex-1 min-h-0 flex flex-col gap-2.5">
-      {/* ==================== 1. 顶部紧凑控制栏 ==================== */}
-      <div className="rounded-xl border border-[#ECECEE] bg-white px-3 py-2 flex items-center justify-between gap-2 flex-wrap shrink-0">
-        {/* 搜索框 + 4 枚白话筛选胶囊 */}
-        <div className="flex items-center gap-2 flex-wrap flex-1 min-w-[220px]">
-          <div className="relative flex-1 min-w-[140px] max-w-[240px]">
-            <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="搜索步骤、文件或命令…"
-              className="w-full h-7 pl-7 pr-6 rounded-lg bg-[#F8F9FA] border border-[#ECECEE] focus:border-zinc-400 focus:bg-white outline-none text-[11.5px] text-zinc-800 placeholder:text-zinc-400 transition-colors"
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                onClick={() => setSearchQuery('')}
-                className="absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 text-zinc-400 hover:text-zinc-700 cursor-pointer"
-                title="清空搜索"
-              >
-                <X className="w-3 h-3" />
-              </button>
-            )}
-          </div>
-
-          <div className="flex items-center gap-1 flex-wrap">
-            {quickFilterPills.map((pill) => {
-              const active = quickFilter === pill.id;
-              return (
-                <button
-                  key={pill.id}
-                  type="button"
-                  onClick={() => setQuickFilter(pill.id)}
-                  className={`h-7 px-2.5 rounded-lg text-[11.5px] transition-colors cursor-pointer ${
-                    active
-                      ? pill.id === 'errors'
-                        ? 'bg-rose-50 text-rose-700 font-medium ring-1 ring-inset ring-rose-200'
-                        : 'bg-zinc-900 text-white font-medium'
-                      : 'bg-[#F8F9FA] text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900'
-                  }`}
-                >
-                  {pill.label}
-                </button>
-              );
-            })}
-
-            {activeTimeCategory && (
-              <button
-                type="button"
-                onClick={onClearTimeCategory}
-                className={`inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[11px] border cursor-pointer ${TIME_CATEGORY_STYLE[activeTimeCategory].activePillClass}`}
-                title="点击取消该耗时类目筛选"
-              >
-                <span>{TIME_CATEGORY_STYLE[activeTimeCategory].label}</span>
-                <X className="w-3 h-3" />
-              </button>
-            )}
-          </div>
+    <div className="flex-1 min-h-0 flex flex-col bg-white overflow-hidden">
+      {/* ==================== 极简 34px 搜索与筛选发丝栏 ==================== */}
+      <div className="h-[34px] px-3 border-b border-[#ECECEE] bg-white flex items-center justify-between gap-2 shrink-0">
+        {/* 无框极简搜索输入框 */}
+        <div className="flex items-center gap-1.5 flex-1 min-w-[120px]">
+          <Search className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="搜索步骤、文件或命令…"
+            className="w-full h-6 bg-transparent outline-none text-[12px] text-zinc-800 placeholder:text-zinc-400"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              className="p-0.5 text-zinc-400 hover:text-zinc-700 cursor-pointer shrink-0"
+              title="清空搜索"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
         </div>
 
-        {/* 右侧：本轮/全会话 + 全展/全折 + 底层状态微开关 */}
-        <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
-          <div className="inline-flex items-center p-0.5 rounded-lg bg-[#F1F2F4] text-[11px]">
-            <button
-              type="button"
-              onClick={() => onScopeChange('current_turn')}
-              className={`px-2 py-0.5 rounded-md transition-colors cursor-pointer ${
-                scope === 'current_turn'
-                  ? 'bg-white text-zinc-900 font-medium shadow-2xs'
-                  : 'text-zinc-500 hover:text-zinc-800'
-              }`}
-            >
-              本轮
-            </button>
-            <button
-              type="button"
-              onClick={() => onScopeChange('full_session')}
-              className={`px-2 py-0.5 rounded-md transition-colors cursor-pointer ${
-                scope === 'full_session'
-                  ? 'bg-white text-zinc-900 font-medium shadow-2xs'
-                  : 'text-zinc-500 hover:text-zinc-800'
-              }`}
-            >
-              全会话
-            </button>
-          </div>
+        {/* 右侧克制微筛选标签 */}
+        <div className="flex items-center gap-1 shrink-0">
+          {quickFilterTabs.map((tab) => {
+            const active = quickFilter === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setQuickFilter(tab.id)}
+                className={`h-[22px] px-2 rounded text-[11px] transition-colors cursor-pointer ${
+                  active
+                    ? tab.id === 'errors'
+                      ? 'bg-rose-50 text-rose-700 font-medium'
+                      : 'bg-[#F1F2F4] text-zinc-900 font-medium'
+                    : 'text-zinc-500 hover:text-zinc-800 hover:bg-[#F8F9FA]'
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
 
-          {allVisibleTurnIds.length > 0 && (
+          {activeTimeCategory && (
             <button
               type="button"
-              onClick={handleToggleCollapseAll}
-              className="inline-flex items-center gap-1 h-7 px-2 rounded-lg border border-[#ECECEE] bg-white hover:bg-[#F8F9FA] text-[11px] text-zinc-600 hover:text-zinc-900 transition-colors cursor-pointer"
-              title={areAllCollapsed ? '展开所有轮次卡片' : '折叠所有轮次卡片'}
+              onClick={onClearTimeCategory}
+              className={`inline-flex items-center gap-1 h-[22px] px-2 rounded text-[10.5px] border cursor-pointer ${TIME_CATEGORY_STYLE[activeTimeCategory].activePillClass}`}
+              title="点击取消该耗时类目筛选"
             >
-              {areAllCollapsed ? (
-                <>
-                  <ChevronsUpDown className="w-3 h-3" />
-                  <span>全展</span>
-                </>
-              ) : (
-                <>
-                  <ChevronsDownUp className="w-3 h-3" />
-                  <span>全折</span>
-                </>
-              )}
+              <span>{TIME_CATEGORY_STYLE[activeTimeCategory].label}</span>
+              <X className="w-2.5 h-2.5" />
             </button>
           )}
 
-          {model.lowLevelCustomCount > 0 && (
+          {detailMode === 'full' && model.lowLevelCustomCount > 0 && (
             <button
               type="button"
               onClick={() => setShowLowLevelCustom((v) => !v)}
-              className={`inline-flex items-center gap-1 h-7 px-2 rounded-lg border text-[11px] transition-colors cursor-pointer ${
+              className={`inline-flex items-center gap-1 h-[22px] px-2 rounded text-[10.5px] transition-colors cursor-pointer ${
                 showLowLevelCustom
-                  ? 'bg-zinc-900 text-white border-zinc-900'
-                  : 'bg-white text-zinc-500 border-[#ECECEE] hover:text-zinc-800 hover:bg-[#F8F9FA]'
+                  ? 'bg-[#F1F2F4] text-zinc-900 font-medium'
+                  : 'text-zinc-400 hover:text-zinc-700 hover:bg-[#F8F9FA]'
               }`}
-              title="切换是否显示扩展底层状态持久化条目（custom，不进入 LLM 上下文）"
+              title="显示/隐藏扩展底层状态条目（custom，不进入 LLM 上下文）"
             >
               <Database className="w-3 h-3" />
-              <span>底层状态 ({model.lowLevelCustomCount})</span>
+              <span>底层 {model.lowLevelCustomCount}</span>
             </button>
           )}
         </div>
       </div>
 
-      {/* ==================== 2. 故事线滚动主体 ==================== */}
-      <div ref={containerRef} className="space-y-3 pb-6">
-        {!hasAnyStoryData ? (
-          /* 空会话温暖引导（第 0 层仍展示已就绪的开局装备） */
-          <div className="rounded-xl border border-dashed border-[#ECECEE] bg-[#F8F9FA]/50 px-6 py-12 text-center space-y-2">
-            <div className="w-9 h-9 mx-auto rounded-full bg-white border border-[#ECECEE] flex items-center justify-center text-zinc-400">
-              <Wrench className="w-4 h-4" />
+      {/* ==================== 扁平故事线独立滚动区 ==================== */}
+      <div ref={scrollContainerRef} className="flex-1 min-h-0 overflow-y-auto bg-white">
+        {/* 第 0 行：开局装配（固定 1 行收口，点此在右侧检查器完整查看规矩/工具/技能/系统提示词） */}
+        <div
+          data-trace-node-id={loadoutTargetId}
+          className="border-b border-[#ECECEE]"
+        >
+          <button
+            type="button"
+            onClick={() => onSelectNode(loadoutTargetId)}
+            className={`relative w-full px-4 py-2 flex items-center justify-between gap-2 text-left transition-colors cursor-pointer ${
+              isLoadoutRowSelected
+                ? 'bg-[#F4F4F5] before:absolute before:left-0 before:top-0 before:bottom-0 before:w-[2px] before:bg-zinc-900'
+                : 'bg-white hover:bg-[#FAFAFA]'
+            }`}
+            title="点击在右侧检查器查看本场开局装配（模型、规矩 AGENTS.md、工具箱、技能点亮状态与系统提示词）"
+          >
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              <Cpu className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+              <span className="text-[12px] font-medium text-zinc-800 shrink-0">开局装配</span>
+              <span className="font-mono text-[11px] text-zinc-500 truncate max-w-[170px]">
+                {modelDisplay}
+              </span>
+              <span className="text-[11px] text-zinc-400 shrink-0 hidden sm:inline">
+                ({thinkingDisplay})
+              </span>
+              <span className="text-zinc-300 shrink-0 hidden md:inline">·</span>
+              <span className="text-[11px] text-zinc-400 truncate hidden md:inline">
+                规矩 {loadout.ruleFiles.length} · 工具 {loadout.activeTools.length} · 技能{' '}
+                {litSkillCount}/{loadout.skills.length}
+                {workspaceShort ? ` · ${workspaceShort}` : ''}
+              </span>
             </div>
-            <p className="text-[13px] font-medium text-zinc-700">本场会话尚未产生执行轨迹</p>
-            <p className="text-[12px] text-zinc-400 max-w-[360px] mx-auto leading-relaxed">
-              发送第一条消息后，这里将按「你问 → AI 想 → AI 做 → AI 答」实时呈现每一步思考、工具调用、代码 Diff 与耗时分布。
+
+            <div className="flex items-center gap-2 shrink-0 text-[11px]">
+              {hotPatches.length > 0 && (
+                <span className="inline-flex items-center gap-1 text-violet-600 font-medium">
+                  <Zap className="w-3 h-3" />
+                  热变更 {hotPatches.length}
+                </span>
+              )}
+              <ChevronRight className="w-3.5 h-3.5 text-zinc-300" />
+            </div>
+          </button>
+        </div>
+
+        {/* 主体故事流 */}
+        {!hasAnyStoryData ? (
+          <div className="px-6 py-16 text-center space-y-2">
+            <div className="w-8 h-8 mx-auto rounded-full bg-[#F8F9FA] border border-[#ECECEE] flex items-center justify-center text-zinc-400">
+              <Wrench className="w-3.5 h-3.5" />
+            </div>
+            <p className="text-[13px] font-medium text-zinc-700">尚未产生执行轨迹</p>
+            <p className="text-[12px] text-zinc-400 max-w-[320px] mx-auto leading-relaxed">
+              在「对话」中发送第一条消息后，这里会按轮次实时记录每一步动手、思考、代码修改与耗时占比。
             </p>
           </div>
         ) : totalRenderedCount === 0 ? (
-          <div className="rounded-xl border border-[#ECECEE] bg-[#F8F9FA]/50 px-6 py-10 text-center space-y-2">
-            <p className="text-[12.5px] text-zinc-500">当前搜索或筛选条件下暂无匹配步骤</p>
+          <div className="px-6 py-12 text-center space-y-2">
+            <p className="text-[12.5px] text-zinc-500">当前筛选条件下暂无匹配步骤</p>
             <button
               type="button"
               onClick={() => {
@@ -1263,78 +1263,77 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
                 setQuickFilter('all');
                 onClearTimeCategory();
               }}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-[#ECECEE] text-[11.5px] text-zinc-700 hover:border-zinc-300 cursor-pointer"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#ECECEE] text-[11.5px] text-zinc-700 hover:bg-[#F8F9FA] cursor-pointer"
             >
-              重置筛选条件
+              重置筛选
             </button>
           </div>
         ) : (
           <>
-            {/* 压缩前早期历史归档夹（默认折叠，点击展开无损回看第 1~K 轮） */}
+            {/* 压缩前早期历史：低调单行折叠条（无刺眼黄框） */}
             {scope === 'full_session' &&
               model.archivedStoryStream.length > 0 &&
               filterStream.archived.length > 0 && (
-                <div className="rounded-xl border border-amber-200/80 bg-amber-50/35 overflow-hidden">
-                  <div className="px-3 py-2 flex items-center justify-between gap-2 flex-wrap">
+                <div className="border-b border-[#ECECEE]">
+                  <div className="px-3.5 py-2 bg-[#FAFAFA] flex items-center justify-between gap-2">
                     <button
                       type="button"
                       onClick={() => setArchivedOpen((v) => !v)}
-                      className="flex items-center gap-2 min-w-0 text-left text-[12px] font-medium text-amber-950 hover:text-amber-900 cursor-pointer flex-1"
+                      className="flex items-center gap-1.5 min-w-0 flex-1 text-left text-[12px] text-zinc-600 hover:text-zinc-900 cursor-pointer"
                     >
                       {archivedOpen ? (
-                        <ChevronDown className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                        <ChevronDown className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
                       ) : (
-                        <ChevronRight className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                        <ChevronRight className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
                       )}
-                      <Archive className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                      <span className="truncate">
-                        已压缩归档的早期历史（第 1~{archivedLastTurnNo} 轮
-                        {model.archivedCompaction?.tokensBefore
-                          ? ` · 释放前 ${formatTokenCount(model.archivedCompaction.tokensBefore)} tokens`
-                          : ''}
-                        ）
+                      <Archive className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                      <span className="truncate font-medium text-zinc-700">
+                        压缩前早期历史 · 第 1~{archivedLastTurnNo} 轮
                       </span>
-                    </button>
-
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      {typeof model.archivedCompaction?.savedPercent === 'number' && (
-                        <span className="px-1.5 py-0.5 rounded-full bg-amber-100/80 text-amber-800 text-[10px] font-medium">
-                          省出 {model.archivedCompaction.savedPercent}%
+                      {model.archivedCompaction?.tokensBefore && (
+                        <span className="text-[11px] text-zinc-400 shrink-0 hidden sm:inline">
+                          释放前 {formatTokenCount(model.archivedCompaction.tokensBefore)}
                         </span>
                       )}
-                      {model.archivedCompaction?.nodeId && (
-                        <button
-                          type="button"
-                          onClick={() => onSelectNode(model.archivedCompaction!.nodeId)}
-                          className="px-2 py-0.5 rounded-md bg-white border border-amber-200/80 text-[10.5px] text-amber-900 hover:bg-amber-50 cursor-pointer"
-                        >
-                          查看摘要
-                        </button>
+                      {typeof model.archivedCompaction?.savedPercent === 'number' && (
+                        <span className="text-[11px] text-emerald-700 shrink-0">
+                          省 {model.archivedCompaction.savedPercent}%
+                        </span>
                       )}
-                    </div>
+                    </button>
+
+                    {model.archivedCompaction?.nodeId && (
+                      <button
+                        type="button"
+                        onClick={() => onSelectNode(model.archivedCompaction!.nodeId)}
+                        className="text-[11px] text-zinc-500 hover:text-zinc-900 shrink-0 cursor-pointer"
+                      >
+                        查看摘要
+                      </button>
+                    )}
                   </div>
 
                   {archivedOpen && (
-                    <div className="px-3 pb-3 pt-2 border-t border-amber-200/60 bg-white/75 space-y-2.5">
+                    <div className="border-t border-[#F1F2F4] border-l-2 border-l-zinc-200 ml-2">
                       {filterStream.archived.map((el) =>
                         el.kind === 'turn'
-                          ? renderTurnCard(el.turn, el.visibleItems)
-                          : renderMilestone(el.milestone)
+                          ? renderTurnSection(el.turn, el.visibleItems)
+                          : renderMilestoneRow(el.milestone)
                       )}
                     </div>
                   )}
                 </div>
               )}
 
-            {/* 当前活跃故事流（按真实时序混排轮次卡片与里程碑横幅） */}
+            {/* 当前活跃故事流 */}
             {filterStream.active.map((el) =>
               el.kind === 'turn'
-                ? renderTurnCard(el.turn, el.visibleItems)
-                : renderMilestone(el.milestone)
+                ? renderTurnSection(el.turn, el.visibleItems)
+                : renderMilestoneRow(el.milestone)
             )}
           </>
         )}
       </div>
-    </section>
+    </div>
   );
 };
