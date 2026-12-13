@@ -360,9 +360,13 @@ export const BrowserDrawer: React.FC<BrowserDrawerProps> = ({
         <button
           type="button"
           onClick={() => {
+            pendingUrlRef.current = null;
             setCurrentUrl('');
             setUrlInput('');
             setPageTitle('内置浏览器');
+            setCanGoBack(false);
+            setCanGoForward(false);
+            setIsLoading(false);
             setLoadError(null);
           }}
           className="p-1.5 rounded-md text-zinc-500 hover:bg-zinc-200/60 hover:text-zinc-900 cursor-pointer"

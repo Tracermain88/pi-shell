@@ -161,11 +161,20 @@ function highlightCodeLines(code: string, langRaw: string): React.ReactNode {
 const FILE_EXT_WHITELIST =
   /\.(tsx|ts|jsx|js|mjs|cjs|json|jsonl|md|markdown|mdx|txt|html|htm|css|scss|py|go|rs|java|cpp|cs|sql|sh|ps1|bat|yml|yaml|toml|xml|svg|png|jpg|jpeg|webp|gif|pdf|csv)$/i;
 
+/** 常见技术名词（防止把 `Node.js` / `Next.js` / `Vue.js` 等误判成可点击预览的本地文件） */
+const COMMON_FRAMEWORK_NAMES = new Set([
+  'node.js', 'next.js', 'nuxt.js', 'vue.js', 'react.js', 'three.js', 'express.js',
+  'electron.js', 'vite.js', 'nest.js', 'angular.js', 'svelte.js', 'chart.js',
+  'd3.js', 'p5.js', 'pixi.js', 'anime.js', 'babylon.js', 'socket.io', 'bun.sh',
+  'deno.ts', 'astro.js', 'remix.js', 'gatsby.js', 'solid.js', 'alpine.js',
+]);
+
 export function isLikelyLocalFilePath(s: string): boolean {
   const t = s.trim();
   if (!t || t.length > 220) return false;
   if (/[\s()[\]{}=<>'"*?|]/.test(t)) return false;
   if (/^https?:\/\//i.test(t)) return false;
+  if (COMMON_FRAMEWORK_NAMES.has(t.toLowerCase())) return false;
   const withoutDrive = t.replace(/^[a-zA-Z]:[\\/]/, '');
   if (withoutDrive.includes(':')) return false;
   if (!FILE_EXT_WHITELIST.test(withoutDrive)) return false;
@@ -217,24 +226,30 @@ function renderInlineMarkdown(raw: string, callbacks: InlineCallbacks): React.Re
     } else if (match[2]) {
       const label = match[3];
       const href = match[4];
-      if (/^file:\/\//i.test(href)) {
+      const isHttp = /^https?:\/\//i.test(href);
+      const isFileUrl = /^file:\/\//i.test(href);
+      const isUnsafeProto = /^(javascript|vbscript|data):/i.test(href);
+      const isRelativeLocalFile = !isHttp && !isFileUrl && !isUnsafeProto && !href.startsWith('#') && isLikelyLocalFilePath(href.replace(/^\.\//, ''));
+
+      if (isFileUrl || isRelativeLocalFile) {
+        const previewTarget = isRelativeLocalFile ? href.replace(/^\.\//, '') : href;
         nodes.push(
           <button
             key={keySeq++}
             type="button"
-            data-file-path={href}
+            data-file-path={previewTarget}
             onClick={(e) => {
               e.preventDefault();
-              callbacks.onPreviewFile?.(href);
+              callbacks.onPreviewFile?.(previewTarget);
             }}
             className="inline-flex items-center gap-1 px-1.5 py-[1px] mx-0.5 rounded-md bg-zinc-100 hover:bg-zinc-200/80 border border-zinc-200/80 text-[12.5px] font-mono text-zinc-800 align-baseline cursor-pointer transition-colors"
-            title={`点击在右侧预览文件（右键更多选项）\n${href}`}
+            title={`点击在右侧预览文件（右键更多选项）\n${previewTarget}`}
           >
             <FileText className="w-3 h-3 text-zinc-500 shrink-0" />
             <span>{label}</span>
           </button>
         );
-      } else {
+      } else if (isHttp) {
         nodes.push(
           <a
             key={keySeq++}
@@ -254,6 +269,9 @@ function renderInlineMarkdown(raw: string, callbacks: InlineCallbacks): React.Re
             {label}
           </a>
         );
+      } else {
+        // 锚点或非安全协议按纯文本展示，不拉起外部或内置浏览器
+        nodes.push(<React.Fragment key={keySeq++}>{label}</React.Fragment>);
       }
     } else if (match[5]) {
       let url = match[5];
@@ -331,6 +349,7 @@ type MarkdownBlock =
   | {
       type: 'list';
       ordered: boolean;
+      start?: number;
       items: Array<{ text: string; indent: number; checked?: boolean }>;
     }
   | { type: 'paragraph'; text: string };
@@ -360,11 +379,12 @@ function splitTableRow(line: string): string[] {
   return cells;
 }
 
-function parseTableSeparator(line: string): TableAlign[] | null {
+function parseTableSeparator(line: string, expectedCols?: number): TableAlign[] | null {
   const trimmed = line.trim();
-  if (!trimmed.includes('|') && !trimmed.includes('-')) return null;
+  if (!trimmed.includes('|') || !trimmed.includes('-')) return null;
   const cells = splitTableRow(trimmed);
   if (cells.length === 0) return null;
+  if (expectedCols && cells.length !== expectedCols) return null;
   const aligns: TableAlign[] = [];
   for (const cell of cells) {
     if (!/^:?-{2,}:?$/.test(cell)) return null;
@@ -385,12 +405,16 @@ function parseMarkdownBlocks(rawText: string): MarkdownBlock[] {
     const l = lines[idx];
     const t = l.trim();
     if (!t) return true;
-    if (/^```/.test(t)) return true;
-    if (/^#{1,4}\s+/.test(t)) return true;
+    if (/^`{3,}/.test(t)) return true;
+    if (/^#{1,6}\s+/.test(t)) return true;
     if (/^(-{3,}|\*{3,}|_{3,})$/.test(t)) return true;
     if (/^>\s?/.test(t)) return true;
     if (/^\s*([-*+]|\d+\.)\s+/.test(l)) return true;
-    if (t.includes('|') && idx + 1 < lines.length && parseTableSeparator(lines[idx + 1])) {
+    if (
+      t.includes('|') &&
+      idx + 1 < lines.length &&
+      parseTableSeparator(lines[idx + 1], splitTableRow(l).length)
+    ) {
       return true;
     }
     return false;
@@ -405,17 +429,19 @@ function parseMarkdownBlocks(rawText: string): MarkdownBlock[] {
       continue;
     }
 
-    // 1. 围栏代码块 ```lang
-    const fenceMatch = /^```([^\s`]*)\s*$/.exec(trimmed);
+    // 1. 围栏代码块（支持 ``` / ```` 及带额外元信息如 ```ts title="x"）
+    const fenceMatch = /^(`{3,})\s*([A-Za-z0-9_+#.-]*)(?:\s+.*)?$/.exec(trimmed);
     if (fenceMatch) {
-      const lang = fenceMatch[1] || 'code';
+      const fenceMarker = fenceMatch[1];
+      const lang = fenceMatch[2] || 'code';
+      const closeRe = new RegExp(`^\`{${fenceMarker.length},}\\s*$`);
       const codeLines: string[] = [];
       i++;
-      while (i < lines.length && !/^```\s*$/.test(lines[i].trim())) {
+      while (i < lines.length && !closeRe.test(lines[i].trim())) {
         codeLines.push(lines[i]);
         i++;
       }
-      if (i < lines.length) i++; // 跳过闭合 ```
+      if (i < lines.length) i++;
       blocks.push({ type: 'code', lang, value: codeLines.join('\n') });
       continue;
     }
@@ -427,23 +453,24 @@ function parseMarkdownBlocks(rawText: string): MarkdownBlock[] {
       continue;
     }
 
-    // 3. 标题 # ~ ####
-    const headingMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
+    // 3. 标题 # ~ ######（5-6 级归入 4 级视觉层级）
+    const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
     if (headingMatch) {
+      const lvl = Math.min(4, headingMatch[1].length) as 1 | 2 | 3 | 4;
       blocks.push({
         type: 'heading',
-        level: headingMatch[1].length as 1 | 2 | 3 | 4,
+        level: lvl,
         text: headingMatch[2].replace(/\s+#+$/, '').trim(),
       });
       i++;
       continue;
     }
 
-    // 4. GFM 表格
+    // 4. GFM 表格（严格校验表头列数与分隔线列数匹配，防止误伤普通文本）
     if (trimmed.includes('|') && i + 1 < lines.length) {
-      const aligns = parseTableSeparator(lines[i + 1]);
+      const headers = splitTableRow(line);
+      const aligns = parseTableSeparator(lines[i + 1], headers.length);
       if (aligns) {
-        const headers = splitTableRow(line);
         const rows: string[][] = [];
         i += 2;
         while (i < lines.length) {
@@ -470,9 +497,10 @@ function parseMarkdownBlocks(rawText: string): MarkdownBlock[] {
 
     // 6. 无序 / 有序 / 任务列表
     const ulMatch = /^(\s*)[-*+]\s+(.*)$/.exec(line);
-    const olMatch = /^(\s*)\d+\.\s+(.*)$/.exec(line);
+    const olMatch = /^(\s*)(\d+)\.\s+(.*)$/.exec(line);
     if (ulMatch || olMatch) {
       const ordered = Boolean(olMatch);
+      const start = olMatch ? parseInt(olMatch[2], 10) : undefined;
       const items: Array<{ text: string; indent: number; checked?: boolean }> = [];
       while (i < lines.length) {
         const cur = lines[i];
@@ -489,7 +517,7 @@ function parseMarkdownBlocks(rawText: string): MarkdownBlock[] {
         items.push({ text: itemText, indent, checked });
         i++;
       }
-      blocks.push({ type: 'list', ordered, items });
+      blocks.push({ type: 'list', ordered, start, items });
       continue;
     }
 
@@ -660,7 +688,11 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
         if (block.type === 'list') {
           if (block.ordered) {
             return (
-              <ol key={idx} className="pl-5 space-y-1 list-decimal marker:text-zinc-400">
+              <ol
+                key={idx}
+                start={block.start && block.start !== 1 ? block.start : undefined}
+                className="pl-5 space-y-1 list-decimal marker:text-zinc-400"
+              >
                 {block.items.map((item, itemIdx) => (
                   <li
                     key={itemIdx}

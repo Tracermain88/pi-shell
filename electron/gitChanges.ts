@@ -17,6 +17,7 @@ export type GitFileChangeKind = 'modified' | 'added' | 'deleted' | 'renamed' | '
 
 export interface GitChangedFile {
   relPath: string;
+  oldPath?: string;
   absPath: string;
   basename: string;
   dirLabel: string;
@@ -155,8 +156,11 @@ function countUntrackedLines(absPath: string): { lines: number; isBinary: boolea
     const sampleSize = Math.min(stat.size, 8192);
     const fd = fs.openSync(absPath, 'r');
     const sample = Buffer.alloc(sampleSize);
-    fs.readSync(fd, sample, 0, sampleSize, 0);
-    fs.closeSync(fd);
+    try {
+      fs.readSync(fd, sample, 0, sampleSize, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
     for (let i = 0; i < sample.length; i++) {
       if (sample[i] === 0) return { lines: 0, isBinary: true };
     }
@@ -215,8 +219,10 @@ export async function getGitWorkspaceStatus(cwd: string): Promise<GitWorkspaceSt
     const x = rec[0];
     const y = rec[1];
     let relPath = rec.slice(3);
-    // 重命名/拷贝在 porcelain -z 中后跟原路径 token
+    let oldPath: string | undefined;
+    // 重命名/拷贝在 porcelain -z 中后跟原路径 token，必须保留供安全撤销使用
     if ((x === 'R' || x === 'C' || y === 'R' || y === 'C') && i + 1 < tokens.length) {
+      oldPath = tokens[i + 1].replace(/\\/g, '/');
       i += 1;
     }
     relPath = relPath.replace(/\\/g, '/');
@@ -251,6 +257,7 @@ export async function getGitWorkspaceStatus(cwd: string): Promise<GitWorkspaceSt
 
     files.push({
       relPath,
+      oldPath,
       absPath,
       basename,
       dirLabel,
@@ -401,8 +408,11 @@ export async function getGitFileDiff(
       const truncated = stat.size > MAX_DIFF_BYTES;
       const fd = fs.openSync(absPath, 'r');
       const buf = Buffer.alloc(Math.min(stat.size, MAX_DIFF_BYTES));
-      fs.readSync(fd, buf, 0, buf.length, 0);
-      fs.closeSync(fd);
+      try {
+        fs.readSync(fd, buf, 0, buf.length, 0);
+      } finally {
+        fs.closeSync(fd);
+      }
       const rawLines = buf.toString('utf8').split(/\r?\n/);
       const capped = rawLines.slice(0, MAX_DIFF_LINES);
       const lines: GitDiffLine[] = [
@@ -446,6 +456,19 @@ export async function getGitFileDiff(
     diffRes = await runGit(repoRoot, ['diff', '--unified=3', '--', cleanRel]);
   }
 
+  if (!diffRes.ok && !diffRes.stdout) {
+    return {
+      ok: false,
+      relPath: cleanRel,
+      absPath,
+      status,
+      added: 0,
+      removed: 0,
+      lines: [],
+      error: diffRes.stderr || '读取 Git Diff 失败',
+    };
+  }
+
   const parsed = parseUnifiedDiff(diffRes.stdout || '');
   return {
     ok: true,
@@ -464,7 +487,8 @@ export async function getGitFileDiff(
 export async function discardGitFileChanges(
   cwd: string,
   relPath: string,
-  status: GitFileChangeKind
+  status: GitFileChangeKind,
+  oldPath?: string
 ): Promise<{ success: boolean; error?: string }> {
   const rootRes = await runGit(cwd, ['rev-parse', '--show-toplevel']);
   if (!rootRes.ok || !rootRes.stdout.trim()) {
@@ -493,8 +517,11 @@ export async function discardGitFileChanges(
   }
 
   if (status === 'added') {
-    // 刚 git add 的新文件：先撤出暂存区，再安全移入回收站
-    await runGit(repoRoot, ['reset', 'HEAD', '--', cleanRel]);
+    // 刚 git add 的新文件：先撤出暂存区（空仓尚无 HEAD 时回退 git rm --cached），再安全移入回收站
+    const resetRes = await runGit(repoRoot, ['reset', 'HEAD', '--', cleanRel]);
+    if (!resetRes.ok) {
+      await runGit(repoRoot, ['rm', '--cached', '--', cleanRel]);
+    }
     try {
       if (fs.existsSync(absPath)) {
         await shell.trashItem(absPath);
@@ -506,6 +533,27 @@ export async function discardGitFileChanges(
         error: err instanceof Error ? err.message : '撤销新增文件失败',
       };
     }
+  }
+
+  if (status === 'renamed' && oldPath) {
+    const cleanOld = oldPath.replace(/\\/g, '/');
+    const oldAbs = path.resolve(repoRoot, cleanOld);
+    if (!isInsideRepo(repoRoot, oldAbs)) {
+      return { success: false, error: '原文件路径超出工作区范围' };
+    }
+    await runGit(repoRoot, ['reset', 'HEAD', '--', cleanRel, cleanOld]);
+    const restoreOld = await runGit(repoRoot, ['checkout', '--', cleanOld]);
+    if (!restoreOld.ok) {
+      return { success: false, error: restoreOld.stderr || '恢复重命名前的原文件失败' };
+    }
+    if (absPath.toLowerCase() !== oldAbs.toLowerCase() && fs.existsSync(absPath)) {
+      try {
+        await shell.trashItem(absPath);
+      } catch {
+        // 忽略回收站失败
+      }
+    }
+    return { success: true };
   }
 
   // 普通修改/删除：先取消暂存再签出 HEAD 版本

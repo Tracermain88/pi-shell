@@ -947,7 +947,8 @@ export interface PiShellApi {
   discardGitFile?: (
     relPath: string,
     status: GitFileChangeKind,
-    cwd?: string
+    cwd?: string,
+    oldPath?: string
   ) => Promise<{ success: boolean; error?: string }>;
   commitGitChanges?: (
     message: string,
@@ -1068,6 +1069,7 @@ export type GitFileChangeKind = 'modified' | 'added' | 'deleted' | 'renamed' | '
 
 export interface GitChangedFile {
   relPath: string;
+  oldPath?: string;
   absPath: string;
   basename: string;
   dirLabel: string;

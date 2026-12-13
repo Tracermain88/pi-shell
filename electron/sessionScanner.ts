@@ -198,7 +198,7 @@ function buildSnippet(text: string, needleLower: string): string {
 }
 
 /**
- * 直读原生 .jsonl 会话目录进行全局标题与正文全文检索（绝不建私有数据库）
+ * 直读原生 .jsonl 会话目录进行单遍全局标题与正文全文检索（零重复读盘、绝不建私有数据库）
  */
 export function searchNativeSessions(
   agentDir: string,
@@ -207,74 +207,119 @@ export function searchNativeSessions(
   limit = 24
 ): NativeSessionSearchHit[] {
   const needle = (query || '').trim().toLowerCase();
-  const all = scanNativeSessions(agentDir, undefined, archivedSessionIds);
-  if (!needle) {
-    return all.slice(0, limit).map((session) => ({
-      session,
-      matchType: 'title',
-      snippet: session.cwd || '',
-    }));
-  }
+  const sessionsRoot = path.join(agentDir, 'sessions');
+  if (!fs.existsSync(sessionsRoot)) return [];
+
+  // 1. 仅按 mtime 快速收集文件路径并倒序排序（避免无谓读盘）
+  const fileEntries: Array<{ filePath: string; mtimeMs: number; size: number }> = [];
+  const walk = (dir: string) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath);
+      } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
+        try {
+          const stat = fs.statSync(fullPath);
+          fileEntries.push({ filePath: fullPath, mtimeMs: stat.mtimeMs, size: stat.size });
+        } catch {
+          // 忽略
+        }
+      }
+    }
+  };
+  walk(sessionsRoot);
+  fileEntries.sort((a, b) => b.mtimeMs - a.mtimeMs);
 
   const hits: NativeSessionSearchHit[] = [];
 
-  for (const session of all) {
+  for (const item of fileEntries) {
     if (hits.length >= limit) break;
+    if (item.size > 4 * 1024 * 1024) continue;
 
-    // 1. 优先匹配标题或工作区路径
-    if (
-      session.title.toLowerCase().includes(needle) ||
-      session.cwd.toLowerCase().includes(needle)
-    ) {
-      hits.push({
-        session,
-        matchType: 'title',
-        snippet: session.cwd || '',
-      });
+    let raw: string;
+    try {
+      raw = fs.readFileSync(item.filePath, 'utf8');
+    } catch {
       continue;
     }
 
-    // 2. 检索原生 .jsonl 里的用户与助手文本正文（单文件超过 4MB 跳过防卡顿）
-    try {
-      const stat = fs.statSync(session.filePath);
-      if (stat.size > 4 * 1024 * 1024) continue;
-      const raw = fs.readFileSync(session.filePath, 'utf8');
-      if (!raw.toLowerCase().includes(needle)) continue;
+    // 有搜索词且整个文件原始字节都不含关键词时，直接 O(1) 跳过 JSON 解析！
+    if (needle && !raw.toLowerCase().includes(needle)) {
+      continue;
+    }
 
-      const lines = raw.split('\n');
-      let matchedSnippet = '';
-      for (let i = 1; i < lines.length; i++) {
-        const line = lines[i];
-        if (!line || !line.toLowerCase().includes(needle)) continue;
-        try {
-          const entry = JSON.parse(line) as {
-            type?: string;
-            message?: { role?: string; content?: unknown };
-          };
+    const lines = raw.split('\n').filter((l) => l.trim().length > 0);
+    if (lines.length === 0) continue;
+
+    let header: { type?: string; id?: string; cwd?: string };
+    try {
+      header = JSON.parse(lines[0]) as { type?: string; id?: string; cwd?: string };
+    } catch {
+      continue;
+    }
+    if (header.type !== 'session' || !header.id) continue;
+
+    let sessionName = '';
+    let firstUserPrompt = '';
+    let matchedSnippet = '';
+
+    for (let i = 1; i < lines.length; i++) {
+      const line = lines[i];
+      try {
+        const entry = JSON.parse(line) as {
+          type?: string;
+          name?: string;
+          message?: { role?: string; content?: unknown };
+        };
+        if (entry.type === 'session_info' && typeof entry.name === 'string' && entry.name.trim()) {
+          sessionName = entry.name.trim();
+        } else if (entry.type === 'message' && entry.message) {
+          if (!firstUserPrompt && entry.message.role === 'user') {
+            firstUserPrompt = extractUserText(entry.message.content);
+          }
           if (
-            entry.type === 'message' &&
-            (entry.message?.role === 'user' || entry.message?.role === 'assistant')
+            needle &&
+            !matchedSnippet &&
+            (entry.message.role === 'user' || entry.message.role === 'assistant')
           ) {
             const text = extractSearchableMessageText(entry.message.content);
             if (text.toLowerCase().includes(needle)) {
               matchedSnippet = buildSnippet(text, needle);
-              break;
             }
           }
-        } catch {
-          // 跳过半行或非 JSON 行
         }
+      } catch {
+        // 容错跳过半行
       }
+    }
 
-      if (matchedSnippet) {
-        hits.push({
-          session,
-          matchType: 'content',
-          snippet: matchedSnippet,
-        });
-      }
-    } catch {
-      // 忽略单文件读取失败
+    const cleanedPrompt = firstUserPrompt
+      .replace(/^Attached files in workspace \(read as needed\):[\s\S]*?\n\n/, '')
+      .trim();
+    const title =
+      sessionName || (cleanedPrompt ? cleanedPrompt.replace(/\s+/g, ' ').slice(0, 48) : '空白会话');
+    const cwd = header.cwd || '';
+
+    const session: NativeSessionSummary = {
+      filePath: item.filePath,
+      sessionId: header.id,
+      cwd,
+      title,
+      updatedAt: item.mtimeMs,
+      entryCount: Math.max(0, lines.length - 1),
+      archived: Boolean(archivedSessionIds?.has(header.id)),
+    };
+
+    if (!needle || title.toLowerCase().includes(needle) || cwd.toLowerCase().includes(needle)) {
+      hits.push({ session, matchType: 'title', snippet: cwd });
+    } else if (matchedSnippet) {
+      hits.push({ session, matchType: 'content', snippet: matchedSnippet });
     }
   }
 

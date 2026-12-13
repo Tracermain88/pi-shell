@@ -13,6 +13,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
+import { pathToFileURL } from 'url';
 import { BrowserWindow, webContents } from 'electron';
 
 export interface BuiltinConsoleEntry {
@@ -29,9 +30,7 @@ interface PendingNavWaiter {
 }
 
 function toStandardFileUrl(absPath: string): string {
-  const normalized = absPath.replace(/\\/g, '/');
-  const prefixed = normalized.startsWith('/') ? normalized : `/${normalized}`;
-  return `file://${encodeURI(prefixed)}`;
+  return pathToFileURL(path.resolve(absPath)).href;
 }
 
 function normalizeTargetUrl(rawUrl?: string, rawFilePath?: string, cwd?: string): string {
@@ -327,7 +326,17 @@ export class BuiltinBrowserBridge {
           });
           return;
         }
-        const evalResult = await wc.executeJavaScript(script, true);
+        let evalTimer: NodeJS.Timeout | null = null;
+        const evalResult = await Promise.race([
+          wc.executeJavaScript(script, true),
+          new Promise<never>((_resolve, reject) => {
+            evalTimer = setTimeout(() => {
+              reject(new Error('页面脚本执行超时（15 秒），请检查是否存在未结束的异步等待'));
+            }, 15000);
+          }),
+        ]).finally(() => {
+          if (evalTimer) clearTimeout(evalTimer);
+        });
         let serialized: unknown = evalResult;
         try {
           JSON.stringify(evalResult);
@@ -353,8 +362,12 @@ export class BuiltinBrowserBridge {
           });
           return;
         }
-        // 给浏览器 120ms 缓冲确保最新一帧已绘制完成
+        // 给浏览器 120ms 缓冲确保最新一帧已绘制完成，之后复检销毁态防竞态报错
         await new Promise((r) => setTimeout(r, 120));
+        if (wc.isDestroyed()) {
+          sendJson(400, { ok: false, error: '内置浏览器在截图期间已关闭' });
+          return;
+        }
         const image = await wc.capturePage();
         const pngBuf = image.toPNG();
         sendJson(200, {

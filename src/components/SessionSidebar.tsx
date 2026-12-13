@@ -162,6 +162,19 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
     return () => document.removeEventListener('mousedown', handleOutside);
   }, [isWorkspaceMenuOpen, openMenuSessionId]);
 
+  /** 按 sessionId / 规范化文件路径索引后台并发 Worker 状态（必须在任何早退 return 之前调用，遵守 React Hooks 规则） */
+  const badgeLookup = useMemo(() => {
+    const byId = new Map<string, WorkerSessionBadge>();
+    const byFile = new Map<string, WorkerSessionBadge>();
+    for (const b of workerBadges) {
+      if (b.sessionId) byId.set(b.sessionId, b);
+      if (b.sessionFile) {
+        byFile.set(b.sessionFile.replace(/\//g, '\\').toLowerCase(), b);
+      }
+    }
+    return { byId, byFile };
+  }, [workerBadges]);
+
   if (collapsed) {
     return null;
   }
@@ -179,19 +192,6 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
     }
     setRenamingId(null);
   };
-
-  /** 按 sessionId / 规范化文件路径索引后台并发 Worker 状态 */
-  const badgeLookup = useMemo(() => {
-    const byId = new Map<string, WorkerSessionBadge>();
-    const byFile = new Map<string, WorkerSessionBadge>();
-    for (const b of workerBadges) {
-      if (b.sessionId) byId.set(b.sessionId, b);
-      if (b.sessionFile) {
-        byFile.set(b.sessionFile.replace(/\//g, '\\').toLowerCase(), b);
-      }
-    }
-    return { byId, byFile };
-  }, [workerBadges]);
 
   /** 渲染单条无框极简会话项（供活跃区与归档区复用） */
   const renderSessionRow = (item: NativeSessionSummary) => {

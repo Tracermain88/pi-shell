@@ -156,15 +156,18 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
   const [imageActualSize, setImageActualSize] = useState<boolean>(false);
   const [copied, setCopied] = useState<boolean>(false);
   const codeContainerRef = useRef<HTMLDivElement | null>(null);
+  const previewReqSeqRef = useRef(0);
 
   const loadPreview = useCallback(
     async (targetPath: string) => {
+      const reqSeq = ++previewReqSeqRef.current;
       setLoading(true);
       setImageActualSize(false);
       try {
         const api = window.piShell;
         if (api?.readFileForPreview) {
           const res = await api.readFileForPreview(targetPath, cwd);
+          if (reqSeq !== previewReqSeqRef.current) return;
           setData(res);
           setViewMode(res.kind === 'markdown' ? 'rendered' : 'source');
         } else {
@@ -188,6 +191,7 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
           setViewMode(isMd ? 'rendered' : 'source');
         }
       } catch (err) {
+        if (reqSeq !== previewReqSeqRef.current) return;
         const info = extractFileDisplay(targetPath);
         setData({
           ok: false,
@@ -200,7 +204,9 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
           kind: 'binary',
         });
       } finally {
-        setLoading(false);
+        if (reqSeq === previewReqSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [cwd]
@@ -241,9 +247,14 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
   const visual = getFileVisualMeta(displayInfo.ext);
   const codeLines = data?.content !== undefined ? data.content.split(/\r?\n/) : [];
 
+  const clampedWidth =
+    typeof window !== 'undefined' && window.innerWidth > 900
+      ? Math.min(width, Math.max(360, window.innerWidth - 520))
+      : width;
+
   return (
     <aside
-      style={{ width: `${width}px` }}
+      style={{ width: `${clampedWidth}px` }}
       className="shrink-0 h-full border-l border-[#ECECEE] bg-white flex flex-col overflow-hidden"
     >
       {/* 1. 顶栏：文件图标 + 文件名 + 快捷操作按钮 */}

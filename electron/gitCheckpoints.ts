@@ -290,12 +290,23 @@ export async function restoreGitCheckpoint(opts: {
     }
   }
 
-  // 4. 将目标检查点之后新增的多余文件安全移入 Windows 回收站
+  // 4. 将目标检查点之后新增的多余文件安全移入 Windows 回收站（Windows NTFS 下按小写比对防止误删仅改大小写的已恢复文件）
+  const isWin = process.platform === 'win32';
+  const targetLookup = isWin
+    ? new Set(Array.from(targetFiles, (f) => f.replace(/\\/g, '/').toLowerCase()))
+    : targetFiles;
+
   let trashedNewFiles = 0;
   for (const rel of currentFiles) {
-    if (!targetFiles.has(rel)) {
+    const key = isWin ? rel.replace(/\\/g, '/').toLowerCase() : rel;
+    if (!targetLookup.has(key)) {
       const abs = path.resolve(repoRoot, rel);
-      if (abs.startsWith(repoRoot) && fs.existsSync(abs)) {
+      const relFromRoot = path.relative(repoRoot, abs);
+      const insideRepo =
+        Boolean(relFromRoot) &&
+        !relFromRoot.startsWith('..') &&
+        !path.isAbsolute(relFromRoot);
+      if (insideRepo && fs.existsSync(abs)) {
         try {
           await shell.trashItem(abs);
           trashedNewFiles++;

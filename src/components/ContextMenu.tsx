@@ -100,10 +100,11 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       const items: MenuEntry[] = [];
       const addItem = (entry: MenuEntry) => items.push(entry);
 
-      const editableEl = target.closest('textarea, input[type="text"], input:not([type])') as
-        | HTMLTextAreaElement
-        | HTMLInputElement
-        | null;
+      const editableEl = target.closest(
+        'textarea, input[type="text"], input[type="password"], input[type="search"], input[type="url"], input:not([type])'
+      ) as HTMLTextAreaElement | HTMLInputElement | null;
+      const isPasswordInput =
+        editableEl instanceof HTMLInputElement && editableEl.type === 'password';
 
       // 提取当前鼠标选中的文本（区分输入框选区与普通文档选区，兜底保留右键按下瞬间的有效选区）
       let selectedText = '';
@@ -192,9 +193,9 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         });
       }
 
-      // ---------- 场景 C：输入控件（剪切 / 复制 / 粘贴 / 全选） ----------
+      // ---------- 场景 C：输入控件（剪切 / 复制 / 粘贴 / 全选；密码框隐藏复制与剪切防泄密） ----------
       if (editableEl) {
-        if (selectedText) {
+        if (selectedText && !isPasswordInput) {
           addItem({
             id: 'cut-input',
             label: '剪切',
@@ -220,7 +221,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           id: 'paste-input',
           label: '粘贴',
           icon: <ClipboardPaste className="w-3.5 h-3.5 text-zinc-500" />,
-          dividerBefore: items.length > 0 && !selectedText,
+          dividerBefore: items.length > 0 && (!selectedText || isPasswordInput),
           onClick: async () => {
             try {
               const clip = await navigator.clipboard.readText();

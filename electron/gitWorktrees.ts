@@ -104,12 +104,13 @@ function parseWorktreeListPorcelain(raw: string, managedRootNorm: string): GitWo
       }
     }
     if (!wtPath) continue;
+    const managedPrefix = managedRootNorm.endsWith('\\') ? managedRootNorm : `${managedRootNorm}\\`;
     items.push({
       path: wtPath,
       head,
       branch: branch || '(detached)',
       isMain: i === 0,
-      isManaged: normPath(wtPath).startsWith(managedRootNorm),
+      isManaged: normPath(wtPath).startsWith(managedPrefix),
     });
   }
   return items;

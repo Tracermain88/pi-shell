@@ -143,6 +143,8 @@ export function App() {
     agentDir: 'D:\\aiwork\\piwork\\pi-agent',
     piVersion: 'v1.9.1',
   });
+  const runtimeRef = useRef<BridgeRuntimeInfo>(runtime);
+  runtimeRef.current = runtime;
   const [sessionState, setSessionState] = useState<PiSessionState | null>(null);
   const [sessionStats, setSessionStats] = useState<PiSessionStats | null>(null);
   const [models, setModels] = useState<PiModel[]>([]);
@@ -519,7 +521,11 @@ export function App() {
           if (api.listGitCheckpoints) {
             void api
               .listGitCheckpoints(st.sessionId)
-              .then((cps) => setCheckpoints(Array.isArray(cps) ? cps : []))
+              .then((cps) => {
+                if (gen === sessionGenRef.current) {
+                  setCheckpoints(Array.isArray(cps) ? cps : []);
+                }
+              })
               .catch(() => {});
           }
         }
@@ -660,12 +666,21 @@ export function App() {
 
     const unsubFocusSession = api.onFocusSessionRequest?.((payload) => {
       if (!payload?.sessionFile && !payload?.sessionId) return;
+      setMainCanvasMode('chat');
+      // 若通知指向的就是当前前台正在查看的会话，只切换回聊天画布，绝不清屏打断流式消息
+      if (payload.sessionId && payload.sessionId === activeSessionIdRef.current) {
+        return;
+      }
       void (async () => {
         try {
           setMessages([]);
           setLiveTools({});
           setLiveUserBash(null);
+          setCheckpoints([]);
           setStreamingMessage(null);
+          setDialogQueue([]);
+          setExtensionStatuses({});
+          setWidgets({});
           streamingBlocksRef.current = [];
           toolArgBuffersRef.current = {};
           setSteeringQueue([]);
@@ -673,7 +688,7 @@ export function App() {
           resetSessionTraceCache(payload.sessionId);
           if (api.activateSession) {
             const info = await api.activateSession({
-              cwd: payload.cwd || runtime.cwd,
+              cwd: payload.cwd || runtimeRef.current.cwd,
               sessionPath: payload.sessionFile,
               sessionId: payload.sessionId,
             });
@@ -745,7 +760,7 @@ export function App() {
           req.method === 'input' ||
           req.method === 'editor'
         ) {
-          setDialogQueue((prev) => [...prev, req]);
+          setDialogQueue((prev) => (prev.some((d) => d.id === req.id) ? prev : [...prev, req]));
         } else if (req.method === 'notify' && req.message) {
           pushToast(req.message, req.notifyType || 'info');
         } else if (req.method === 'setStatus' && req.statusKey) {
@@ -1083,6 +1098,9 @@ export function App() {
     setLiveTools({});
     setLiveUserBash(null);
     setCheckpoints([]);
+    setDialogQueue([]);
+    setExtensionStatuses({});
+    setWidgets({});
     setPerfMetrics({ tokensPerSecond: null, ttftMs: null, elapsedMs: null, cacheHitRate: null });
     resetSessionTraceCache();
     const updatedList = await api.addWorkspace(targetDir);
@@ -1140,7 +1158,7 @@ export function App() {
     setPendingDeleteSession(session);
   };
 
-  /** 确认执行删除原生会话（移入 Windows 回收站防误删，若正打开该会话则自动开启新对话） */
+  /** 确认执行删除原生会话（先强停关联 Worker 再移入回收站，若删除的是当前会话则随后平滑开启新对话） */
   const confirmDeleteSession = async () => {
     const session = pendingDeleteSession;
     setPendingDeleteSession(null);
@@ -1152,13 +1170,14 @@ export function App() {
       return;
     }
 
-    if (isDeletingActive) {
-      await handleNewSession();
-    }
-
+    // 先由主进程 disposeSession 停止该会话（哪怕正在前台流式运行也不会被误停入后台），再安全移入回收站
     const res = await api.deleteNativeSession(session.filePath, session.sessionId);
     if (res?.success) {
-      await refreshNativeSessions();
+      if (isDeletingActive) {
+        await handleNewSession();
+      } else {
+        await refreshNativeSessions();
+      }
       pushToast('会话已移入回收站');
     } else {
       pushToast(res?.error || '删除会话失败', 'error');
@@ -1240,6 +1259,9 @@ export function App() {
       setLiveUserBash(null);
       setCheckpoints([]);
       setStreamingMessage(null);
+      setDialogQueue([]);
+      setExtensionStatuses({});
+      setWidgets({});
       streamingBlocksRef.current = [];
       toolArgBuffersRef.current = {};
       setSteeringQueue([]);
@@ -1267,6 +1289,11 @@ export function App() {
 
   const handleSelectSession = async (session: NativeSessionSummary) => {
     if (!api) return;
+    // 点击当前正在查看的活跃会话直接早退，绝不清屏打断在途流式输出
+    if (session.sessionId && session.sessionId === sessionState?.sessionId) {
+      setMainCanvasMode('chat');
+      return;
+    }
     try {
       const wasStreaming =
         Boolean(sessionState?.isStreaming || liveUserBash) &&
@@ -1276,6 +1303,9 @@ export function App() {
       setLiveUserBash(null);
       setCheckpoints([]);
       setStreamingMessage(null);
+      setDialogQueue([]);
+      setExtensionStatuses({});
+      setWidgets({});
       streamingBlocksRef.current = [];
       toolArgBuffersRef.current = {};
       setSteeringQueue([]);
@@ -1362,26 +1392,30 @@ export function App() {
   const handleSendPrompt = async (message: string, images: PiImageContent[]) => {
     if (!api) return;
     try {
-      // 在 Git 仓库内发送对话前自动记录一份零污染代码快照，供后续一键“回滚代码并分叉”使用
+      // 在 Git 仓库内发送对话前等待拍完零污染代码快照（限 1.8s 防大仓卡顿），确保严格捕获本轮修改前的干净状态
       if (gitStatus?.isGitRepo && sessionState?.sessionId && api.createGitCheckpoint) {
+        const gen = sessionGenRef.current;
         const turnIndex = messages.filter((m) => m.role === 'user').length;
         const cleanPreview = message
           .replace(/^Attached files in workspace \(read as needed\):[\s\S]*?\n\n/, '')
           .trim()
           .slice(0, 60);
-        void api
-          .createGitCheckpoint({
-            cwd: runtime.cwd,
-            sessionId: sessionState.sessionId,
-            promptPreview: cleanPreview,
-            turnIndex,
-          })
-          .then((cp) => {
-            if (cp) {
-              setCheckpoints((prev) => [...prev, cp]);
-            }
-          })
-          .catch(() => {});
+        try {
+          const cp = await Promise.race([
+            api.createGitCheckpoint({
+              cwd: runtime.cwd,
+              sessionId: sessionState.sessionId,
+              promptPreview: cleanPreview,
+              turnIndex,
+            }),
+            new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1800)),
+          ]);
+          if (cp && gen === sessionGenRef.current) {
+            setCheckpoints((prev) => [...prev, cp]);
+          }
+        } catch {
+          // 快照失败不阻断正常提问
+        }
       }
 
       const payload: Record<string, unknown> = { type: 'prompt', message };
@@ -2119,6 +2153,7 @@ export function App() {
                   onRunBuiltinSlash={(cmd, arg) => void handleRunBuiltinSlash(cmd, arg)}
                   onRunUserBash={(cmd, ex) => void handleRunUserBash(cmd, ex)}
                   onAbortBash={() => void handleAbortBash()}
+                  sessionScopeKey={`${runtime.cwd}::${sessionState?.sessionId || 'new'}`}
                   onPreviewFile={handlePreviewFile}
                 />
               </div>
@@ -2239,7 +2274,7 @@ export function App() {
         onSelectSession={(s) => void handleSelectSession(s)}
         onSelectWorkspace={(dir) => void handleSelectWorkspace(dir)}
         onSelectModel={(p, m) => void handleSelectModel(p, m)}
-        onSwitchView={(mode) => setMainCanvasMode(mode)}
+        onSwitchView={(mode) => handleChangeMainView(mode === 'trace_panorama' ? 'trace' : 'chat')}
         onToggleRightPanel={(panel) => {
           setRightPanel((cur) => {
             const next = cur === panel ? 'none' : panel;

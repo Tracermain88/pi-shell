@@ -2,7 +2,7 @@
   "name": "pi-shell",
   "productName": "Pi Shell",
   "private": true,
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Pi Shell — 极简高审美纯原生 Pi (pi-coding-agent) Windows 桌面客户端",
   "author": "Pi Shell Contributors",
   "license": "MIT",
@@ -33,6 +33,10 @@
     "productName": "Pi Shell",
     "copyright": "Copyright © 2026 Pi Shell Contributors",
     "asar": true,
+    "asarUnpack": [
+      "build/icon.ico",
+      "build/icon.png"
+    ],
     "directories": {
       "buildResources": "build",
       "output": "release"

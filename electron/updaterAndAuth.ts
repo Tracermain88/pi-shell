@@ -14,10 +14,12 @@
  * ============================================================
  */
 import { execFile, execFileSync, spawn } from 'child_process';
+import crypto from 'crypto';
 import fs from 'fs';
 import https from 'https';
 import os from 'os';
 import path from 'path';
+import { pathToFileURL } from 'url';
 import {
   buildPiChildEnv,
   detectPiVersion,
@@ -252,26 +254,45 @@ function stripAnsi(text: string): string {
   return text.replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, '');
 }
 
-/** 安全读取 JSON 对象文件（不存在或为空时返回 `{}`） */
+/** 安全读取 JSON 对象文件（不存在、为空或磁盘 JSON 损坏时返回 `{}`，绝不击穿主进程启动） */
 function readJsonObjectSafe(filePath: string): Record<string, unknown> {
   if (!fs.existsSync(filePath)) return {};
-  const raw = fs.readFileSync(filePath, 'utf8').trim();
-  if (!raw) return {};
-  const parsed = JSON.parse(raw);
-  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-    return parsed as Record<string, unknown>;
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8').trim();
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // 容错：避免单文件损坏导致应用启动崩溃
   }
   return {};
 }
 
-/** 以 UTF-8 标准缩进原子写入 JSON 对象文件 */
+/** 以 UTF-8 标准缩进原子写入 JSON 对象文件（防同毫秒撞名与 Windows 杀软短锁泄漏） */
 function writeJsonObjectAtomic(filePath: string, data: Record<string, unknown>): void {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const content = JSON.stringify(data, null, 2) + '\n';
-  const tempPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-  fs.writeFileSync(tempPath, content, 'utf8');
-  fs.renameSync(tempPath, filePath);
+  const tempPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.writeFileSync(tempPath, content, 'utf8');
+    fs.renameSync(tempPath, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+    } catch {
+      // 忽略清理失败
+    }
+    // Windows 偶发 EPERM/EBUSY 时直接原地覆写兜底
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'EPERM' || code === 'EBUSY') {
+      fs.writeFileSync(filePath, content, 'utf8');
+      return;
+    }
+    throw err;
+  }
 }
 
 /** 异步运行外部命令并捕获 stdout / stderr（自带超时保护与可选工作目录） */
@@ -514,8 +535,17 @@ export async function removeProviderAuth(
     const authPath = path.join(agentDir, 'auth.json');
     if (fs.existsSync(authPath)) {
       const authDoc = readJsonObjectSafe(authPath);
+      let authChanged = false;
       if (cleanId in authDoc) {
         delete authDoc[cleanId];
+        authChanged = true;
+      }
+      // 兼容清理早期遗留的 moonshot 旧键名，避免移除 moonshotai-cn 后死灰复燃
+      if (cleanId === 'moonshotai-cn' && 'moonshot' in authDoc) {
+        delete authDoc.moonshot;
+        authChanged = true;
+      }
+      if (authChanged) {
         writeJsonObjectAtomic(authPath, authDoc);
       }
     }
@@ -577,12 +607,21 @@ export async function loginProviderOAuth(providerId?: string): Promise<void> {
       `pi.cmd ${loginArgs}`,
     ].join('; ');
 
-    spawn('cmd.exe', ['/c', 'start', titleLabel, 'powershell.exe', '-NoExit', '-Command', psScript], {
-      detached: true,
-      stdio: 'ignore',
-      windowsHide: false,
-      env: buildPiChildEnv(agentDir),
-    }).unref();
+    const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+    const oauthChild = spawn(
+      'cmd.exe',
+      ['/c', 'start', titleLabel, 'powershell.exe', '-NoExit', '-EncodedCommand', encoded],
+      {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: false,
+        env: buildPiChildEnv(agentDir),
+      }
+    );
+    oauthChild.on('error', () => {
+      // 防止异步 spawn error 击穿主进程
+    });
+    oauthChild.unref();
   }
 }
 
@@ -1439,7 +1478,12 @@ function fetchGitHubApiJson(
             res.headers.location
           ) {
             res.resume();
-            fetchGitHubApiJson(res.headers.location, timeoutMs, redirectDepth + 1).then(finish);
+            try {
+              const nextUrl = new URL(res.headers.location, urlStr).toString();
+              fetchGitHubApiJson(nextUrl, timeoutMs, redirectDepth + 1).then(finish);
+            } catch {
+              finish({ status: 0, data: null });
+            }
             return;
           }
 
@@ -1831,28 +1875,18 @@ export async function createDesktopShortcut(): Promise<{
     const packaged = isShellPackaged();
     let iconPath = path.join(projectRoot, 'build', 'icon.ico');
 
-    // 若 build/icon.ico 意外缺失且生成脚本存在，自动现场补齐图标
-    if (!fs.existsSync(iconPath)) {
-      const genScript = path.join(projectRoot, 'scripts', 'generate-icon.cjs');
-      if (fs.existsSync(genScript)) {
-        await execCommandAsync(process.execPath, [genScript], {
-          cwd: projectRoot,
-          timeoutMs: 10000,
-        });
-      }
-    }
-
     let targetPath: string;
     let argsStr: string;
     let workingDir: string;
 
     if (packaged) {
-      targetPath = process.execPath;
+      // Portable 便携版运行时 process.execPath 位于随时会被销毁的 %TEMP% 目录，必须优先指向真实便携 EXE！
+      const realExe = process.env.PORTABLE_EXECUTABLE_FILE || process.execPath;
+      targetPath = realExe;
       argsStr = '';
-      workingDir = path.dirname(process.execPath);
-      if (!fs.existsSync(iconPath)) {
-        iconPath = process.execPath;
-      }
+      workingDir = path.dirname(realExe);
+      // 打包后的 .exe 已内嵌 icon.ico，直接指向 .exe 彻底规避 app.asar 虚拟路径图标破损
+      iconPath = realExe;
     } else {
       const localElectronExe = path.join(
         projectRoot,
@@ -1864,6 +1898,9 @@ export async function createDesktopShortcut(): Promise<{
       targetPath = fs.existsSync(localElectronExe) ? localElectronExe : process.execPath;
       argsStr = `"${projectRoot}"`;
       workingDir = projectRoot;
+      if (!fs.existsSync(iconPath)) {
+        iconPath = targetPath;
+      }
     }
 
     // PowerShell 单引号字面量安全转义
@@ -2326,11 +2363,9 @@ function parsePreviewTargetPath(
   return { absPath, startLine, endLine };
 }
 
-/** 将绝对路径转为规范 file:/// URL（供 HTML/PDF 交由内置浏览器渲染） */
+/** 将绝对路径转为规范 file:/// URL（使用 pathToFileURL 正确转义 # / ? / % 等字符） */
 function toStandardFileUrl(absPath: string): string {
-  const normalized = absPath.replace(/\\/g, '/');
-  const prefixed = normalized.startsWith('/') ? normalized : `/${normalized}`;
-  return `file://${encodeURI(prefixed)}`;
+  return pathToFileURL(path.resolve(absPath)).href;
 }
 
 /**

@@ -138,12 +138,27 @@ export function buildPiChildEnv(agentDir?: string): NodeJS.ProcessEnv {
  * 优先直接用 node 运行 cli.js（Windows 下不经过 cmd.exe 中转，隐藏黑框、优雅退出更稳），
  * 若找不到则回退直接调用 PATH 中的 pi.cmd / pi。
  */
+let cachedLaunchSpec: {
+  command: string;
+  prefixArgs: string[];
+  binaryPath: string;
+  foundLocalBundle: boolean;
+} | null = null;
+
+/** 主动清空启动路径缓存（用于 Pi 内核一键更新后重新探查最新入口） */
+export function invalidatePiLaunchSpecCache(): void {
+  cachedLaunchSpec = null;
+}
+
 export function resolvePiLaunchSpec(): {
   command: string;
   prefixArgs: string[];
   binaryPath: string;
   foundLocalBundle: boolean;
 } {
+  if (cachedLaunchSpec && fs.existsSync(cachedLaunchSpec.prefixArgs[0] || cachedLaunchSpec.command)) {
+    return cachedLaunchSpec;
+  }
   const nodeBin = resolveNodeExecutable();
   const candidateRoots: string[] = ['D:\\aiwork\\dev-env\\npm-global\\node_modules'];
 
@@ -177,12 +192,13 @@ export function resolvePiLaunchSpec(): {
           : fs.existsSync(posixWrapper)
             ? posixWrapper
             : cliJs;
-      return {
+      cachedLaunchSpec = {
         command: nodeBin,
         prefixArgs: [cliJs],
         binaryPath: displayBin,
         foundLocalBundle: true,
       };
+      return cachedLaunchSpec;
     }
   }
 
@@ -285,6 +301,7 @@ export class PiRpcBridge extends EventEmitter {
 
     // 【核心】严格按 LF (`\n`) 切分 JSONL，完全遵守官方 docs/rpc.md 要求
     child.stdout.on('data', (chunk: Buffer) => {
+      if (this.child !== child) return;
       this.stdoutBuffer += this.stdoutDecoder.write(chunk);
       let nlIdx = this.stdoutBuffer.indexOf('\n');
       while (nlIdx !== -1) {
@@ -303,6 +320,7 @@ export class PiRpcBridge extends EventEmitter {
 
     // stderr 仅作诊断提示，绝不按协议 JSON 解析
     child.stderr.on('data', (chunk: Buffer) => {
+      if (this.child !== child) return;
       const text = chunk.toString('utf8').trim();
       if (!text) return;
       this.runtime.lastError = text;
@@ -310,6 +328,7 @@ export class PiRpcBridge extends EventEmitter {
     });
 
     child.on('error', (err) => {
+      if (this.child !== child) return;
       this.runtime.connected = false;
       this.runtime.lastError = `启动 Pi 进程失败：${err.message}`;
       this.rejectAllPending(new Error(this.runtime.lastError));
@@ -317,9 +336,8 @@ export class PiRpcBridge extends EventEmitter {
     });
 
     child.on('exit', (code, signal) => {
-      if (this.child === child) {
-        this.child = null;
-      }
+      if (this.child !== child) return;
+      this.child = null;
       this.runtime.connected = false;
       if (code !== 0 && code !== null) {
         this.runtime.lastError = `Pi 进程已退出（code=${code}, signal=${signal ?? 'none'}）`;
@@ -332,6 +350,7 @@ export class PiRpcBridge extends EventEmitter {
     try {
       await this.sendCommand({ type: 'get_state' });
     } catch (err) {
+      this.runtime.connected = false;
       this.runtime.lastError = err instanceof Error ? err.message : String(err);
       this.emit('runtime', this.getRuntimeInfo());
     }
@@ -368,7 +387,22 @@ export class PiRpcBridge extends EventEmitter {
       setTimeout(() => {
         if (!settled) {
           try {
-            existing.kill();
+            if (process.platform === 'win32' && existing.pid) {
+              // Windows 经由 pi.cmd 包装拉起时用 taskkill /T 清理整棵进程树，防僵尸 node.exe 占锁
+              const killer = spawn('taskkill', ['/pid', String(existing.pid), '/T', '/F'], {
+                windowsHide: true,
+                stdio: 'ignore',
+              });
+              killer.on('error', () => {
+                try {
+                  existing.kill();
+                } catch {
+                  // 忽略
+                }
+              });
+            } else {
+              existing.kill();
+            }
           } catch {
             // 忽略
           }

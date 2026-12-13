@@ -99,6 +99,8 @@ export interface ComposerProps {
   onRunUserBash?: (command: string, excludeFromContext: boolean) => void;
   /** 中断正在运行的 `!` / `!!` 终端命令（直连 RPC `abort_bash` 指令） */
   onAbortBash?: () => void;
+  /** 当前会话/工作区唯一键（切会话或切工作区时自动清空待发送附件，防跨项目误发） */
+  sessionScopeKey?: string;
   /** 点击已添加的文件附件直接在右侧预览 */
   onPreviewFile?: (filePath: string) => void;
 }
@@ -313,11 +315,17 @@ export const Composer: React.FC<ComposerProps> = ({
   onRunBuiltinSlash,
   onRunUserBash,
   onAbortBash,
+  sessionScopeKey,
   onPreviewFile,
 }) => {
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [isDragging, setIsDragging] = useState(false);
   const dragDepthRef = useRef(0);
+
+  // 切换会话或工作区时清空未发送附件，防止把上个项目的文件误带到新项目
+  useEffect(() => {
+    setAttachments([]);
+  }, [sessionScopeKey]);
 
   // 光标追踪与 @ / 斜杠弹层状态
   const [cursorPos, setCursorPos] = useState<number>(0);
@@ -787,8 +795,11 @@ export const Composer: React.FC<ComposerProps> = ({
 
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      if (!connected || !hasPayload) return;
+      if (!connected || !hasPayload || isRunningBash) return;
       dispatchMessage(isStreaming ? 'steer' : 'prompt');
+    } else if (e.key === 'Escape' && isRunningBash && onAbortBash) {
+      e.preventDefault();
+      onAbortBash();
     } else if (e.key === 'Escape' && isStreaming) {
       e.preventDefault();
       onAbort();

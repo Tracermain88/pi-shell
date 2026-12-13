@@ -144,19 +144,28 @@ function getDefaultWorkspaceDir(): string {
   return os.homedir() || process.cwd();
 }
 
-/** 首次运行自动补齐 Pi 原生扩展模板（task-steps.ts 与 builtin-browser.ts；若用户已有自定义版本则不覆盖） */
+/** 首次运行自动补齐 Pi 原生扩展与技能模板（若用户已有自定义版本则不覆盖） */
 function ensureBundledExtensions(): void {
-  const names = ['task-steps.ts', 'builtin-browser.ts'];
+  const extNames = ['task-steps.ts', 'builtin-browser.ts'];
+  const skillNames = ['ui-browser-verify'];
   try {
     const agentDir = resolvePiAgentDir();
     const extDir = path.join(agentDir, 'extensions');
-    for (const fileName of names) {
+    for (const fileName of extNames) {
       const targetPath = path.join(extDir, fileName);
       if (fs.existsSync(targetPath)) continue;
       const templatePath = path.join(__dirname, '..', 'templates', 'extensions', fileName);
       if (!fs.existsSync(templatePath)) continue;
       fs.mkdirSync(extDir, { recursive: true });
       fs.copyFileSync(templatePath, targetPath);
+    }
+    for (const skillName of skillNames) {
+      const targetSkillMd = path.join(agentDir, 'skills', skillName, 'SKILL.md');
+      if (fs.existsSync(targetSkillMd)) continue;
+      const templateSkillMd = path.join(__dirname, '..', 'templates', 'skills', skillName, 'SKILL.md');
+      if (!fs.existsSync(templateSkillMd)) continue;
+      fs.mkdirSync(path.dirname(targetSkillMd), { recursive: true });
+      fs.copyFileSync(templateSkillMd, targetSkillMd);
     }
   } catch {
     // 静默容错，不影响主进程启动
@@ -190,13 +199,15 @@ async function hotReloadBridgeIfIdle(): Promise<void> {
 
 /** 创建现代极简主桌面窗口（Antigravity 同款一体化沉浸标题栏） */
 function createMainWindow(): void {
+  const rawIcon = path.join(__dirname, '..', 'build', 'icon.ico');
+  const unpackedIcon = rawIcon.replace(/app\.asar([\\/])/i, 'app.asar.unpacked$1');
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 820,
     minWidth: 960,
     minHeight: 640,
     title: 'Pi Shell',
-    icon: path.join(__dirname, '..', 'build', 'icon.ico'),
+    icon: fs.existsSync(unpackedIcon) ? unpackedIcon : rawIcon,
     titleBarStyle: 'hidden',
     titleBarOverlay: {
       color: '#FFFFFF',
@@ -270,28 +281,31 @@ function createMainWindow(): void {
 // 将后台 PiRpcBridge 事件实时透传给渲染进程窗口
 // ============================================================================
 bridge.on('event', (record: Record<string, unknown>) => {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
   // 若扩展发起了原生 setTitle，同步更新桌面窗口标题
   if (
     record.type === 'extension_ui_request' &&
     record.method === 'setTitle' &&
-    typeof record.title === 'string' &&
-    mainWindow
+    typeof record.title === 'string'
   ) {
     mainWindow.setTitle(record.title);
   }
-  mainWindow?.webContents.send('pi:event', record);
+  mainWindow.webContents.send('pi:event', record);
 });
 
 bridge.on('runtime', (info) => {
-  mainWindow?.webContents.send('pi:runtime', info);
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send('pi:runtime', info);
 });
 
 bridge.on('pool-status', (payload) => {
-  mainWindow?.webContents.send('pi:pool-status', payload);
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send('pi:pool-status', payload);
 });
 
 bridge.on('focus-session', (payload) => {
-  mainWindow?.webContents.send('pi:focus-session', payload);
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send('pi:focus-session', payload);
 });
 
 // ============================================================================
@@ -556,6 +570,8 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('pi:delete-native-session', async (_e, filePath: string, sessionId: string) => {
+    // 删除前先优雅停止关联该会话的前/后台 Worker，避免 Windows 文件锁或继续向已删文件写入
+    await bridge.disposeSession(sessionId, filePath);
     return deleteNativeSession(filePath, sessionId);
   });
 
@@ -685,9 +701,9 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     'pi:git-discard',
-    async (_e, relPath: string, status: GitFileChangeKind, cwd?: string) => {
+    async (_e, relPath: string, status: GitFileChangeKind, cwd?: string, oldPath?: string) => {
       const targetCwd = cwd || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
-      return discardGitFileChanges(targetCwd, relPath, status);
+      return discardGitFileChanges(targetCwd, relPath, status, oldPath);
     }
   );
 
@@ -752,6 +768,8 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('pi:git-worktree-remove', async (_e, worktreePath?: string) => {
     const targetCwd = worktreePath || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    // 清理 Worktree 目录前先停掉全部工作目录位于此处的 Worker，彻底消除 Windows 目录锁 Permission denied
+    await bridge.stopWorkersInDir(targetCwd);
     return removeGitWorktree(targetCwd);
   });
 
@@ -803,10 +821,16 @@ app.whenReady().then(async () => {
     // 忽略启动失败，不阻塞主窗口
   }
   registerIpcHandlers();
-  // 在主进程底层直接监听 webview guest 创建，实现零 IPC 时序竞态的句柄自动绑定
+  // 在主进程底层直接监听 webview guest 创建，实现零 IPC 时序竞态的句柄自动绑定，并接管新弹窗避免逃逸
   app.on('web-contents-created', (_event, wc) => {
     if (wc.getType() === 'webview') {
       builtinBrowserBridge.registerWebContentsId(wc.id);
+      wc.setWindowOpenHandler(({ url }) => {
+        if (url && /^https?:\/\//i.test(url)) {
+          void wc.loadURL(url);
+        }
+        return { action: 'deny' };
+      });
     }
   });
   createMainWindow();

@@ -92,9 +92,9 @@ export const ContextTelemetryPopover: React.FC<ContextTelemetryPopoverProps> = (
 
     // 优先使用最近一轮缓存命中率，否则从整场会话权威 stats 计算
     let cacheHitRate = perfMetrics.cacheHitRate;
-    const cacheRead = sessionStats?.tokens.cacheRead ?? 0;
-    const cacheWrite = sessionStats?.tokens.cacheWrite ?? 0;
-    const totalInput = sessionStats?.tokens.input ?? 0;
+    const cacheRead = sessionStats?.tokens?.cacheRead ?? 0;
+    const cacheWrite = sessionStats?.tokens?.cacheWrite ?? 0;
+    const totalInput = sessionStats?.tokens?.input ?? 0;
     if (cacheHitRate === null && cacheRead > 0 && totalInput + cacheRead > 0) {
       cacheHitRate = Math.round((cacheRead / (totalInput + cacheRead)) * 100);
     }
@@ -143,8 +143,8 @@ export const ContextTelemetryPopover: React.FC<ContextTelemetryPopoverProps> = (
       cacheRead,
       cacheWrite,
       totalInput,
-      totalOutput: sessionStats?.tokens.output ?? 0,
-      totalTokens: sessionStats?.tokens.total ?? 0,
+      totalOutput: sessionStats?.tokens?.output ?? 0,
+      totalTokens: sessionStats?.tokens?.total ?? 0,
       cost: sessionStats?.cost ?? 0,
       systemEst,
       toolEst,

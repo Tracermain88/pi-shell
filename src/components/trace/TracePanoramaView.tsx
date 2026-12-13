@@ -243,18 +243,22 @@ export const TracePanoramaView: React.FC<TracePanoramaViewProps> = ({
     [onSelectNode]
   );
 
+  // 切换会话时重置局部折叠与耗时图例筛选态，防止跨会话串味
+  useEffect(() => {
+    setCollapsedTurns({});
+    setActiveTimeCategory(null);
+  }, [model.sessionId]);
+
   /** 点击耗时图例筛选（若在简版下点击「思考」则自动切至全量以免出现空白列表） */
   const handleToggleTimeCategory = useCallback(
     (cat: TraceTimeCategory) => {
-      setActiveTimeCategory((cur) => {
-        const next = cur === cat ? null : cat;
-        if (next === 'thinking' && detailMode === 'simple') {
-          onDetailModeChange('full');
-        }
-        return next;
-      });
+      const next = activeTimeCategory === cat ? null : cat;
+      setActiveTimeCategory(next);
+      if (next === 'thinking' && detailMode === 'simple') {
+        onDetailModeChange('full');
+      }
     },
-    [detailMode, onDetailModeChange]
+    [activeTimeCategory, detailMode, onDetailModeChange]
   );
 
   // 全折 / 全展控制

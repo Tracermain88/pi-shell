@@ -65,6 +65,7 @@ export class PiWorkerPool extends EventEmitter {
   /** 后台子进程 GC 回收后仍保留“已完成未读”绿点，直到用户点进该会话查看 */
   private unreadCompleted = new Map<string, WorkerSessionBadge>();
   private slotSeq = 0;
+  private activationChain: Promise<unknown> = Promise.resolve();
   private notificationsEnabled = true;
   private getWindow: () => BrowserWindow | null;
   private iconPath: string;
@@ -197,12 +198,20 @@ export class PiWorkerPool extends EventEmitter {
   }
 
   /**
-   * 统一会话切换与新建入口：
+   * 统一会话切换与新建入口（内部严格串行化，杜绝连点会话时的竞态与孤儿进程泄漏）：
    * - 若当前前台会话正在流式执行，将其无损转入后台并发池继续执行，绝不强杀！
    * - 若目标会话已在后台运行/驻留，0ms 提拔回前台无缝接管！
    * - 若当前前台会话空闲且同工作区，直接复用进程发送原生 switch_session / new_session（毫秒级切换）！
    */
-  public async activateSession(opts: ActivateSessionOptions): Promise<BridgeRuntimeInfo> {
+  public activateSession(opts: ActivateSessionOptions): Promise<BridgeRuntimeInfo> {
+    const task = this.activationChain
+      .catch(() => undefined)
+      .then(() => this.activateSessionInternal(opts));
+    this.activationChain = task;
+    return task;
+  }
+
+  private async activateSessionInternal(opts: ActivateSessionOptions): Promise<BridgeRuntimeInfo> {
     const targetCwd = opts.cwd && fs.existsSync(opts.cwd) ? opts.cwd : this.activeSlot?.cwd || process.cwd();
     const targetFileKey = normPathKey(opts.sessionPath);
     const targetSessionId = opts.sessionId || '';
@@ -261,8 +270,9 @@ export class PiWorkerPool extends EventEmitter {
       return rt;
     }
 
-    // 4. 目标不在后台池：若原前台正在运行，转入后台并新开一个 Worker 给目标会话
+    // 4. 目标不在后台池：若原前台正在运行，先置空前台并转入后台（消除双重占位窗口），再新开 Worker
     if (prevActive && (prevActive.isStreaming || prevActive.isRunningBash)) {
+      this.activeSlot = null;
       this.parkSlotInBackground(prevActive);
       const freshSlot = await this.createAndStartSlot(targetCwd, opts.isNew ? undefined : opts.sessionPath, opts.title);
       this.activeSlot = freshSlot;
@@ -323,6 +333,7 @@ export class PiWorkerPool extends EventEmitter {
     }
     const slot = this.activeSlot;
     const cmdType = String(command.type || '');
+    const prevStreaming = slot.isStreaming;
 
     if (cmdType === 'bash') {
       slot.isRunningBash = true;
@@ -357,6 +368,17 @@ export class PiWorkerPool extends EventEmitter {
         if (st.sessionFile) slot.sessionFile = st.sessionFile;
         if (st.sessionName && st.sessionName.trim()) slot.title = st.sessionName.trim();
         if (typeof st.isStreaming === 'boolean') slot.isStreaming = st.isStreaming;
+      } else if (cmdType === 'prompt' && result && typeof result === 'object') {
+        // 按 Pi 官方 RPC 规范：扩展斜杠命令直接拦截处理时返回 { disposition: 'handled' }，不会触发 agent_settled
+        const disp = (result as { disposition?: string }).disposition;
+        if (disp === 'handled') {
+          slot.isStreaming = prevStreaming;
+          slot.runStartedAt = prevStreaming ? slot.runStartedAt : null;
+          if (this.activeSlot !== slot && !slot.isStreaming && !slot.isRunningBash) {
+            this.scheduleIdleGc(slot);
+          }
+          this.emitPoolStatus();
+        }
       } else if (cmdType === 'set_session_name' && typeof command.name === 'string') {
         slot.title = command.name.trim() || slot.title;
       } else if (cmdType === 'bash') {
@@ -372,7 +394,7 @@ export class PiWorkerPool extends EventEmitter {
             status: 'completed',
             updatedAt: Date.now(),
           });
-          this.scheduleIdleGc(badgeKey, slot);
+          this.scheduleIdleGc(slot);
           this.maybeShowDesktopNotification({
             title: 'Pi Shell · 终端命令已完成',
             body: `「${slot.title || '后台会话'}」中的命令已执行完毕，点击查看`,
@@ -387,8 +409,14 @@ export class PiWorkerPool extends EventEmitter {
       if (cmdType === 'bash') {
         slot.isRunningBash = false;
         if (this.activeSlot !== slot) {
-          const badgeKey = slot.sessionId || normPathKey(slot.sessionFile) || slot.slotId;
-          this.scheduleIdleGc(badgeKey, slot);
+          this.scheduleIdleGc(slot);
+        }
+        this.emitPoolStatus();
+      } else if (cmdType === 'prompt') {
+        slot.isStreaming = prevStreaming;
+        slot.runStartedAt = prevStreaming ? slot.runStartedAt : null;
+        if (this.activeSlot !== slot && !slot.isStreaming && !slot.isRunningBash) {
+          this.scheduleIdleGc(slot);
         }
         this.emitPoolStatus();
       }
@@ -421,6 +449,65 @@ export class PiWorkerPool extends EventEmitter {
 
     // 兜底直接交由当前前台 Worker
     this.activeSlot?.bridge.sendExtensionUiResponse(payload);
+  }
+
+  /** 停止指定会话关联的前/后台 Worker 并清除未读徽章（用于删除会话前彻底释放文件锁） */
+  public async disposeSession(sessionId?: string, sessionFile?: string): Promise<void> {
+    this.clearUnreadForSession(sessionId, sessionFile);
+    const fileKey = normPathKey(sessionFile);
+    const matches = (slot: WorkerSlot) =>
+      Boolean(
+        (sessionId && slot.sessionId === sessionId) ||
+          (fileKey && normPathKey(slot.sessionFile) === fileKey)
+      );
+
+    const toStop: WorkerSlot[] = [];
+    if (this.activeSlot && matches(this.activeSlot)) {
+      toStop.push(this.activeSlot);
+      this.activeSlot = null;
+    }
+    for (const [key, slot] of this.backgroundSlots.entries()) {
+      if (matches(slot)) {
+        this.backgroundSlots.delete(key);
+        toStop.push(slot);
+      }
+    }
+    for (const s of toStop) {
+      this.cancelIdleGc(s);
+    }
+    await Promise.all(toStop.map((s) => s.bridge.stop().catch(() => {})));
+    if (toStop.length > 0) {
+      this.emitPoolStatus();
+    }
+  }
+
+  /** 停止所有工作目录位于 targetDir（或其子目录）的 Worker（用于 Windows 下清理 Git Worktree 前释放目录锁） */
+  public async stopWorkersInDir(targetDir: string): Promise<void> {
+    const dirNorm = normPathKey(targetDir).replace(/\\+$/, '');
+    if (!dirNorm) return;
+    const isInside = (cwd: string) => {
+      const c = normPathKey(cwd).replace(/\\+$/, '');
+      return c === dirNorm || c.startsWith(`${dirNorm}\\`);
+    };
+
+    const toStop: WorkerSlot[] = [];
+    if (this.activeSlot && isInside(this.activeSlot.cwd)) {
+      toStop.push(this.activeSlot);
+      this.activeSlot = null;
+    }
+    for (const [key, slot] of this.backgroundSlots.entries()) {
+      if (isInside(slot.cwd)) {
+        this.backgroundSlots.delete(key);
+        toStop.push(slot);
+      }
+    }
+    for (const s of toStop) {
+      this.cancelIdleGc(s);
+    }
+    await Promise.all(toStop.map((s) => s.bridge.stop().catch(() => {})));
+    if (toStop.length > 0) {
+      this.emitPoolStatus();
+    }
   }
 
   /** 优雅停止全部前后台 Worker（用于退出应用或内核热更新） */
@@ -520,20 +607,20 @@ export class PiWorkerPool extends EventEmitter {
   }
 
   private parkSlotInBackground(slot: WorkerSlot): void {
-    const key = slot.sessionId || normPathKey(slot.sessionFile) || slot.slotId;
-    this.backgroundSlots.set(key, slot);
+    // 统一使用不可变的 slot.slotId 作为 Map Key，彻底杜绝 sessionId 后置写入导致的 Key 漂移与 GC 泄漏
+    this.backgroundSlots.set(slot.slotId, slot);
     if (!slot.isStreaming && !slot.isRunningBash) {
-      this.scheduleIdleGc(key, slot);
+      this.scheduleIdleGc(slot);
     }
     this.enforceMaxWorkers();
   }
 
-  private scheduleIdleGc(key: string, slot: WorkerSlot): void {
+  private scheduleIdleGc(slot: WorkerSlot): void {
     this.cancelIdleGc(slot);
     slot.idleGcTimer = setTimeout(() => {
       if (this.activeSlot === slot) return;
       if (slot.isStreaming || slot.isRunningBash || slot.needsAttention) return;
-      this.backgroundSlots.delete(key);
+      this.backgroundSlots.delete(slot.slotId);
       void slot.bridge.stop();
       this.emitPoolStatus();
     }, IDLE_BACKGROUND_GC_MS);
@@ -591,7 +678,7 @@ export class PiWorkerPool extends EventEmitter {
           status: 'completed',
           updatedAt: Date.now(),
         });
-        this.scheduleIdleGc(badgeKey, slot);
+        this.scheduleIdleGc(slot);
         this.maybeShowDesktopNotification({
           title: 'Pi Shell · 后台任务已完成',
           body: `「${slot.title || '后台会话'}」已完成响应，点击立即查看`,
@@ -683,5 +770,7 @@ export class PiWorkerPool extends EventEmitter {
 }
 
 export function getPoolIconPath(): string {
-  return path.join(__dirname, '..', 'build', 'icon.png');
+  const raw = path.join(__dirname, '..', 'build', 'icon.png');
+  // 打包态将 app.asar 替换为 app.asar.unpacked，确保 Windows 原生 Toast 通知能读取到真实图标文件
+  return raw.replace(/app\.asar([\\/])/i, 'app.asar.unpacked$1');
 }

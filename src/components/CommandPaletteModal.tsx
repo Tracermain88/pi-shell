@@ -233,6 +233,17 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
         },
       },
       {
+        id: 'act:chat',
+        label: '切换到对话视图',
+        subtitle: '返回主聊天阅读流与输入框',
+        keywords: 'chat conversation 对话 聊天 返回',
+        icon: <MessageSquare className="w-3.5 h-3.5 text-zinc-500 shrink-0" />,
+        run: () => {
+          onClose();
+          onSwitchView('chat');
+        },
+      },
+      {
         id: 'act:trace',
         label: '切换到执行轨迹视图',
         subtitle: '查看本会话简版 / 全量原生执行轨迹与系统装配详情',

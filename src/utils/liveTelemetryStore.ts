@@ -971,6 +971,31 @@ export class LiveTelemetryStore {
       case 'bash_execution_update':
         this.onBashExecutionUpdate(sessionId, event, context);
         break;
+      case 'agent_end':
+      case 'agent_settled': {
+        // 中止或异常结束未补发 message_end 时，强制收口 activeAssistant 与运行中工具，避免轨迹永久停留在「实时中」
+        const bucket = this.touchBucket(sessionId);
+        let changed = false;
+        if (bucket.activeAssistant) {
+          bucket.activeAssistant = null;
+          changed = true;
+        }
+        if (bucket.activeThinkingStartMono !== null) {
+          bucket.activeThinkingStartMono = null;
+          changed = true;
+        }
+        for (const id of Object.keys(bucket.toolsByCallId)) {
+          const rec = bucket.toolsByCallId[id];
+          if (rec && rec.status === 'running') {
+            bucket.toolsByCallId[id] = { ...rec, status: 'done' };
+            changed = true;
+          }
+        }
+        if (changed) {
+          bucket.version += 1;
+        }
+        break;
+      }
       default:
         break;
     }

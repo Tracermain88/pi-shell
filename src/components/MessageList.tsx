@@ -393,6 +393,26 @@ export const MessageList: React.FC<MessageListProps> = ({
   const [copiedReplyIndex, setCopiedReplyIndex] = useState<number | null>(null);
   const [openRewindIndex, setOpenRewindIndex] = useState<number | null>(null);
 
+  // 点击外部或按 Esc 自动收起气泡上的检查点回滚菜单
+  useEffect(() => {
+    if (openRewindIndex === null) return;
+    const handleOutside = (e: MouseEvent) => {
+      const el = e.target as HTMLElement | null;
+      if (!el?.closest('[data-rewind-menu-root="true"]')) {
+        setOpenRewindIndex(null);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenRewindIndex(null);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    window.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      window.removeEventListener('keydown', handleEsc);
+    };
+  }, [openRewindIndex]);
+
   const handleOuterScroll = () => {
     const el = scrollContainerRef.current;
     if (!el) return;
@@ -516,11 +536,35 @@ export const MessageList: React.FC<MessageListProps> = ({
     return hit ? hit.entryId : null;
   };
 
-  const findCheckpointForTurn = (turnOrdinal?: number): GitCheckpointRecord | null => {
-    if (typeof turnOrdinal !== 'number' || checkpoints.length === 0) return null;
-    for (let i = checkpoints.length - 1; i >= 0; i--) {
-      if (checkpoints[i].turnIndex === turnOrdinal) {
-        return checkpoints[i];
+  const findCheckpointForTurn = (
+    turnOrdinal?: number,
+    cleanBodyText?: string
+  ): GitCheckpointRecord | null => {
+    if (checkpoints.length === 0) return null;
+    const previewNeedle = (cleanBodyText || '').replace(/\s+/g, ' ').trim().slice(0, 60);
+    // 优先同时匹配轮次序数 + 提问正文前缀（防 /compact 后轮次号重置误撞旧检查点）
+    if (typeof turnOrdinal === 'number' && previewNeedle) {
+      for (let i = checkpoints.length - 1; i >= 0; i--) {
+        if (
+          checkpoints[i].turnIndex === turnOrdinal &&
+          checkpoints[i].promptPreview === previewNeedle
+        ) {
+          return checkpoints[i];
+        }
+      }
+    }
+    if (previewNeedle) {
+      for (let i = checkpoints.length - 1; i >= 0; i--) {
+        if (checkpoints[i].turnIndex >= 0 && checkpoints[i].promptPreview === previewNeedle) {
+          return checkpoints[i];
+        }
+      }
+    }
+    if (typeof turnOrdinal === 'number') {
+      for (let i = checkpoints.length - 1; i >= 0; i--) {
+        if (checkpoints[i].turnIndex === turnOrdinal) {
+          return checkpoints[i];
+        }
       }
     }
     return null;
@@ -557,9 +601,9 @@ export const MessageList: React.FC<MessageListProps> = ({
             const fullUserText = textBlocks.join('\n');
             const turnOrdinal = userTurnOrdinals.get(index);
             const forkId = findForkId(fullUserText, turnOrdinal);
-            const turnCheckpoint = findCheckpointForTurn(turnOrdinal);
-            const isRewindMenuOpen = openRewindIndex === index;
             const { attachedPaths, bodyText } = parseAttachedFilesHeader(fullUserText);
+            const turnCheckpoint = findCheckpointForTurn(turnOrdinal, bodyText);
+            const isRewindMenuOpen = openRewindIndex === index;
 
             return (
               <div
@@ -570,7 +614,7 @@ export const MessageList: React.FC<MessageListProps> = ({
                 }`}
               >
                 {forkId && (
-                  <div className="relative flex items-center gap-0.5 shrink-0">
+                  <div data-rewind-menu-root="true" className="relative flex items-center gap-0.5 shrink-0">
                     <button
                       type="button"
                       onClick={() => {

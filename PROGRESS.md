@@ -180,6 +180,19 @@
   - 在 `设置 → 扩展与习惯` 新增 `原生指令模板 (prompts/*.md)` 卡片，支持新建、编辑、示例 `/review` 与回收站删除，保存后立即通过 Pi 原生 `/命令名` 生效；
   - 全部通过真实临时 Git 仓库后端实测（`BACKEND_6UPGRADES_PASS=true`）与 `1280×820` Playwright 全窗口视觉交互验收（`QA_6UPGRADES_PASS=true`、`ConsoleErrors: 0`、`Overflow: 0`）。
 
+### 第十四阶段：v1.2.0 发布前全仓深度体检与 24 项 P0/P1/P2 稳定性修复
+- [x] **彻底根除 7 项 P0 级高危缺陷 + `ContextTelemetryPopover` 空链崩溃**：
+  - 修复 `SessionSidebar.tsx` 收起侧边栏时 `useMemo` 位于早退 `return null` 之后的 React Hooks 顺序崩溃，并在 `src/main.tsx` 挂载全局 `AppErrorBoundary`；
+  - 修复 Windows NTFS 大小写不敏感场景下改名保存 Prompt 模板（`Review.md → review.md`）误自删文件，以及回滚 Git 检查点误把仅改大小写的已恢复文件移入回收站（同步收紧路径越界校验）；
+  - 修复 `updaterAndAuth.ts` `readJsonObjectSafe` 未捕获损坏 JSON 导致主进程启动崩溃；修复 `PiWorkerPool` 在 `prompt` 抛错或扩展返回 `disposition: "handled"` 时永久卡死 `isStreaming = true`；
+  - 修复 `package.json` 打包态 `asarUnpack`（`build/icon.ico` / `build/icon.png`）、Windows Portable 桌面快捷方式指向 `%TEMP%` 失效及 Toast 通知图标不可读问题；
+  - 修复 `gitChanges.ts` 撤销 `renamed` 文件必然失败、空仓库撤销 `added` 破坏索引、以及文件描述符泄漏；修复 `ContextTelemetryPopover.tsx` 读取 `sessionStats?.tokens?.xxx` 缺少可选链的渲染崩溃。
+- [x] **加固 15+ 项 P1/P2 竞态、文件锁、安全与交互细节**：
+  - `PiWorkerPool` 增加 `activateSession` 串行队列、消除前台转后台双重占位窗口、改用不可变 `slotId` 作 Map Key，并补齐 `disposeSession`（删会话前停 Worker）与 `stopWorkersInDir`（清 Worktree 前释 Windows 目录锁）；
+  - `PiRpcBridge` 缓存启动入口并隔离过期子进程事件、Windows 超时强杀走 `taskkill /T /F`；`builtinBrowserBridge` 改用 `pathToFileURL`（兼容 `C#`/`?`/`%`）、`/eval` 加 15s 超时、`/screenshot` 复检销毁态并在主进程接管 `<webview>` 弹窗；
+  - 修复点击当前活跃会话/通知误清流式状态、切会话未清扩展弹窗与附件、`liveTelemetryStore` 在 `agent_settled` 收口、`TracePanoramaView` 渲染期调父 `setState`、右键菜单支持密码框粘贴、检查点发消息前 `await`（限 1.8s）与点击外部关闭、以及 `MarkdownRenderer` 不再误把 `Node.js`/`Next.js` 当成文件胶囊；
+  - 全部通过 4 套自动化回归测试（`POOL_TEST_ALL_PASS=true`、`BACKEND_6UPGRADES_PASS=true`、`AUDIT_FIXES_ALL_PASS=true`、`QA_6UPGRADES_PASS=true`、`qa-trace-redesign` 6/6 PASS），升级至 **`v1.2.0`** 并发布至 GitHub。
+
 ---
 
 ## 🚧 后续可选演进方向

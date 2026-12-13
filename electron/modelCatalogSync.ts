@@ -19,6 +19,7 @@
  * ============================================================
  */
 import { execFile } from 'child_process';
+import crypto from 'crypto';
 import fs from 'fs';
 import http from 'http';
 import https from 'https';
@@ -207,9 +208,23 @@ function writeJsonObjectAtomic(filePath: string, data: Record<string, unknown>):
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const content = JSON.stringify(data, null, 2) + '\n';
-  const tempPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-  fs.writeFileSync(tempPath, content, 'utf8');
-  fs.renameSync(tempPath, filePath);
+  const tempPath = `${filePath}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.writeFileSync(tempPath, content, 'utf8');
+    fs.renameSync(tempPath, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+    } catch {
+      // 忽略清理失败
+    }
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'EPERM' || code === 'EBUSY') {
+      fs.writeFileSync(filePath, content, 'utf8');
+      return;
+    }
+    throw err;
+  }
 }
 
 function stripAnsi(text: string): string {
@@ -368,8 +383,22 @@ function fetchJsonWithTimeout(
           redirectDepth < 3
         ) {
           res.resume();
-          const nextUrl = new URL(res.headers.location, parsedUrl).toString();
-          resolve(fetchJsonWithTimeout(nextUrl, headers, timeoutMs, redirectDepth + 1));
+          try {
+            const nextParsed = new URL(res.headers.location, parsedUrl);
+            const sameOrigin = nextParsed.origin === parsedUrl.origin;
+            const nextHeaders = sameOrigin
+              ? headers
+              : Object.fromEntries(
+                  Object.entries(headers).filter(
+                    ([k]) =>
+                      k.toLowerCase() !== 'authorization' &&
+                      k.toLowerCase() !== 'x-api-key'
+                  )
+                );
+            resolve(fetchJsonWithTimeout(nextParsed.toString(), nextHeaders, timeoutMs, redirectDepth + 1));
+          } catch {
+            resolve({ status: 0, ok: false, error: '无效的重定向地址' });
+          }
           return;
         }
 
@@ -1239,7 +1268,7 @@ export async function fetchProviderLiveModels(
     const resp = await fetchJsonWithTimeout(url, headers, cleanId === 'ollama' ? 4000 : 8500);
     if (resp.ok && resp.data) {
       const parsed = parseLiveModelsPayload(protocol, url, resp.data);
-      if (parsed.length > 0 || protocol === 'ollama') {
+      if (parsed.length > 0) {
         liveEntries = parsed;
         liveSuccess = true;
         break;

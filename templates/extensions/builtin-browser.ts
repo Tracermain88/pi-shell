@@ -29,6 +29,7 @@ async function callBridge(
       Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(30000),
   });
   const data = (await resp.json()) as Record<string, unknown>;
   if (!resp.ok || data.ok === false) {

@@ -264,8 +264,8 @@ contextBridge.exposeInMainWorld('piShell', {
   getGitStatus: (cwd?: string) => ipcRenderer.invoke('pi:git-status', cwd),
   getGitFileDiff: (relPath: string, status: string, cwd?: string) =>
     ipcRenderer.invoke('pi:git-diff', relPath, status, cwd),
-  discardGitFile: (relPath: string, status: string, cwd?: string) =>
-    ipcRenderer.invoke('pi:git-discard', relPath, status, cwd),
+  discardGitFile: (relPath: string, status: string, cwd?: string, oldPath?: string) =>
+    ipcRenderer.invoke('pi:git-discard', relPath, status, cwd, oldPath),
   commitGitChanges: (message: string, cwd?: string) =>
     ipcRenderer.invoke('pi:git-commit', message, cwd),
 

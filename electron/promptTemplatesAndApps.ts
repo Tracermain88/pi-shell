@@ -93,12 +93,28 @@ export function savePromptTemplate(
   const filePath = path.join(dir, fileName);
 
   try {
+    const prevBase = previousFileName ? path.basename(previousFileName) : '';
+    const oldPath = prevBase ? path.join(dir, prevBase) : '';
+    const isCaseOnlyRename =
+      Boolean(prevBase) &&
+      prevBase !== fileName &&
+      process.platform === 'win32' &&
+      prevBase.toLowerCase() === fileName.toLowerCase();
+
+    if (isCaseOnlyRename && fs.existsSync(oldPath)) {
+      // Windows NTFS 大小写不敏感：先 rename 再写入，绝不 unlink 同文件！
+      fs.renameSync(oldPath, filePath);
+    }
+
     fs.writeFileSync(filePath, content, 'utf8');
-    if (previousFileName && previousFileName !== fileName) {
-      const oldPath = path.join(dir, path.basename(previousFileName));
-      if (fs.existsSync(oldPath)) {
-        fs.unlinkSync(oldPath);
-      }
+
+    if (
+      prevBase &&
+      prevBase !== fileName &&
+      !isCaseOnlyRename &&
+      fs.existsSync(oldPath)
+    ) {
+      fs.unlinkSync(oldPath);
     }
     const stat = fs.statSync(filePath);
     return {
@@ -199,13 +215,19 @@ export async function openInExternalTool(
       return { success: false, error: '未在本机检测到 VS Code，请确认已安装或已加入 PATH' };
     }
     try {
-      const child = spawn(codeBin, [targetPath], {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
-        shell: codeBin.toLowerCase().endsWith('.cmd'),
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(codeBin, [targetPath], {
+          detached: true,
+          stdio: 'ignore',
+          windowsHide: true,
+          shell: codeBin.toLowerCase().endsWith('.cmd'),
+        });
+        child.once('error', reject);
+        child.once('spawn', () => {
+          child.unref();
+          resolve();
+        });
       });
-      child.unref();
       return { success: true };
     } catch (err) {
       return {
@@ -215,15 +237,21 @@ export async function openInExternalTool(
     }
   }
 
-  // terminal：优先 Windows Terminal (wt.exe)，回退 D 盘 Git Bash 或 PowerShell
+  // terminal：优先 Windows Terminal (wt.exe)，回退直接拉起 PowerShell（-EncodedCommand 彻底规避 &/%/^ 等特殊路径注入）
   const wtBin = findWindowsTerminalExecutable();
   if (wtBin) {
     try {
-      const child = spawn(wtBin, ['-d', dirPath], {
-        detached: true,
-        stdio: 'ignore',
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(wtBin, ['-d', dirPath], {
+          detached: true,
+          stdio: 'ignore',
+        });
+        child.once('error', reject);
+        child.once('spawn', () => {
+          child.unref();
+          resolve();
+        });
       });
-      child.unref();
       return { success: true };
     } catch {
       // 回退 PowerShell
@@ -231,16 +259,24 @@ export async function openInExternalTool(
   }
 
   try {
-    const child = spawn(
-      'cmd.exe',
-      ['/c', 'start', '""', 'powershell.exe', '-NoExit', '-Command', `Set-Location -LiteralPath '${dirPath.replace(/'/g, "''")}'`],
-      {
-        cwd: dirPath,
-        detached: true,
-        stdio: 'ignore',
-      }
-    );
-    child.unref();
+    const psCmd = `Set-Location -LiteralPath '${dirPath.replace(/'/g, "''")}'`;
+    const encoded = Buffer.from(psCmd, 'utf16le').toString('base64');
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn(
+        'cmd.exe',
+        ['/c', 'start', '""', 'powershell.exe', '-NoExit', '-EncodedCommand', encoded],
+        {
+          cwd: dirPath,
+          detached: true,
+          stdio: 'ignore',
+        }
+      );
+      child.once('error', reject);
+      child.once('spawn', () => {
+        child.unref();
+        resolve();
+      });
+    });
     return { success: true };
   } catch (err) {
     return {

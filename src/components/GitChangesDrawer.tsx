@@ -9,7 +9,7 @@
  *   - 底栏：极简本地提交条（仅执行本地 `git commit`，绝不擅自 push 到远程）。
  * ============================================================
  */
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
   Code2,
@@ -88,14 +88,16 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
   const [isDiscarding, setIsDiscarding] = useState(false);
   const [commitMessage, setCommitMessage] = useState('');
   const [isCommitting, setIsCommitting] = useState(false);
+  const diffReqSeqRef = useRef(0);
 
   const files = status?.files || [];
   const selectedFile: GitChangedFile | null =
     files.find((f) => f.relPath === selectedRelPath) || files[0] || null;
 
-  // 选中文件变化或刷新时拉取最新行级 Diff
+  // 选中文件变化或刷新时拉取最新行级 Diff（递增序号彻底防异步乱序覆盖）
   const loadDiff = useCallback(
     async (file: GitChangedFile | null) => {
+      const reqSeq = ++diffReqSeqRef.current;
       if (!file || !window.piShell?.getGitFileDiff) {
         setDiffResult(null);
         return;
@@ -103,8 +105,10 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
       setIsLoadingDiff(true);
       try {
         const res = await window.piShell.getGitFileDiff(file.relPath, file.status, cwd);
+        if (reqSeq !== diffReqSeqRef.current) return;
         setDiffResult(res);
       } catch (err) {
+        if (reqSeq !== diffReqSeqRef.current) return;
         setDiffResult({
           ok: false,
           relPath: file.relPath,
@@ -116,7 +120,9 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
           error: err instanceof Error ? err.message : '读取 Diff 失败',
         });
       } finally {
-        setIsLoadingDiff(false);
+        if (reqSeq === diffReqSeqRef.current) {
+          setIsLoadingDiff(false);
+        }
       }
     },
     [cwd]
@@ -131,13 +137,18 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
       setSelectedRelPath(null);
       setDiffResult(null);
     }
-  }, [isOpen, selectedFile?.relPath, selectedFile?.added, selectedFile?.removed, loadDiff]);
+  }, [isOpen, selectedFile?.relPath, status, loadDiff]);
 
   const handleConfirmDiscard = async (file: GitChangedFile) => {
     if (!window.piShell?.discardGitFile) return;
     setIsDiscarding(true);
     try {
-      const res = await window.piShell.discardGitFile(file.relPath, file.status, cwd);
+      const res = await window.piShell.discardGitFile(
+        file.relPath,
+        file.status,
+        cwd,
+        file.oldPath
+      );
       if (res.success) {
         setConfirmDiscardPath(null);
         onNotify?.(

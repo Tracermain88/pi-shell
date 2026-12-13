@@ -600,7 +600,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         // 浏览器预览态零报错回退
         const slug = normalizeRepoSlug(shellRepoDraft);
         setShellStatus({
-          currentVersion: '0.2.0',
+          currentVersion: '1.2.0',
           repoSlug: slug,
           mode: slug ? 'git' : 'unconfigured',
           hasUpdate: false,
@@ -685,7 +685,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             text: '请先输入并保存 GitHub 仓库（格式：用户名/仓库名）',
           });
         } else {
-          const ver = normalizeVersion(shellStatus?.currentVersion, '0.2.0');
+          const ver = normalizeVersion(shellStatus?.currentVersion, '1.2.0');
           setShellUpdateResult({
             success: true,
             needRelaunch: false,
@@ -910,6 +910,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       const res = await bridge.setShellToolMode(nextMode);
       setShellEnvStatus(res.status);
       if (res.success) {
+        onProvidersChanged();
         setShellEnvFeedback({
           type: 'success',
           text:
