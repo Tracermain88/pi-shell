@@ -893,6 +893,7 @@ export interface PiShellApi {
     ok: boolean;
     url: string;
     title: string;
+    wcId?: number;
     error?: string;
   }) => void;
   /** 订阅由 Pi 扩展发起的内置浏览器自动展开与跳转请求 */

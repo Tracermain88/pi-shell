@@ -184,6 +184,7 @@ contextBridge.exposeInMainWorld('piShell', {
     ok: boolean;
     url: string;
     title: string;
+    wcId?: number;
     error?: string;
   }) => {
     ipcRenderer.send('pi:browser-nav-done', payload);

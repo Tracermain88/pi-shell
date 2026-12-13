@@ -554,7 +554,7 @@ function registerIpcHandlers(): void {
     if (wcId > 0) {
       builtinBrowserBridge.registerWebContentsId(wcId);
     } else {
-      builtinBrowserBridge.clearWebContentsId();
+      builtinBrowserBridge.clearWebContentsId(true);
     }
   });
 
@@ -568,7 +568,7 @@ function registerIpcHandlers(): void {
     'pi:browser-nav-done',
     (
       _e,
-      payload: { reqId: string; ok: boolean; url: string; title: string; error?: string }
+      payload: { reqId: string; ok: boolean; url: string; title: string; wcId?: number; error?: string }
     ) => {
       builtinBrowserBridge.notifyNavigationDone(payload);
     }
@@ -590,6 +590,12 @@ app.whenReady().then(async () => {
     // 忽略启动失败，不阻塞主窗口
   }
   registerIpcHandlers();
+  // 在主进程底层直接监听 webview guest 创建，实现零 IPC 时序竞态的句柄自动绑定
+  app.on('web-contents-created', (_event, wc) => {
+    if (wc.getType() === 'webview') {
+      builtinBrowserBridge.registerWebContentsId(wc.id);
+    }
+  });
   createMainWindow();
 
   // 弥补 RPC 模式不会自动联网拉取云端目录的短板：启动 2.5 秒后若 models-store.json 超过 4 小时未刷新，

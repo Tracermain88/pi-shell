@@ -48,7 +48,7 @@ export default function (pi: ExtensionAPI) {
     name: "builtin_browser_open",
     label: "打开内置浏览器",
     description:
-      "直接在 Pi Shell 客户端右侧的「内置浏览器」面板中打开网页（http/https）或本地 HTML 文件（filePath，完全支持本地文件，不会弹出外部 Chrome）。当用户要求“用内置浏览器 / 用右边浏览器”打开、查看、画图展示或验收本地网页时，必须优先使用本工具（不要调用外部 playwright Chrome）。",
+      "直接在 Pi Shell 客户端右侧的「内置浏览器」面板中打开网页（http/https）或本地 HTML 文件（filePath，完全支持本地文件，不会弹出外部 Chrome）。当需要向用户展示网页、查看/操作本地 HTML、画图或前端界面验收时必须优先使用本工具（严禁擅自弹出外部 Chrome）；若仅需抓取纯文本或 JSON 接口数据，请优先使用命令行 curl 而非弹出可视化浏览器。",
     parameters: Type.Object({
       url: Type.Optional(
         Type.String({ description: "要打开的网址（如 http://127.0.0.1:5173 或 https://example.com）" })

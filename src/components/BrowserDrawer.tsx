@@ -169,21 +169,24 @@ export const BrowserDrawer: React.FC<BrowserDrawerProps> = ({
     if (!wv) return;
     webviewReadyRef.current = false;
 
-    const reportWcId = () => {
+    const reportWcId = (): number | undefined => {
       try {
         const wcId = wv.getWebContentsId?.();
         if (typeof wcId === 'number' && wcId > 0) {
           window.piShell?.reportBrowserWebContentsId?.(wcId);
+          return wcId;
         }
       } catch {
         // 忽略尚未初始化的调用
       }
+      return undefined;
     };
 
     const resolvePendingReq = (ok: boolean, error?: string) => {
       const reqId = pendingReqIdRef.current;
       if (!reqId) return;
       pendingReqIdRef.current = null;
+      const wcId = reportWcId();
       let finalUrl = currentUrlRef.current;
       let finalTitle = '';
       try {
@@ -197,6 +200,7 @@ export const BrowserDrawer: React.FC<BrowserDrawerProps> = ({
         ok,
         url: finalUrl,
         title: finalTitle,
+        wcId,
         error,
       });
     };
@@ -263,7 +267,17 @@ export const BrowserDrawer: React.FC<BrowserDrawerProps> = ({
       }
     };
 
+    const handleAttach = () => {
+      reportWcId();
+    };
+    const handleFinishLoad = () => {
+      reportWcId();
+      syncNavFlags();
+    };
+
+    wv.addEventListener('did-attach', handleAttach);
     wv.addEventListener('did-start-loading', handleStartLoading);
+    wv.addEventListener('did-finish-load', handleFinishLoad);
     wv.addEventListener('did-stop-loading', handleStopLoading);
     wv.addEventListener('did-navigate', handleNavigate);
     wv.addEventListener('did-navigate-in-page', handleNavigate);
@@ -272,7 +286,9 @@ export const BrowserDrawer: React.FC<BrowserDrawerProps> = ({
     wv.addEventListener('dom-ready', handleDomReady);
 
     return () => {
+      wv.removeEventListener('did-attach', handleAttach);
       wv.removeEventListener('did-start-loading', handleStartLoading);
+      wv.removeEventListener('did-finish-load', handleFinishLoad);
       wv.removeEventListener('did-stop-loading', handleStopLoading);
       wv.removeEventListener('did-navigate', handleNavigate);
       wv.removeEventListener('did-navigate-in-page', handleNavigate);
@@ -290,9 +306,14 @@ export const BrowserDrawer: React.FC<BrowserDrawerProps> = ({
     navigateTo(urlInput);
   };
 
+  const clampedWidth =
+    typeof window !== 'undefined' && window.innerWidth > 900
+      ? Math.min(width, Math.max(360, window.innerWidth - 520))
+      : width;
+
   return (
     <aside
-      style={{ width: `${width}px` }}
+      style={{ width: `${clampedWidth}px` }}
       className="flex shrink-0 h-full border-l border-[#ECECEE] bg-white flex-col overflow-hidden"
     >
       {/* 1. 极简浏览器导航栏 */}

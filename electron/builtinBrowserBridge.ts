@@ -65,6 +65,7 @@ export class BuiltinBrowserBridge {
   private apiUrl = '';
   private browserWebContentsId: number | null = null;
   private hookedWebContentsId: number | null = null;
+  private closedByUser = false;
   private consoleLogs: BuiltinConsoleEntry[] = [];
   private pendingNavs = new Map<string, PendingNavWaiter>();
   private getWindow: () => BrowserWindow | null;
@@ -116,10 +117,11 @@ export class BuiltinBrowserBridge {
     });
   }
 
-  /** 渲染进程在 <webview> dom-ready 时上报其真实 webContentsId */
+  /** 渲染进程或主进程 web-contents-created 捕获到 <webview> 时注册其真实 webContentsId */
   registerWebContentsId(wcId: number): void {
     if (typeof wcId !== 'number' || wcId <= 0) return;
     this.browserWebContentsId = wcId;
+    this.closedByUser = false;
 
     if (this.hookedWebContentsId === wcId) return;
     const wc = webContents.fromId(wcId);
@@ -147,9 +149,12 @@ export class BuiltinBrowserBridge {
   }
 
   /** 渲染进程在 <webview> 卸载关闭时清空句柄，防止悬空引用 */
-  clearWebContentsId(): void {
+  clearWebContentsId(byUser = false): void {
     this.browserWebContentsId = null;
     this.hookedWebContentsId = null;
+    if (byUser) {
+      this.closedByUser = true;
+    }
     for (const [id, waiter] of this.pendingNavs.entries()) {
       clearTimeout(waiter.timer);
       waiter.resolve({ ok: false, url: '', title: '', error: '内置浏览器已被关闭' });
@@ -157,14 +162,18 @@ export class BuiltinBrowserBridge {
     }
   }
 
-  /** 渲染进程通知某次导航请求已加载完成（或失败） */
+  /** 渲染进程通知某次导航请求已加载完成（或失败），若携带 wcId 则原子注册确保零竞态 */
   notifyNavigationDone(payload: {
     reqId: string;
     ok: boolean;
     url: string;
     title: string;
+    wcId?: number;
     error?: string;
   }): void {
+    if (typeof payload.wcId === 'number' && payload.wcId > 0) {
+      this.registerWebContentsId(payload.wcId);
+    }
     const waiter = this.pendingNavs.get(payload.reqId);
     if (!waiter) return;
     clearTimeout(waiter.timer);
@@ -177,15 +186,37 @@ export class BuiltinBrowserBridge {
     });
   }
 
-  /** 获取当前存活的内置浏览器 webContents */
+  /** 获取当前存活的内置浏览器 webContents（含主进程 webview 扫描自愈，杜绝 IPC 时序竞态丢句柄） */
   private getActiveWebContents(): Electron.WebContents | null {
-    if (this.browserWebContentsId === null) return null;
-    const wc = webContents.fromId(this.browserWebContentsId);
-    if (!wc || wc.isDestroyed()) {
+    if (this.browserWebContentsId !== null) {
+      const wc = webContents.fromId(this.browserWebContentsId);
+      if (wc && !wc.isDestroyed()) {
+        return wc;
+      }
       this.browserWebContentsId = null;
-      return null;
+      this.hookedWebContentsId = null;
     }
-    return wc;
+
+    if (this.closedByUser) return null;
+
+    // 自愈兜底：扫描当前存活的 webview guest webContents（取最新创建的实例）
+    const liveWebviews = webContents
+      .getAllWebContents()
+      .filter((w) => !w.isDestroyed() && w.getType() === 'webview')
+      .sort((a, b) => b.id - a.id);
+    if (liveWebviews.length > 0) {
+      this.registerWebContentsId(liveWebviews[0].id);
+      return liveWebviews[0];
+    }
+    return null;
+  }
+
+  /** 统一构造内置浏览器未打开时的精准错误提示，防止模型误触发外部 Chrome 或死循环重试 */
+  private getNoActiveBrowserError(): string {
+    if (this.closedByUser) {
+      return '用户已手动关闭右侧内置浏览器面板。请尊重用户操作，不要启动外部浏览器；如需获取纯文本/接口数据请优先改用命令行，确需向用户展示网页时再调用 builtin_browser_open。';
+    }
+    return '右侧内置浏览器尚未打开任何页面，请先调用 builtin_browser_open 打开目标页面';
   }
 
   /** 处理来自 Pi 扩展的回环 JSON 请求 */
@@ -243,8 +274,9 @@ export class BuiltinBrowserBridge {
           return;
         }
 
-        // 清空上一页控制台残留，便于本页独立查错
+        // 清空上一页控制台残留并复位用户关闭标记，准备打开新页面
         this.consoleLogs = [];
+        this.closedByUser = false;
         const reqId = `nav-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
         const result = await new Promise<{
@@ -257,16 +289,24 @@ export class BuiltinBrowserBridge {
             this.pendingNavs.delete(reqId);
             const wc = this.getActiveWebContents();
             resolve({
-              ok: true,
+              ok: Boolean(wc),
               url: wc?.getURL() || targetUrl,
               title: wc?.getTitle() || '',
-              error: undefined,
+              error: wc ? undefined : '内置浏览器面板未能完成页面挂载，请检查窗口状态后重试',
             });
           }, 12000);
 
           this.pendingNavs.set(reqId, { resolve, timer });
           win.webContents.send('pi:browser-navigate', { reqId, url: targetUrl });
         });
+
+        // 兜底确保返回 ok:true 前 webContents 句柄已稳定就绪（杜绝紧跟 /eval 命中空句柄竞态）
+        if (result.ok && !this.getActiveWebContents()) {
+          for (let attempt = 0; attempt < 20; attempt++) {
+            await new Promise((r) => setTimeout(r, 60));
+            if (this.getActiveWebContents()) break;
+          }
+        }
 
         sendJson(200, result);
         return;
@@ -283,7 +323,7 @@ export class BuiltinBrowserBridge {
         if (!wc) {
           sendJson(400, {
             ok: false,
-            error: '右侧内置浏览器尚未打开任何页面，请先调用 builtin_browser_open 打开目标页面',
+            error: this.getNoActiveBrowserError(),
           });
           return;
         }
@@ -309,7 +349,7 @@ export class BuiltinBrowserBridge {
         if (!wc) {
           sendJson(400, {
             ok: false,
-            error: '右侧内置浏览器尚未打开任何页面，请先调用 builtin_browser_open 打开目标页面',
+            error: this.getNoActiveBrowserError(),
           });
           return;
         }
