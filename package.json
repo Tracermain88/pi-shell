@@ -46,7 +46,8 @@
       "dist-electron/**/*",
       "build/**/*",
       "templates/**/*",
-      "package.json"
+      "package.json",
+      "!node_modules/**/*"
     ],
     "win": {
       "icon": "build/icon.ico",

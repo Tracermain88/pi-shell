@@ -13,6 +13,7 @@
  */
 import fs from 'fs';
 import path from 'path';
+import { StringDecoder } from 'string_decoder';
 
 export interface NativeSessionSummary {
   filePath: string;
@@ -48,12 +49,81 @@ function normalizeDir(p: string): string {
   return path.resolve(p).toLowerCase();
 }
 
+const INLINE_BASE64_BLOB_RE = /"data"\s*:\s*"[A-Za-z0-9+/=]{256,}"/g;
+const CHUNK_READ_BYTES = 256 * 1024;
+const MAX_SCAN_FILE_BYTES = 128 * 1024 * 1024;
+
+/** 剥离单行 JSONL 中内联的大段图片 Base64 载荷，避免多张高清截图撑爆内存或干扰关键词匹配 */
+function sanitizeJsonlLine(rawLine: string): string {
+  if (rawLine.length <= 16384) return rawLine;
+  return rawLine.replace(INLINE_BASE64_BLOB_RE, '"data":""');
+}
+
+/**
+ * 流式分块读取 .jsonl 文件为轻量脱水行列表：
+ * - <= 2MB 小文件直接单次读取；
+ * - > 2MB 含多张截图的大会话文件按 256KB 分块扫描并即时剔除图片 Base64 段，
+ *   保证 > 4MB 的长对话/截图会话既能精准提取标题与全文检索，又绝不阻塞主进程内存。
+ */
+function readSanitizedJsonlLines(filePath: string, fileSize?: number): string[] {
+  const size = typeof fileSize === 'number' ? fileSize : fs.statSync(filePath).size;
+  if (size <= 0 || size > MAX_SCAN_FILE_BYTES) return [];
+
+  if (size <= 2 * 1024 * 1024) {
+    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+    const lines: string[] = [];
+    for (const l of raw.split('\n')) {
+      const trimmed = l.trim();
+      if (trimmed.length > 0) {
+        lines.push(sanitizeJsonlLine(trimmed));
+      }
+    }
+    return lines;
+  }
+
+  const fd = fs.openSync(filePath, 'r');
+  const buf = Buffer.allocUnsafe(CHUNK_READ_BYTES);
+  const decoder = new StringDecoder('utf8');
+  const lines: string[] = [];
+  let carry = '';
+  let isFirstChunk = true;
+
+  try {
+    let bytesRead = 0;
+    while ((bytesRead = fs.readSync(fd, buf, 0, CHUNK_READ_BYTES, null)) > 0) {
+      let chunkStr = decoder.write(buf.subarray(0, bytesRead));
+      if (isFirstChunk) {
+        chunkStr = chunkStr.replace(/^\uFEFF/, '');
+        isFirstChunk = false;
+      }
+      carry += chunkStr;
+      let nlIdx = carry.indexOf('\n');
+      while (nlIdx !== -1) {
+        const line = carry.slice(0, nlIdx).trim();
+        carry = carry.slice(nlIdx + 1);
+        if (line.length > 0) {
+          lines.push(sanitizeJsonlLine(line));
+        }
+        nlIdx = carry.indexOf('\n');
+      }
+    }
+    carry += decoder.end();
+    const tail = carry.trim();
+    if (tail.length > 0) {
+      lines.push(sanitizeJsonlLine(tail));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  return lines;
+}
+
 /** 解析单个原生 .jsonl 文件，提取会话摘要 */
 function parseSessionFile(filePath: string): NativeSessionSummary | null {
   try {
     const stat = fs.statSync(filePath);
-    const raw = fs.readFileSync(filePath, 'utf8');
-    const lines = raw.split('\n').filter((l) => l.trim().length > 0);
+    const lines = readSanitizedJsonlLines(filePath, stat.size);
     if (lines.length === 0) return null;
 
     const header = JSON.parse(lines[0]) as {
@@ -142,7 +212,7 @@ export function scanNativeSessions(
       } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
         const parsed = parseSessionFile(fullPath);
         if (!parsed) continue;
-        if (targetNorm && parsed.cwd && normalizeDir(parsed.cwd) !== targetNorm) {
+        if (targetNorm && (!parsed.cwd || normalizeDir(parsed.cwd) !== targetNorm)) {
           continue;
         }
         parsed.archived = Boolean(archivedSessionIds?.has(parsed.sessionId));
@@ -240,22 +310,20 @@ export function searchNativeSessions(
 
   for (const item of fileEntries) {
     if (hits.length >= limit) break;
-    if (item.size > 4 * 1024 * 1024) continue;
+    if (item.size <= 0 || item.size > MAX_SCAN_FILE_BYTES) continue;
 
-    let raw: string;
+    let lines: string[];
     try {
-      raw = fs.readFileSync(item.filePath, 'utf8');
+      lines = readSanitizedJsonlLines(item.filePath, item.size);
     } catch {
       continue;
     }
+    if (lines.length === 0) continue;
 
-    // 有搜索词且整个文件原始字节都不含关键词时，直接 O(1) 跳过 JSON 解析！
-    if (needle && !raw.toLowerCase().includes(needle)) {
+    // 有搜索词且脱掉 Base64 图片后的全量文本都不含关键词时，直接 O(1) 跳过逐行 JSON.parse！
+    if (needle && !lines.some((l) => l.toLowerCase().includes(needle))) {
       continue;
     }
-
-    const lines = raw.split('\n').filter((l) => l.trim().length > 0);
-    if (lines.length === 0) continue;
 
     let header: { type?: string; id?: string; cwd?: string };
     try {

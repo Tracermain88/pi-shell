@@ -104,7 +104,12 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
       }
       setIsLoadingDiff(true);
       try {
-        const res = await window.piShell.getGitFileDiff(file.relPath, file.status, cwd);
+        const res = await window.piShell.getGitFileDiff(
+          file.relPath,
+          file.status,
+          cwd,
+          file.oldPath
+        );
         if (reqSeq !== diffReqSeqRef.current) return;
         setDiffResult(res);
       } catch (err) {

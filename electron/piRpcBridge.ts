@@ -15,7 +15,12 @@
  *   由 electron/main.ts 实例化并通过 IPC 暴露给 React 前端界面。
  * ============================================================
  */
-import { spawn, execFileSync, type ChildProcessWithoutNullStreams } from 'child_process';
+import {
+  spawn,
+  spawnSync,
+  execFileSync,
+  type ChildProcessWithoutNullStreams,
+} from 'child_process';
 import { EventEmitter } from 'events';
 import fs from 'fs';
 import path from 'path';
@@ -78,14 +83,68 @@ export function resolveNodeExecutable(): string {
 }
 
 /**
+ * 构造安全的 Windows cmd.exe /d /s /c 原生命令行（配合 shell:false + windowsVerbatimArguments:true），
+ * 彻底消除 Node DEP0190 告警、空格路径断裂与 &/|/() 命令注入隐患。
+ */
+export function buildWinCmdVerbatimArgs(command: string, args: string[]): string[] {
+  const quoteToken = (token: string) =>
+    `"${String(token).replace(/"/g, '""').replace(/%/g, '%%')}"`;
+  const inner = [command, ...args].map(quoteToken).join(' ');
+  return ['/d', '/s', '/c', `"${inner}"`];
+}
+
+/**
+ * 在 Windows 下终止指定 PID 及其整棵子孙进程树，并等待 taskkill 进程真正退出（上限 maxWaitMs），
+ * 防止紧随其后的文件删除、Worktree 移除或 npm 全局覆盖遭遇 EBUSY / Permission denied。
+ */
+function killProcessTreeAsync(pid: number | undefined, maxWaitMs = 1500): Promise<void> {
+  if (process.platform !== 'win32' || !pid || pid <= 0) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(finish, maxWaitMs);
+    try {
+      const killer = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+        shell: false,
+      });
+      killer.once('close', finish);
+      killer.once('error', finish);
+    } catch {
+      finish();
+    }
+  });
+}
+
+/**
  * 解析本机 npm 的直接调用规格（Windows 下优先通过 node 执行 npm-cli.js，避免 .cmd 的 EINVAL 与空格转义问题）
  */
 export function resolveNpmLaunchSpec(): { command: string; prefixArgs: string[]; useShell: boolean } {
   const nodeBin = resolveNodeExecutable();
-  if (process.platform === 'win32' && path.isAbsolute(nodeBin)) {
-    const npmCliJs = path.join(path.dirname(nodeBin), 'node_modules', 'npm', 'bin', 'npm-cli.js');
-    if (fs.existsSync(npmCliJs)) {
-      return { command: nodeBin, prefixArgs: [npmCliJs], useShell: false };
+  if (process.platform === 'win32') {
+    const candidateDirs: string[] = [];
+    if (path.isAbsolute(nodeBin)) {
+      candidateDirs.push(path.dirname(nodeBin));
+    }
+    const rawPath = process.env.Path || process.env.PATH || '';
+    for (const d of rawPath.split(';').map((s) => s.trim()).filter(Boolean)) {
+      if (fs.existsSync(path.join(d, 'npm.cmd')) || fs.existsSync(path.join(d, 'npm'))) {
+        candidateDirs.push(d);
+      }
+    }
+    for (const dir of candidateDirs) {
+      const npmCliJs = path.join(dir, 'node_modules', 'npm', 'bin', 'npm-cli.js');
+      if (fs.existsSync(npmCliJs)) {
+        return { command: nodeBin, prefixArgs: [npmCliJs], useShell: false };
+      }
     }
   }
   return {
@@ -161,20 +220,57 @@ export function resolvePiLaunchSpec(): {
   }
   const nodeBin = resolveNodeExecutable();
   const candidateRoots: string[] = ['D:\\aiwork\\dev-env\\npm-global\\node_modules'];
+  const addCandidateRoot = (rootDir?: string) => {
+    if (!rootDir) return;
+    const trimmed = rootDir.trim();
+    if (trimmed && !candidateRoots.some((r) => r.toLowerCase() === trimmed.toLowerCase())) {
+      candidateRoots.push(trimmed);
+    }
+  };
+
+  if (process.platform === 'win32') {
+    if (process.env.APPDATA) {
+      addCandidateRoot(path.join(process.env.APPDATA, 'npm', 'node_modules'));
+    }
+    const rawPath = process.env.Path || process.env.PATH || '';
+    for (const d of rawPath.split(';').map((s) => s.trim()).filter(Boolean)) {
+      if (fs.existsSync(path.join(d, 'pi.cmd')) || fs.existsSync(path.join(d, 'pi'))) {
+        addCandidateRoot(path.join(d, 'node_modules'));
+        addCandidateRoot(path.resolve(d, '..', 'node_modules'));
+      }
+    }
+  }
 
   // 通过 npm root -g 动态探查全局 node_modules 目录
   try {
     const npmSpec = resolveNpmLaunchSpec();
-    const globalRoot = execFileSync(npmSpec.command, [...npmSpec.prefixArgs, 'root', '-g'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 5000,
-      shell: npmSpec.useShell,
-      env: buildPiChildEnv(),
-    }).trim();
-    if (globalRoot && !candidateRoots.some((r) => r.toLowerCase() === globalRoot.toLowerCase())) {
-      candidateRoots.push(globalRoot);
+    let globalRoot = '';
+    if (npmSpec.useShell) {
+      const sr = spawnSync(
+        process.env.ComSpec || 'cmd.exe',
+        buildWinCmdVerbatimArgs(npmSpec.command, [...npmSpec.prefixArgs, 'root', '-g']),
+        {
+          encoding: 'utf8',
+          windowsHide: true,
+          timeout: 5000,
+          shell: false,
+          windowsVerbatimArguments: true,
+          env: buildPiChildEnv(),
+        }
+      );
+      if (sr.status === 0 && typeof sr.stdout === 'string') {
+        globalRoot = sr.stdout.trim();
+      }
+    } else {
+      globalRoot = execFileSync(npmSpec.command, [...npmSpec.prefixArgs, 'root', '-g'], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 5000,
+        shell: false,
+        env: buildPiChildEnv(),
+      }).trim();
     }
+    addCandidateRoot(globalRoot);
   } catch {
     // 忽略探查失败，继续走回退
   }
@@ -202,7 +298,45 @@ export function resolvePiLaunchSpec(): {
     }
   }
 
-  // 兜底回退：直接调用 PATH 里的 pi 命令
+  // Windows 下继续尝试从 PATH 中的 pi.exe 或 pi.cmd 内容反解真实 cli.js，彻底避免 shell:true
+  if (process.platform === 'win32') {
+    const rawPath = process.env.Path || process.env.PATH || '';
+    for (const d of rawPath.split(';').map((s) => s.trim()).filter(Boolean)) {
+      const piExe = path.join(d, 'pi.exe');
+      if (fs.existsSync(piExe)) {
+        cachedLaunchSpec = {
+          command: piExe,
+          prefixArgs: [],
+          binaryPath: piExe,
+          foundLocalBundle: true,
+        };
+        return cachedLaunchSpec;
+      }
+      const piCmd = path.join(d, 'pi.cmd');
+      if (fs.existsSync(piCmd)) {
+        try {
+          const cmdText = fs.readFileSync(piCmd, 'utf8');
+          const m = /"%~?dp0\\?([^"\r\n]+?\.js)"/i.exec(cmdText);
+          if (m?.[1]) {
+            const resolvedJs = path.resolve(d, m[1]);
+            if (fs.existsSync(resolvedJs)) {
+              cachedLaunchSpec = {
+                command: nodeBin,
+                prefixArgs: [resolvedJs],
+                binaryPath: piCmd,
+                foundLocalBundle: true,
+              };
+              return cachedLaunchSpec;
+            }
+          }
+        } catch {
+          // 忽略单个包装脚本解析异常
+        }
+      }
+    }
+  }
+
+  // 兜底回退：调用 PATH 里的 pi 命令（Windows 下将走 ComSpec 安全引号包裹，绝不用 shell:true 裸拼）
   const fallbackCmd = process.platform === 'win32' ? 'pi.cmd' : 'pi';
   return {
     command: fallbackCmd,
@@ -216,13 +350,34 @@ export function resolvePiLaunchSpec(): {
 export function detectPiVersion(spec?: { command: string; prefixArgs: string[] }): string {
   const target = spec || resolvePiLaunchSpec();
   try {
-    const out = execFileSync(target.command, [...target.prefixArgs, '--version'], {
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 5000,
-      shell: target.command.toLowerCase().endsWith('.cmd'),
-      env: buildPiChildEnv(),
-    }).trim();
+    const isWinCmd = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(target.command);
+    let out = '';
+    if (isWinCmd) {
+      const sr = spawnSync(
+        process.env.ComSpec || 'cmd.exe',
+        buildWinCmdVerbatimArgs(target.command, [...target.prefixArgs, '--version']),
+        {
+          encoding: 'utf8',
+          windowsHide: true,
+          timeout: 5000,
+          shell: false,
+          windowsVerbatimArguments: true,
+          env: buildPiChildEnv(),
+        }
+      );
+      if (sr.status !== 0 || typeof sr.stdout !== 'string') {
+        return '未检测到 Pi';
+      }
+      out = sr.stdout.trim();
+    } else {
+      out = execFileSync(target.command, [...target.prefixArgs, '--version'], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 5000,
+        shell: false,
+        env: buildPiChildEnv(),
+      }).trim();
+    }
     return out.split(/\r?\n/).pop()?.trim() || 'unknown';
   } catch {
     return '未检测到 Pi';
@@ -281,13 +436,23 @@ export class PiRpcBridge extends EventEmitter {
     this.stdoutBuffer = '';
     this.stdoutDecoder = new StringDecoder('utf8');
 
-    const child = spawn(spec.command, args, {
-      cwd: targetCwd,
-      env: buildPiChildEnv(agentDir),
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-      shell: spec.command.toLowerCase().endsWith('.cmd'),
-    });
+    const isWinCmd = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(spec.command);
+    const child = isWinCmd
+      ? spawn(process.env.ComSpec || 'cmd.exe', buildWinCmdVerbatimArgs(spec.command, args), {
+          cwd: targetCwd,
+          env: buildPiChildEnv(agentDir),
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+          shell: false,
+          windowsVerbatimArguments: true,
+        })
+      : spawn(spec.command, args, {
+          cwd: targetCwd,
+          env: buildPiChildEnv(agentDir),
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+          shell: false,
+        });
 
     this.child = child;
     this.runtime = {
@@ -346,37 +511,59 @@ export class PiRpcBridge extends EventEmitter {
       this.emit('runtime', this.getRuntimeInfo());
     });
 
-    // 主动探测一次 get_state，确认管道真正连通
+    // 主动探测一次 get_state，确认管道真正连通；若失败必须校验当前句柄并销毁失效子进程防僵尸泄漏
     try {
       await this.sendCommand({ type: 'get_state' });
     } catch (err) {
-      this.runtime.connected = false;
-      this.runtime.lastError = err instanceof Error ? err.message : String(err);
-      this.emit('runtime', this.getRuntimeInfo());
+      if (this.child === child) {
+        this.child = null;
+        this.runtime.connected = false;
+        this.runtime.lastError = err instanceof Error ? err.message : String(err);
+        this.rejectAllPending(new Error(this.runtime.lastError));
+        this.emit('runtime', this.getRuntimeInfo());
+      }
+      try {
+        child.stdin.end();
+      } catch {
+        // 忽略
+      }
+      if (process.platform === 'win32' && child.pid) {
+        await killProcessTreeAsync(child.pid, 1500);
+      } else {
+        try {
+          child.kill();
+        } catch {
+          // 忽略
+        }
+      }
     }
 
     return this.getRuntimeInfo();
   }
 
   /**
-   * 优雅停止当前 Pi 子进程：先关 stdin 触发有序退出，超时再强杀
+   * 优雅停止当前 Pi 子进程：先关 stdin 触发有序退出，超时或残留孙进程再经 taskkill /T 同步等待清理完毕
    */
   public async stop(): Promise<void> {
     const existing = this.child;
     if (!existing) return;
 
+    const pid = existing.pid;
     this.child = null;
     this.rejectAllPending(new Error('正在切换会话或重启 Pi 进程'));
 
+    let exitedGracefully = false;
     await new Promise<void>((resolve) => {
       let settled = false;
-      const done = () => {
+      const done = (graceful: boolean) => {
         if (settled) return;
         settled = true;
+        exitedGracefully = graceful;
+        clearTimeout(timer);
         resolve();
       };
 
-      existing.once('exit', done);
+      existing.once('exit', () => done(true));
       try {
         // 按官方协议：关闭 stdin 通知 Pi 优雅清理退出
         existing.stdin.end();
@@ -384,32 +571,21 @@ export class PiRpcBridge extends EventEmitter {
         // 忽略已关闭的管道错误
       }
 
-      setTimeout(() => {
-        if (!settled) {
-          try {
-            if (process.platform === 'win32' && existing.pid) {
-              // Windows 经由 pi.cmd 包装拉起时用 taskkill /T 清理整棵进程树，防僵尸 node.exe 占锁
-              const killer = spawn('taskkill', ['/pid', String(existing.pid), '/T', '/F'], {
-                windowsHide: true,
-                stdio: 'ignore',
-              });
-              killer.on('error', () => {
-                try {
-                  existing.kill();
-                } catch {
-                  // 忽略
-                }
-              });
-            } else {
-              existing.kill();
-            }
-          } catch {
-            // 忽略
-          }
-          done();
-        }
+      const timer = setTimeout(() => {
+        done(false);
       }, 2500);
     });
+
+    if (process.platform === 'win32' && pid) {
+      // 无论优雅退出还是超时，均对原 PID 进程树执行一次带 close 等待（上限 1.5s）的 taskkill /T，彻底清扫可能残留占锁的孙进程
+      await killProcessTreeAsync(pid, 1500);
+    } else if (!exitedGracefully) {
+      try {
+        existing.kill();
+      } catch {
+        // 忽略
+      }
+    }
 
     this.runtime.connected = false;
     this.emit('runtime', this.getRuntimeInfo());
@@ -433,6 +609,16 @@ export class PiRpcBridge extends EventEmitter {
     return new Promise<T>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        if (command.type === 'bash' && this.child && this.child.stdin.writable) {
+          try {
+            this.child.stdin.write(
+              JSON.stringify({ type: 'abort_bash', id: `abort-${id}` }) + '\n',
+              'utf8'
+            );
+          } catch {
+            // 忽略中止写入失败
+          }
+        }
         reject(new Error(`RPC 指令 ${String(command.type)} 响应超时`));
       }, effectiveTimeout);
 

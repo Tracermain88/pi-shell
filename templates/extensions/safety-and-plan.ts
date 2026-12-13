@@ -9,20 +9,34 @@
  *        `DROP TABLE` 等）以及越出当前工作区目录的写入操作，通过原生 `ctx.ui.confirm` 弹窗经你批准后放行；
  *      - `plan`（只读规划）：调用官方 `pi.setActiveTools()` 从工具层物理锁定为只读工具集，
  *        模型调研完成后调用 `submit_plan` 提交结构化实施蓝图，你点「批准并开始执行」后自动解锁完整工具继续干活！
- *   2. 每次模式变化通过官方 `ctx.ui.setStatus("pi-shell-mode", mode)` 同步给前端胶囊状态。
+ *   2. 每次模式变化通过 `pi.appendEntry` 随会话分支持久化，并通过 `ctx.ui.setStatus("pi-shell-mode", mode)` 同步前端胶囊。
  * ============================================================
  */
+import fs from "fs";
+import os from "os";
 import path from "path";
+import { fileURLToPath } from "url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
 type SafetyMode = "auto" | "guard" | "plan";
 
 export const PLAN_APPROVAL_MARKER = "__PI_SHELL_PLAN_APPROVAL__";
+const MODE_STATE_ENTRY_TYPE = "pi-shell-mode";
 
 const WRITE_TOOLS = new Set(["edit", "write", "bash", "powershell"]);
+const CORE_BUILTIN_TOOLS = new Set([
+  "read",
+  "bash",
+  "powershell",
+  "edit",
+  "write",
+  "grep",
+  "find",
+  "ls",
+]);
 
-/** 只读规划模式下保留的安全工具白名单 */
+/** 只读规划模式下严格允许的工具白名单（移除 tool_search 以封堵动态挂载可写 MCP 工具逃逸） */
 const READONLY_ALLOWED_TOOLS = new Set([
   "read",
   "grep",
@@ -34,37 +48,127 @@ const READONLY_ALLOWED_TOOLS = new Set([
   "ask_question",
   "update_steps",
   "submit_plan",
-  "tool_search",
+  "list_mcp_resources",
+  "list_mcp_resource_templates",
+  "read_mcp_resource",
 ]);
 
-/** 安全护栏模式下触发人工确认的高危终端命令正则 */
+/** 安全护栏模式下触发人工确认的高危终端命令正则（严格约束选项 token 边界，消除文件名含 r/f 误报） */
 const DANGEROUS_COMMAND_PATTERNS: Array<{ re: RegExp; label: string }> = [
-  { re: /\brm\s+-[^\n]*r[^\n]*f|\brm\s+-[^\n]*f[^\n]*r/i, label: "强制递归删除文件 (rm -rf)" },
-  { re: /\bremove-item\b[^\n]*-recurse[^\n]*-force|\bremove-item\b[^\n]*-force[^\n]*-recurse/i, label: "PowerShell 强制递归删除" },
-  { re: /\b(?:del|erase)\s+\/[sfq]/i, label: "Windows 批量静默删除 (del)" },
-  { re: /\b(?:rd|rmdir)\s+\/s/i, label: "Windows 递归删除目录 (rmdir /s)" },
+  {
+    re: /\brm\b(?=[^;&|\n]*\s(?:-[a-zA-Z]*r[a-zA-Z]*|--recursive)(?=\s|$|[;&|]))(?=[^;&|\n]*\s(?:-[a-zA-Z]*f[a-zA-Z]*|--force)(?=\s|$|[;&|]))/i,
+    label: "强制递归删除文件 (rm -rf)",
+  },
+  {
+    re: /\b(?:remove-item|ri|rm|rmdir|rd|del|erase)\b(?=[^;&|\n]*\s-(?:recurse|r)\b)(?=[^;&|\n]*\s-(?:force|fo)\b)/i,
+    label: "PowerShell 强制递归删除",
+  },
+  {
+    re: /\b(?:del|erase)\b[^;&|\n]*\s\/[a-zA-Z]*[sfq][a-zA-Z]*(?=\s|$|[;&|])/i,
+    label: "Windows 批量静默删除 (del)",
+  },
+  {
+    re: /\b(?:rd|rmdir)\b[^;&|\n]*\s\/[a-zA-Z]*s[a-zA-Z]*(?=\s|$|[;&|])/i,
+    label: "Windows 递归删除目录 (rmdir /s)",
+  },
   { re: /\bgit\s+reset\s+--hard\b/i, label: "硬重置 Git 工作区 (git reset --hard)" },
-  { re: /\bgit\s+clean\s+-[^\n]*f/i, label: "强制清空未跟踪文件 (git clean -f)" },
-  { re: /\bgit\s+push\b[^\n]*(?:--force|-f)\b/i, label: "强制覆盖远程分支 (git push --force)" },
+  {
+    re: /\bgit\s+clean\b[^;&|\n]*\s(?:-[a-zA-Z]*f[a-zA-Z]*|--force)(?=\s|$|[;&|])/i,
+    label: "强制清空未跟踪文件 (git clean -f)",
+  },
+  { re: /\bgit\s+push\b[^;&|\n]*\s(?:--force(?:-with-lease)?|-f)\b/i, label: "强制覆盖远程分支 (git push --force)" },
   { re: /\b(?:drop\s+(?:table|database|schema)|truncate\s+table)\b/i, label: "破坏性数据库删除语句" },
   { re: /\b(?:shutdown|reboot|format\s+[a-z]:|reg\s+delete)\b/i, label: "高危系统级命令" },
 ];
 
-function detectDangerousCommand(cmd: string): string | null {
+const UNICODE_SPACES_RE = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+
+export function detectDangerousCommand(cmd: string): string | null {
   for (const item of DANGEROUS_COMMAND_PATTERNS) {
     if (item.re.test(cmd)) return item.label;
   }
   return null;
 }
 
-function isPathOutsideWorkspace(cwd: string, rawTargetPath: string): boolean {
-  if (!cwd || !rawTargetPath) return false;
-  const resolvedCwd = path.resolve(cwd);
-  const resolvedTarget = path.isAbsolute(rawTargetPath)
-    ? path.resolve(rawTargetPath)
-    : path.resolve(resolvedCwd, rawTargetPath);
-  const rel = path.relative(resolvedCwd, resolvedTarget);
-  return rel.startsWith("..") || path.isAbsolute(rel);
+/** 对齐 Pi 内核 path-utils.js / paths.js 的路径归一化（处理 @ 前缀、~ 主目录、file:// 与 Git Bash /d/... 盘符） */
+function normalizeTargetPathLikePi(rawInput: string): string {
+  let normalized = rawInput.replace(UNICODE_SPACES_RE, " ").trim();
+  if (normalized.startsWith("@")) {
+    normalized = normalized.slice(1);
+  }
+  if (/^file:\/\//i.test(normalized)) {
+    try {
+      return fileURLToPath(normalized);
+    } catch {
+      // 回退普通路径解析
+    }
+  }
+  if (process.platform === "win32" && normalized.startsWith("/") && !normalized.startsWith("//") && !normalized.includes("\\")) {
+    const m = normalized.match(/^\/(?:(?:mnt|cygdrive)\/)?([a-z])(?:\/(.*))?$/i);
+    if (m) {
+      const suffix = (m[2] || "").replace(/\//g, "\\");
+      normalized = `${m[1].toUpperCase()}:\\${suffix}`;
+    }
+  }
+  const home = os.homedir();
+  if (normalized === "~") {
+    return home;
+  }
+  if (normalized.startsWith("~/") || (process.platform === "win32" && normalized.startsWith("~\\"))) {
+    return path.join(home, normalized.slice(2));
+  }
+  return normalized;
+}
+
+/** 解析路径（或其最近已存在祖先目录）的真实物理路径，防止目录软链或 Windows Junction 越界逃逸 */
+function resolveRealPathWithMissingTail(absPath: string): string {
+  const resolved = path.resolve(absPath);
+  const tailSegments: string[] = [];
+  let current = resolved;
+
+  while (true) {
+    try {
+      if (fs.existsSync(current)) {
+        const realExisting = fs.realpathSync(current);
+        return tailSegments.length > 0
+          ? path.join(realExisting, ...tailSegments.reverse())
+          : realExisting;
+      }
+    } catch {
+      // 继续向上回溯父目录
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return resolved;
+    }
+    tailSegments.push(path.basename(current));
+    current = parent;
+  }
+}
+
+export function isPathOutsideWorkspace(cwd: string, rawTargetPath: string): boolean {
+  if (!cwd || !rawTargetPath || !rawTargetPath.trim()) return false;
+  const normalizedCwd = normalizeTargetPathLikePi(cwd);
+  const normalizedTarget = normalizeTargetPathLikePi(rawTargetPath);
+  if (!normalizedTarget) return false;
+
+  const absCwd = path.resolve(normalizedCwd);
+  const absTarget = path.isAbsolute(normalizedTarget)
+    ? path.resolve(normalizedTarget)
+    : path.resolve(absCwd, normalizedTarget);
+
+  const realCwd = resolveRealPathWithMissingTail(absCwd);
+  const realTarget = resolveRealPathWithMissingTail(absTarget);
+
+  const rel = path.relative(realCwd, realTarget);
+  if (!rel) return false;
+  return rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel);
+}
+
+interface PersistedModeState {
+  mode?: SafetyMode;
+  modeBeforePlan?: "auto" | "guard";
+  savedFullTools?: string[] | null;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -77,34 +181,124 @@ export default function (pi: ExtensionAPI) {
   let modeBeforePlan: "auto" | "guard" = "auto";
   let savedFullTools: string[] | null = null;
 
-  const applyMode = (nextMode: SafetyMode, ctx?: { ui?: { setStatus: (k: string, t?: string) => void } }) => {
+  /** 构造完整可写默认工具集兜底，确保任何历史残缺快照或重开会话绝不会永久丢失写/命令工具 */
+  const buildFallbackFullTools = (): string[] => {
+    const rawDefault = pi.getSettings()?.defaultTools;
+    const usePowerShell =
+      Array.isArray(rawDefault) &&
+      rawDefault.some((t) => t === "powershell" || t === "+powershell") &&
+      !rawDefault.includes("bash");
+    const baseBuiltins = ["read", usePowerShell ? "powershell" : "bash", "edit", "write"];
+
+    const allTools = pi.getAllTools();
+    const hasDeferred = allTools.some((t) => t.exposure === "deferred");
+    const extDirect = allTools
+      .filter((t) => {
+        if (CORE_BUILTIN_TOOLS.has(t.name)) return false;
+        if (t.name === "codemode") return false;
+        if (t.name === "tool_search") return hasDeferred;
+        return !t.exposure || t.exposure === "direct";
+      })
+      .map((t) => t.name);
+
+    const active = pi.getActiveTools();
+    return Array.from(new Set([...baseBuiltins, ...active, ...extDirect]));
+  };
+
+  const hasAnyWriteTool = (tools: string[] | null | undefined): tools is string[] => {
+    return Array.isArray(tools) && tools.some((name) => WRITE_TOOLS.has(name));
+  };
+
+  const lockToReadonlyTools = () => {
+    const allNames = pi.getAllTools().map((t) => t.name);
+    const readonlySet = allNames.filter(
+      (name) => READONLY_ALLOWED_TOOLS.has(name) && !WRITE_TOOLS.has(name)
+    );
+    if (readonlySet.length > 0) {
+      pi.setActiveTools(readonlySet);
+    }
+  };
+
+  const restoreWritableTools = () => {
+    const targetTools = hasAnyWriteTool(savedFullTools)
+      ? savedFullTools
+      : buildFallbackFullTools();
+    if (targetTools.length > 0) {
+      pi.setActiveTools(targetTools);
+    }
+    savedFullTools = null;
+  };
+
+  const persistModeState = () => {
+    try {
+      pi.appendEntry<PersistedModeState>(MODE_STATE_ENTRY_TYPE, {
+        mode: currentMode,
+        modeBeforePlan,
+        savedFullTools,
+      });
+    } catch {
+      // 内存态或只读会话树下忽略持久化异常
+    }
+  };
+
+  const applyMode = (
+    nextMode: SafetyMode,
+    ctx?: { ui?: { setStatus: (k: string, t?: string) => void } },
+    opts?: { persist?: boolean }
+  ) => {
     const prevMode = currentMode;
-    if (nextMode === "plan" && prevMode !== "plan") {
-      modeBeforePlan = prevMode === "guard" ? "guard" : "auto";
-      savedFullTools = pi.getActiveTools();
-      const allNames = pi.getAllTools().map((t) => t.name);
-      const readonlySet = allNames.filter(
-        (name) => READONLY_ALLOWED_TOOLS.has(name) && !WRITE_TOOLS.has(name)
-      );
-      if (readonlySet.length > 0) {
-        pi.setActiveTools(readonlySet);
+    if (nextMode === "plan") {
+      if (prevMode !== "plan") {
+        modeBeforePlan = prevMode === "guard" ? "guard" : "auto";
+        const activeNow = pi.getActiveTools();
+        savedFullTools = hasAnyWriteTool(activeNow) ? activeNow : buildFallbackFullTools();
+      } else if (!hasAnyWriteTool(savedFullTools)) {
+        savedFullTools = buildFallbackFullTools();
       }
-    } else if (prevMode === "plan" && nextMode !== "plan") {
-      if (savedFullTools && savedFullTools.length > 0) {
-        pi.setActiveTools(savedFullTools);
-      } else {
-        const allNames = pi.getAllTools().map((t) => t.name);
-        pi.setActiveTools(allNames);
+      lockToReadonlyTools();
+    } else {
+      if (prevMode === "plan" || !hasAnyWriteTool(pi.getActiveTools())) {
+        restoreWritableTools();
       }
-      savedFullTools = null;
     }
 
     currentMode = nextMode;
+    if (opts?.persist !== false) {
+      persistModeState();
+    }
     ctx?.ui?.setStatus("pi-shell-mode", currentMode);
   };
 
-  // 会话就绪时主动向前端广播当前模式，保持胶囊同步
+  // 会话就绪/重开/分叉恢复时，从当前会话分支还原模式与工具状态，杜绝 _restoreToolsFromTranscript 只读死锁
   pi.on("session_start", (_event, ctx) => {
+    let restored: PersistedModeState | null = null;
+    try {
+      const branch = ctx.sessionManager.getBranch();
+      for (let i = branch.length - 1; i >= 0; i--) {
+        const entry = branch[i] as { type?: string; customType?: string; data?: PersistedModeState };
+        if (entry?.type === "custom" && entry.customType === MODE_STATE_ENTRY_TYPE && entry.data) {
+          restored = entry.data;
+          break;
+        }
+      }
+    } catch {
+      restored = null;
+    }
+
+    if (restored && (restored.mode === "auto" || restored.mode === "guard" || restored.mode === "plan")) {
+      modeBeforePlan = restored.modeBeforePlan === "guard" ? "guard" : "auto";
+      savedFullTools = Array.isArray(restored.savedFullTools) ? restored.savedFullTools : null;
+      applyMode(restored.mode, ctx, { persist: false });
+      return;
+    }
+
+    currentMode = "auto";
+    modeBeforePlan = "auto";
+    savedFullTools = null;
+    // 自愈兜底：若旧版会话在 Plan 模式下落盘了只读工具集但未记录 custom entry，自动恢复完整读写工具
+    if (!hasAnyWriteTool(pi.getActiveTools())) {
+      restoreWritableTools();
+    }
     ctx.ui.setStatus("pi-shell-mode", currentMode);
   });
 
@@ -147,7 +341,7 @@ export default function (pi: ExtensionAPI) {
       }),
     }),
 
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const title = String(params.title || "实施方案").trim();
       const summary = String(params.summary || "").trim();
       const steps = (params.steps || []).map((s) => String(s || "").trim()).filter(Boolean);
@@ -163,7 +357,8 @@ export default function (pi: ExtensionAPI) {
       if (ctx.mode === "rpc") {
         const raw = await ctx.ui.input(
           PLAN_APPROVAL_MARKER,
-          JSON.stringify({ title, summary, steps })
+          JSON.stringify({ title, summary, steps }),
+          { signal }
         );
         if (!raw || !raw.trim()) {
           return {
@@ -204,7 +399,7 @@ export default function (pi: ExtensionAPI) {
 
       // 纯终端 TUI 降级确认
       const preview = `${summary}\n\n步骤：\n${steps.map((s, i) => `${i + 1}. ${s}`).join("\n")}`;
-      const ok = await ctx.ui.confirm(`批准执行方案「${title}」？`, preview);
+      const ok = await ctx.ui.confirm(`批准执行方案「${title}」？`, preview, { signal });
       if (ok) {
         applyMode(modeBeforePlan, ctx);
         return {
@@ -223,11 +418,11 @@ export default function (pi: ExtensionAPI) {
   pi.on("tool_call", async (event, ctx) => {
     const toolName = String(event.toolName || "");
 
-    // Plan 模式双保险：绝对禁止任何写入/终端执行工具
-    if (currentMode === "plan" && WRITE_TOOLS.has(toolName)) {
+    // Plan 模式严格白名单拦截：禁止一切不在只读白名单内的工具（含可写 MCP / 浏览器操控 / 终端与文件修改）
+    if (currentMode === "plan" && !READONLY_ALLOWED_TOOLS.has(toolName)) {
       return {
         block: true,
-        reason: "当前处于「只读规划模式 (Plan)」，禁止修改文件或执行命令。请完成调研后调用 submit_plan 请用户批准。",
+        reason: `当前处于「只读规划模式 (Plan)」，禁止调用非只读工具（${toolName}）。请完成调研后调用 submit_plan 请用户批准。`,
       };
     }
 
@@ -244,7 +439,8 @@ export default function (pi: ExtensionAPI) {
       if (dangerLabel) {
         const ok = await ctx.ui.confirm(
           `安全护栏 · ${dangerLabel}`,
-          `AI 请求执行高危命令，请确认是否放行：\n\n$ ${cmd}`
+          `AI 请求执行高危命令，请确认是否放行：\n\n$ ${cmd}`,
+          { signal: ctx.signal }
         );
         if (!ok) {
           return { block: true, reason: `用户已拒绝执行高危命令（${dangerLabel}）` };
@@ -259,7 +455,8 @@ export default function (pi: ExtensionAPI) {
       if (targetPath && isPathOutsideWorkspace(ctx.cwd, targetPath)) {
         const ok = await ctx.ui.confirm(
           "安全护栏 · 跨工作区写入确认",
-          `AI 请求修改当前工作区之外的文件：\n${targetPath}\n\n当前工作区：${ctx.cwd}\n确认允许写入吗？`
+          `AI 请求修改当前工作区之外的文件：\n${targetPath}\n\n当前工作区：${ctx.cwd}\n确认允许写入吗？`,
+          { signal: ctx.signal }
         );
         if (!ok) {
           return { block: true, reason: "用户已拒绝修改当前工作区之外的文件" };

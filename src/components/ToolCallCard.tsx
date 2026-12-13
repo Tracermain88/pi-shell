@@ -7,7 +7,7 @@
  *   - edit 工具与异常卡片默认展开，清晰呈现行级红绿可视化 Diff。
  * ============================================================
  */
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { diffLines } from 'diff';
 import {
   Bot,
@@ -87,6 +87,13 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
 }) => {
   const [expanded, setExpanded] = useState<boolean>(toolName === 'edit' || status === 'error');
   const meta = getToolMeta(toolName);
+
+  // 流式执行中当工具状态从 running 变为 error 时自动展开详情，兑现“异常卡片默认展开”契约
+  useEffect(() => {
+    if (status === 'error') {
+      setExpanded(true);
+    }
+  }, [status]);
 
   const fileTargetPath = useMemo(() => {
     if (toolName === 'read' || toolName === 'write' || toolName === 'edit') {

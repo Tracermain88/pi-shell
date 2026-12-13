@@ -262,8 +262,8 @@ contextBridge.exposeInMainWorld('piShell', {
 
   // --- 新增：工作区 Git 改动总览、Diff、安全撤销与本地提交 ---
   getGitStatus: (cwd?: string) => ipcRenderer.invoke('pi:git-status', cwd),
-  getGitFileDiff: (relPath: string, status: string, cwd?: string) =>
-    ipcRenderer.invoke('pi:git-diff', relPath, status, cwd),
+  getGitFileDiff: (relPath: string, status: string, cwd?: string, oldPath?: string) =>
+    ipcRenderer.invoke('pi:git-diff', relPath, status, cwd, oldPath),
   discardGitFile: (relPath: string, status: string, cwd?: string, oldPath?: string) =>
     ipcRenderer.invoke('pi:git-discard', relPath, status, cwd, oldPath),
   commitGitChanges: (message: string, cwd?: string) =>

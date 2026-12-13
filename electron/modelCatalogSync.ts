@@ -27,6 +27,7 @@ import path from 'path';
 import { pathToFileURL } from 'url';
 import {
   buildPiChildEnv,
+  buildWinCmdVerbatimArgs,
   resolvePiAgentDir,
   resolvePiLaunchSpec,
 } from './piRpcBridge';
@@ -41,6 +42,7 @@ export interface ProviderModelSummary {
   contextWindow?: number;
   maxTokens?: number;
   reasoning?: boolean;
+  input?: Array<'text' | 'image'>;
   source: 'builtin' | 'cloud' | 'custom';
 }
 
@@ -59,6 +61,7 @@ export interface LiveDiscoveredModel {
   contextWindow?: number;
   maxTokens?: number;
   reasoning?: boolean;
+  input?: Array<'text' | 'image'>;
   inBuiltinCatalog: boolean;
   inCustomModelsJson: boolean;
   isNew: boolean;
@@ -192,7 +195,7 @@ const NON_CHAT_MODEL_PATTERN =
 function readJsonObjectSafe(filePath: string): Record<string, unknown> {
   if (!fs.existsSync(filePath)) return {};
   try {
-    const raw = fs.readFileSync(filePath, 'utf8').trim();
+    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '').trim();
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -202,6 +205,17 @@ function readJsonObjectSafe(filePath: string): Record<string, unknown> {
     // 忽略损坏 JSON
   }
   return {};
+}
+
+/** 进程内 models.json 串行互斥写锁，彻底杜绝并发增删或自动同步互相覆盖 */
+let modelsJsonWriteChain: Promise<void> = Promise.resolve();
+function withModelsJsonLock<T>(fn: () => Promise<T>): Promise<T> {
+  const next = modelsJsonWriteChain.then(fn, fn);
+  modelsJsonWriteChain = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
 }
 
 function writeJsonObjectAtomic(filePath: string, data: Record<string, unknown>): void {
@@ -330,6 +344,38 @@ function inferModelReasoning(modelId: string, modelName?: string): boolean {
   );
 }
 
+/** 规范化模型 input 模态列表 */
+function normalizeModelInput(rawInput: unknown): Array<'text' | 'image'> | undefined {
+  if (!Array.isArray(rawInput)) return undefined;
+  const hasImage = rawInput.some(
+    (item) => typeof item === 'string' && item.toLowerCase().includes('image')
+  );
+  return hasImage ? ['text', 'image'] : ['text'];
+}
+
+/** 启发式推断模型是否支持多模态图片输入（避免写入 models.json 时缺省回落为纯 text 导致内置浏览器截图被 Pi 内核剥离） */
+function inferModelInputModalities(
+  providerId: string,
+  modelId: string,
+  modelName?: string
+): Array<'text' | 'image'> {
+  const p = (providerId || '').toLowerCase();
+  const s = `${modelId} ${modelName || ''}`.toLowerCase();
+  if (p === 'google' || /\bgemini-/i.test(s)) return ['text', 'image'];
+  if (/\bclaude-(?:3|4|5|6|sonnet|opus|haiku)/i.test(s)) return ['text', 'image'];
+  if (/\b(?:gpt-4o|gpt-4\.1|gpt-4\.5|gpt-[56]|chatgpt-4o|o1|o3|o4)\b/i.test(s) && !/\bmini-high-text\b/i.test(s)) {
+    return ['text', 'image'];
+  }
+  if (
+    /(?:vision|multimodal|pixtral|llava|minicpm-v|internvl|qvq|qwen(?:\d+(?:\.\d+)?)?-vl|qwen3\.5|qwen-omni|glm-4(?:\.\d+)?v|glm-[56]|kimi-k(?:2\.5|[34])|kimi-latest|moonshot-v1-.*vision|grok-(?:2-vision|[345])|llama-(?:3\.2-.*vision|4)|deepseek-vl|deepseek-v4|minimax-(?:01|m[1234])|(?:^|[-_/:])vl(?:$|[-_/:0-9]))/i.test(
+      s
+    )
+  ) {
+    return ['text', 'image'];
+  }
+  return ['text'];
+}
+
 /** 将裸模型 ID 美化为可读显示名（当厂商 API 仅返回 id 未返回 display_name 时） */
 function prettifyModelName(id: string): string {
   const clean = id.trim();
@@ -392,7 +438,8 @@ function fetchJsonWithTimeout(
                   Object.entries(headers).filter(
                     ([k]) =>
                       k.toLowerCase() !== 'authorization' &&
-                      k.toLowerCase() !== 'x-api-key'
+                      k.toLowerCase() !== 'x-api-key' &&
+                      k.toLowerCase() !== 'x-goog-api-key'
                   )
                 );
             resolve(fetchJsonWithTimeout(nextParsed.toString(), nextHeaders, timeoutMs, redirectDepth + 1));
@@ -507,6 +554,7 @@ async function loadPiBuiltinCatalogMap(): Promise<Map<string, BuiltinProviderInf
         contextWindow?: number;
         maxTokens?: number;
         reasoning?: boolean;
+        input?: unknown;
       }>;
     }> = [];
 
@@ -537,6 +585,7 @@ async function loadPiBuiltinCatalogMap(): Promise<Map<string, BuiltinProviderInf
           contextWindow: typeof m.contextWindow === 'number' ? m.contextWindow : undefined,
           maxTokens: typeof m.maxTokens === 'number' ? m.maxTokens : undefined,
           reasoning: Boolean(m.reasoning),
+          input: normalizeModelInput(m.input),
           source: 'builtin' as const,
         }));
 
@@ -592,6 +641,7 @@ function readModelsStoreSnapshot(agentDir: string): Record<
         contextWindow: typeof m.contextWindow === 'number' ? m.contextWindow : undefined,
         maxTokens: typeof m.maxTokens === 'number' ? m.maxTokens : undefined,
         reasoning: Boolean(m.reasoning),
+        input: normalizeModelInput(m.input),
         source: 'cloud',
       });
     }
@@ -631,6 +681,7 @@ function readCustomModelsJsonMap(agentDir: string): Record<
         contextWindow: typeof m.contextWindow === 'number' ? m.contextWindow : undefined,
         maxTokens: typeof m.maxTokens === 'number' ? m.maxTokens : undefined,
         reasoning: Boolean(m.reasoning),
+        input: normalizeModelInput(m.input),
         source: 'custom',
       });
     }
@@ -713,18 +764,23 @@ export async function getProviderCatalogPreviews(): Promise<Record<string, Provi
 export async function refreshPiModelCatalog(): Promise<RefreshModelCatalogResult> {
   const agentDir = resolvePiAgentDir();
   const piSpec = resolvePiLaunchSpec();
-  const useShell = piSpec.command.toLowerCase().endsWith('.cmd');
+  const isWinCmd = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(piSpec.command);
+  const execBin = isWinCmd ? process.env.ComSpec || 'cmd.exe' : piSpec.command;
+  const execArgs = isWinCmd
+    ? buildWinCmdVerbatimArgs(piSpec.command, [...piSpec.prefixArgs, 'update', '--models'])
+    : [...piSpec.prefixArgs, 'update', '--models'];
 
   return new Promise((resolve) => {
     execFile(
-      piSpec.command,
-      [...piSpec.prefixArgs, 'update', '--models'],
+      execBin,
+      execArgs,
       {
         encoding: 'utf8',
         timeout: 15000,
         maxBuffer: 4 * 1024 * 1024,
         windowsHide: true,
-        shell: useShell,
+        shell: false,
+        windowsVerbatimArguments: isWinCmd,
         env: buildPiChildEnv(agentDir),
       },
       (err, stdout, stderr) => {
@@ -748,7 +804,10 @@ function resolveProviderSecretKey(providerId: string, agentDir: string): string 
   // 1. 优先读取原生 auth.json
   const authPath = path.join(agentDir, 'auth.json');
   const authDoc = readJsonObjectSafe(authPath);
-  const keysToTry = providerId === 'moonshotai-cn' ? ['moonshotai-cn', 'moonshot'] : [providerId];
+  const keysToTry =
+    providerId === 'moonshotai-cn' || providerId === 'moonshotai'
+      ? [providerId, 'moonshot']
+      : [providerId];
 
   for (const keyName of keysToTry) {
     const rawCred = authDoc[keyName];
@@ -760,6 +819,9 @@ function resolveProviderSecretKey(providerId: string, agentDir: string): string 
       if (typeof obj.key === 'string' && obj.key.trim()) {
         const val = obj.key.trim();
         if (!val.startsWith('!')) return val;
+      }
+      if (typeof obj.access === 'string' && obj.access.trim()) {
+        return obj.access.trim();
       }
     }
   }
@@ -863,6 +925,37 @@ interface RawLiveModelEntry {
   created?: number;
   contextWindow?: number;
   maxTokens?: number;
+  input?: Array<'text' | 'image'>;
+}
+
+/** 从厂商接口返回的模型对象中提取多模态图片输入声明（如 OpenRouter architecture.input_modalities） */
+function extractLiveInputModalities(m: Record<string, unknown>): Array<'text' | 'image'> | undefined {
+  const arch =
+    m.architecture && typeof m.architecture === 'object'
+      ? (m.architecture as Record<string, unknown>)
+      : undefined;
+  const modalitiesArr = Array.isArray(arch?.input_modalities)
+    ? arch.input_modalities
+    : Array.isArray(m.input_modalities)
+      ? m.input_modalities
+      : Array.isArray(m.modalities)
+        ? m.modalities
+        : undefined;
+  if (modalitiesArr) {
+    return normalizeModelInput(modalitiesArr);
+  }
+  if (typeof arch?.modality === 'string') {
+    const lhs = arch.modality.split('->')[0] || '';
+    return lhs.toLowerCase().includes('image') ? ['text', 'image'] : ['text'];
+  }
+  const caps =
+    m.capabilities && typeof m.capabilities === 'object'
+      ? (m.capabilities as Record<string, unknown>)
+      : undefined;
+  if (typeof caps?.vision === 'boolean') {
+    return caps.vision ? ['text', 'image'] : ['text'];
+  }
+  return undefined;
 }
 
 function parseLiveModelsPayload(
@@ -905,6 +998,7 @@ function parseLiveModelsPayload(
         name: displayName,
         contextWindow: typeof m.inputTokenLimit === 'number' && m.inputTokenLimit > 0 ? m.inputTokenLimit : undefined,
         maxTokens: typeof m.outputTokenLimit === 'number' && m.outputTokenLimit > 0 ? m.outputTokenLimit : undefined,
+        input: ['text', 'image'],
       });
     }
     return results;
@@ -973,6 +1067,7 @@ function parseLiveModelsPayload(
       created,
       contextWindow: ctxWin,
       maxTokens: maxOut,
+      input: extractLiveInputModalities(m),
     });
   }
 
@@ -994,6 +1089,7 @@ export async function updateProviderCustomModels(
     contextWindow?: number;
     maxTokens?: number;
     reasoning?: boolean;
+    input?: Array<'text' | 'image'>;
     baseUrl?: string;
   }
 ): Promise<{ success: boolean; customModelIds: string[]; error?: string }> {
@@ -1003,61 +1099,220 @@ export async function updateProviderCustomModels(
     return { success: false, customModelIds: [], error: '提供商 ID 与模型 ID 均不能为空' };
   }
 
-  try {
-    const agentDir = resolvePiAgentDir();
-    const modelsPath = path.join(agentDir, 'models.json');
-    const modelsDoc = readJsonObjectSafe(modelsPath);
-    const providers =
-      modelsDoc.providers && typeof modelsDoc.providers === 'object' && !Array.isArray(modelsDoc.providers)
-        ? ({ ...(modelsDoc.providers as Record<string, unknown>) } as Record<string, Record<string, unknown>>)
-        : {};
+  return withModelsJsonLock(async () => {
+    try {
+      const agentDir = resolvePiAgentDir();
+      const modelsPath = path.join(agentDir, 'models.json');
 
-    const existingProv =
-      providers[cleanProvider] && typeof providers[cleanProvider] === 'object'
-        ? { ...providers[cleanProvider] }
-        : {};
-    const existingList = Array.isArray(existingProv.models)
-      ? ([...existingProv.models] as Array<Record<string, unknown>>)
-      : [];
+      if (action === 'add') {
+        // 先完成异步目录探测，再紧邻落盘处同步读取最新 models.json，杜绝跨 await 脏快照覆盖
+        const [previews, isBuiltin] = await Promise.all([
+          getProviderCatalogPreviews(),
+          isBuiltinPiProvider(cleanProvider),
+        ]);
+        const modelsDoc = readJsonObjectSafe(modelsPath);
+        const providers =
+          modelsDoc.providers && typeof modelsDoc.providers === 'object' && !Array.isArray(modelsDoc.providers)
+            ? ({ ...(modelsDoc.providers as Record<string, unknown>) } as Record<string, Record<string, unknown>>)
+            : {};
+        const existingProv =
+          providers[cleanProvider] && typeof providers[cleanProvider] === 'object'
+            ? { ...providers[cleanProvider] }
+            : {};
+        const existingList = Array.isArray(existingProv.models)
+          ? ([...existingProv.models] as Array<Record<string, unknown>>)
+          : [];
 
-    if (action === 'add') {
-      // 检查是否已在 Pi 内置或云端目录中（避免覆盖内置高精度元数据）
-      const previews = await getProviderCatalogPreviews();
-      const preview = previews[cleanProvider];
-      const alreadyBuiltinOrCloud = preview?.models.some(
-        (m) => m.id === cleanModelId && m.source !== 'custom'
+        const preview = previews[cleanProvider];
+        const alreadyBuiltinOrCloud = preview?.models.some(
+          (m) => m.id === cleanModelId && m.source !== 'custom'
+        );
+
+        if (alreadyBuiltinOrCloud) {
+          const customIds = existingList
+            .map((m) => (typeof m.id === 'string' ? m.id : ''))
+            .filter(Boolean);
+          return { success: true, customModelIds: customIds };
+        }
+
+        if (!existingList.some((m) => m && m.id === cleanModelId)) {
+          const resolvedInput =
+            normalizeModelInput(model.input) ||
+            inferModelInputModalities(cleanProvider, cleanModelId, model.name);
+          const entry: Record<string, unknown> = {
+            id: cleanModelId,
+            name: (model.name || '').trim() || prettifyModelName(cleanModelId),
+            reasoning:
+              typeof model.reasoning === 'boolean'
+                ? model.reasoning
+                : inferModelReasoning(cleanModelId, model.name),
+            input: resolvedInput,
+          };
+          if (typeof model.contextWindow === 'number' && model.contextWindow > 0) {
+            entry.contextWindow = model.contextWindow;
+          }
+          if (typeof model.maxTokens === 'number' && model.maxTokens > 0) {
+            entry.maxTokens = model.maxTokens;
+          }
+          existingList.push(entry);
+        }
+
+        // 对于非内置本地提供商（如 ollama），补齐 Pi 要求的 baseUrl / api / apiKey
+        if (!isBuiltin) {
+          if (!existingProv.baseUrl) {
+            existingProv.baseUrl = (model.baseUrl || 'http://127.0.0.1:11434/v1').trim();
+          }
+          if (!existingProv.api) {
+            existingProv.api = 'openai-completions';
+          }
+          if (!existingProv.apiKey) {
+            existingProv.apiKey = cleanProvider === 'ollama' ? 'ollama' : 'local';
+          }
+        }
+
+        existingProv.models = existingList;
+        providers[cleanProvider] = existingProv;
+        if (!modelsDoc.$schema) {
+          modelsDoc.$schema = 'https://pi.dev/schemas/models.schema.json';
+        }
+        modelsDoc.providers = providers;
+        writeJsonObjectAtomic(modelsPath, modelsDoc);
+
+        return {
+          success: true,
+          customModelIds: existingList
+            .map((m) => (typeof m.id === 'string' ? m.id : ''))
+            .filter(Boolean),
+        };
+      }
+
+      // action === 'remove'
+      const modelsDoc = readJsonObjectSafe(modelsPath);
+      const providers =
+        modelsDoc.providers && typeof modelsDoc.providers === 'object' && !Array.isArray(modelsDoc.providers)
+          ? ({ ...(modelsDoc.providers as Record<string, unknown>) } as Record<string, Record<string, unknown>>)
+          : {};
+      const existingProv =
+        providers[cleanProvider] && typeof providers[cleanProvider] === 'object'
+          ? { ...providers[cleanProvider] }
+          : {};
+      const existingList = Array.isArray(existingProv.models)
+        ? ([...existingProv.models] as Array<Record<string, unknown>>)
+        : [];
+
+      const nextList = existingList.filter((m) => !m || m.id !== cleanModelId);
+      if (nextList.length > 0) {
+        existingProv.models = nextList;
+        providers[cleanProvider] = existingProv;
+      } else {
+        delete existingProv.models;
+        // 若删除 models 后该 provider 不再包含任何其他配置字段，则一并删除避免 Pi 报 schema 错误
+        const remainingMeaningfulKeys = Object.keys(existingProv).filter((k) =>
+          ['baseUrl', 'apiKey', 'headers', 'compat', 'modelOverrides', 'oauth', 'authHeader'].includes(k)
+        );
+        if (remainingMeaningfulKeys.length === 0) {
+          delete providers[cleanProvider];
+        } else {
+          providers[cleanProvider] = existingProv;
+        }
+      }
+
+      modelsDoc.providers = providers;
+      writeJsonObjectAtomic(modelsPath, modelsDoc);
+
+      return {
+        success: true,
+        customModelIds: nextList
+          .map((m) => (typeof m.id === 'string' ? m.id : ''))
+          .filter(Boolean),
+      };
+    } catch (err) {
+      return {
+        success: false,
+        customModelIds: [],
+        error: `更新原生 models.json 失败：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  });
+}
+
+/**
+ * 批量追加多个新发现模型到 `<agent-dir>/models.json`（真正的进程锁保护单次合并原子写入）
+ */
+async function appendNewModelsToModelsJson(
+  providerId: string,
+  modelsToAdd: LiveDiscoveredModel[],
+  baseUrlOverride?: string
+): Promise<string[]> {
+  const cleanProvider = (providerId || '').trim();
+  if (!cleanProvider || modelsToAdd.length === 0) return [];
+
+  return withModelsJsonLock(async () => {
+    try {
+      const [previews, isBuiltin] = await Promise.all([
+        getProviderCatalogPreviews(),
+        isBuiltinPiProvider(cleanProvider),
+      ]);
+      const builtinOrCloudIds = new Set(
+        (previews[cleanProvider]?.models || [])
+          .filter((m) => m.source !== 'custom')
+          .map((m) => m.id)
       );
 
-      if (alreadyBuiltinOrCloud) {
-        const customIds = existingList
-          .map((m) => (typeof m.id === 'string' ? m.id : ''))
-          .filter(Boolean);
-        return { success: true, customModelIds: customIds };
-      }
+      const agentDir = resolvePiAgentDir();
+      const modelsPath = path.join(agentDir, 'models.json');
+      const modelsDoc = readJsonObjectSafe(modelsPath);
+      const providers =
+        modelsDoc.providers && typeof modelsDoc.providers === 'object' && !Array.isArray(modelsDoc.providers)
+          ? ({ ...(modelsDoc.providers as Record<string, unknown>) } as Record<string, Record<string, unknown>>)
+          : {};
+      const existingProv =
+        providers[cleanProvider] && typeof providers[cleanProvider] === 'object'
+          ? { ...providers[cleanProvider] }
+          : {};
+      const existingList = Array.isArray(existingProv.models)
+        ? ([...existingProv.models] as Array<Record<string, unknown>>)
+        : [];
+      const existingIds = new Set(
+        existingList.map((m) => (m && typeof m.id === 'string' ? m.id : '')).filter(Boolean)
+      );
 
-      if (!existingList.some((m) => m && m.id === cleanModelId)) {
-        const entry: Record<string, unknown> = {
-          id: cleanModelId,
-          name: (model.name || '').trim() || prettifyModelName(cleanModelId),
-          reasoning:
-            typeof model.reasoning === 'boolean'
-              ? model.reasoning
-              : inferModelReasoning(cleanModelId, model.name),
-        };
-        if (typeof model.contextWindow === 'number' && model.contextWindow > 0) {
-          entry.contextWindow = model.contextWindow;
+      const addedIds: string[] = [];
+      for (const m of modelsToAdd) {
+        const cleanId = (m.id || '').trim();
+        if (!cleanId || builtinOrCloudIds.has(cleanId) || existingIds.has(cleanId)) {
+          continue;
         }
-        if (typeof model.maxTokens === 'number' && model.maxTokens > 0) {
-          entry.maxTokens = model.maxTokens;
+        const resolvedInput =
+          normalizeModelInput(m.input) ||
+          inferModelInputModalities(cleanProvider, cleanId, m.name);
+        const entry: Record<string, unknown> = {
+          id: cleanId,
+          name: (m.name || '').trim() || prettifyModelName(cleanId),
+          reasoning:
+            typeof m.reasoning === 'boolean'
+              ? m.reasoning
+              : inferModelReasoning(cleanId, m.name),
+          input: resolvedInput,
+        };
+        if (typeof m.contextWindow === 'number' && m.contextWindow > 0) {
+          entry.contextWindow = m.contextWindow;
+        }
+        if (typeof m.maxTokens === 'number' && m.maxTokens > 0) {
+          entry.maxTokens = m.maxTokens;
         }
         existingList.push(entry);
+        existingIds.add(cleanId);
+        addedIds.push(cleanId);
       }
 
-      // 对于非内置本地提供商（如 ollama），补齐 Pi 要求的 baseUrl / api / apiKey
-      const isBuiltin = await isBuiltinPiProvider(cleanProvider);
+      if (addedIds.length === 0) {
+        return [];
+      }
+
       if (!isBuiltin) {
         if (!existingProv.baseUrl) {
-          existingProv.baseUrl = (model.baseUrl || 'http://127.0.0.1:11434/v1').trim();
+          existingProv.baseUrl = (baseUrlOverride || 'http://127.0.0.1:11434/v1').trim();
         }
         if (!existingProv.api) {
           existingProv.api = 'openai-completions';
@@ -1074,75 +1329,11 @@ export async function updateProviderCustomModels(
       }
       modelsDoc.providers = providers;
       writeJsonObjectAtomic(modelsPath, modelsDoc);
-
-      return {
-        success: true,
-        customModelIds: existingList
-          .map((m) => (typeof m.id === 'string' ? m.id : ''))
-          .filter(Boolean),
-      };
+      return addedIds;
+    } catch {
+      return [];
     }
-
-    // action === 'remove'
-    const nextList = existingList.filter((m) => !m || m.id !== cleanModelId);
-    if (nextList.length > 0) {
-      existingProv.models = nextList;
-      providers[cleanProvider] = existingProv;
-    } else {
-      delete existingProv.models;
-      // 若删除 models 后该 provider 不再包含任何其他配置字段，则一并删除避免 Pi 报 schema 错误
-      const remainingMeaningfulKeys = Object.keys(existingProv).filter((k) =>
-        ['baseUrl', 'apiKey', 'headers', 'compat', 'modelOverrides', 'oauth', 'authHeader'].includes(k)
-      );
-      if (remainingMeaningfulKeys.length === 0) {
-        delete providers[cleanProvider];
-      } else {
-        providers[cleanProvider] = existingProv;
-      }
-    }
-
-    modelsDoc.providers = providers;
-    writeJsonObjectAtomic(modelsPath, modelsDoc);
-
-    return {
-      success: true,
-      customModelIds: nextList
-        .map((m) => (typeof m.id === 'string' ? m.id : ''))
-        .filter(Boolean),
-    };
-  } catch (err) {
-    return {
-      success: false,
-      customModelIds: [],
-      error: `更新原生 models.json 失败：${err instanceof Error ? err.message : String(err)}`,
-    };
-  }
-}
-
-/**
- * 批量追加多个新发现模型到 `<agent-dir>/models.json`（内部辅助，单次原子写入）
- */
-async function appendNewModelsToModelsJson(
-  providerId: string,
-  modelsToAdd: LiveDiscoveredModel[],
-  baseUrlOverride?: string
-): Promise<string[]> {
-  if (modelsToAdd.length === 0) return [];
-  const addedIds: string[] = [];
-  for (const m of modelsToAdd) {
-    const res = await updateProviderCustomModels(providerId, 'add', {
-      id: m.id,
-      name: m.name,
-      contextWindow: m.contextWindow,
-      maxTokens: m.maxTokens,
-      reasoning: m.reasoning,
-      baseUrl: baseUrlOverride,
-    });
-    if (res.success && res.customModelIds.includes(m.id)) {
-      addedIds.push(m.id);
-    }
-  }
-  return addedIds;
+  });
 }
 
 /**
@@ -1330,6 +1521,10 @@ export async function fetchProviderLiveModels(
       maxTokens: known?.maxTokens || raw.maxTokens,
       reasoning:
         known?.reasoning !== undefined ? known.reasoning : inferModelReasoning(raw.id, raw.name),
+      input:
+        known?.input ||
+        raw.input ||
+        inferModelInputModalities(cleanId, raw.id, raw.name),
       inBuiltinCatalog: inBuiltin,
       inCustomModelsJson: inCustom,
       isNew: !inBuiltin && !inCustom,
@@ -1346,6 +1541,7 @@ export async function fetchProviderLiveModels(
           contextWindow: m.contextWindow,
           maxTokens: m.maxTokens,
           reasoning: m.reasoning,
+          input: m.input || inferModelInputModalities(cleanId, m.id, m.name),
           inBuiltinCatalog: m.source !== 'custom',
           inCustomModelsJson: customIdSet.has(m.id),
           isNew: false,

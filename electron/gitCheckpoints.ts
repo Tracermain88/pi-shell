@@ -16,6 +16,7 @@ import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { shell } from 'electron';
+import { resolveWindowsGitBinary } from './gitChanges';
 import { buildPiChildEnv, resolvePiAgentDir } from './piRpcBridge';
 
 export interface GitCheckpointRecord {
@@ -49,7 +50,9 @@ function readStore(): CheckpointStoreDoc {
     return { version: 1, bySession: {} };
   }
   try {
-    const parsed = JSON.parse(fs.readFileSync(fp, 'utf8')) as Partial<CheckpointStoreDoc>;
+    const raw = fs.readFileSync(fp, 'utf8').replace(/^\uFEFF/, '').trim();
+    if (!raw) return { version: 1, bySession: {} };
+    const parsed = JSON.parse(raw) as Partial<CheckpointStoreDoc>;
     if (parsed && parsed.bySession && typeof parsed.bySession === 'object') {
       return { version: 1, bySession: parsed.bySession };
     }
@@ -74,19 +77,28 @@ function writeStore(doc: CheckpointStoreDoc): void {
     }
   }
   const fp = getCheckpointsFilePath();
-  fs.writeFileSync(fp, JSON.stringify(doc, null, 2), 'utf8');
+  const content = JSON.stringify(doc, null, 2) + '\n';
+  const tmpPath = `${fp}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.writeFileSync(tmpPath, content, 'utf8');
+    fs.renameSync(tmpPath, fp);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // 忽略清理异常
+    }
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'EPERM' || code === 'EBUSY') {
+      fs.writeFileSync(fp, content, 'utf8');
+      return;
+    }
+    throw err;
+  }
 }
 
 function resolveGitBin(): string {
-  const candidates = [
-    'D:\\aiwork\\dev-env\\PortableGit\\cmd\\git.exe',
-    'D:\\aiwork\\dev-env\\PortableGit\\bin\\git.exe',
-    'C:\\Program Files\\Git\\cmd\\git.exe',
-  ];
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
-  }
-  return 'git';
+  return resolveWindowsGitBinary();
 }
 
 function runGit(
@@ -315,6 +327,14 @@ export async function restoreGitCheckpoint(opts: {
         }
       }
     }
+  }
+
+  // 5. 同步校准真实 .git/index，防止该轮对话曾执行过 git add / git rm 导致回滚后出现 D + ?? 或 AD 孤儿暂存错乱
+  const headCheck = await runGit(repoRoot, ['rev-parse', '--verify', 'HEAD']);
+  if (headCheck.code === 0) {
+    await runGit(repoRoot, ['reset', '--mixed', 'HEAD', '--', '.']);
+  } else {
+    await runGit(repoRoot, ['rm', '--cached', '-r', '--ignore-unmatch', '--', '.']);
   }
 
   return {

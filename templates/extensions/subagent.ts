@@ -4,10 +4,11 @@
  * 【对标能力】Antigravity `invoke_subagent` / Claude Code `Agent` / Cursor Subagents
  * 【核心机制】
  *   1. 当需要大规模排查仓库、批量读文件或独立代码审查时，主模型可调用 `run_subagent`；
- *   2. 拉起一个全新的隔离原生 Pi 子进程（`--mode json --no-session --tools read,grep,find,ls`），
- *      在独立干净的上下文里完成繁重调研，仅把精炼的最终结论返还给主模型，
- *      彻底保护主会话上下文与 Prompt 缓存命中率！
- *   3. 严格设置 `PI_SUBAGENT_DEPTH=1` 阻止子代理递归套娃，并支持主任务中断信号同步清理。
+ *   2. 拉起一个全新的隔离原生 Pi 子进程（`--mode json --no-session --no-mcp --no-skills --no-prompt-templates --tools read,grep,find,ls`），
+ *      始终以 `shell: false` + `stdin` 管道安全传入多行 Prompt（彻底免疫 cmd.exe 换行截断与命令注入），
+ *      在独立干净上下文完成调研，仅把精炼最终结论返还给主模型，保护主对话上下文与 Prompt 缓存命中率！
+ *   3. 严格设置 `PI_SUBAGENT_DEPTH=1` 阻止子代理递归套娃，精准识别 JSON 模式 `stopReason: "error"` 报错，
+ *      并通过 `pi.appendUsage()` 将子代理 Token 消耗如实记入当前会话统计。
  * ============================================================
  */
 import { spawn } from "child_process";
@@ -17,20 +18,73 @@ import { StringDecoder } from "string_decoder";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
-function resolvePiCliEntry(): { command: string; prefixArgs: string[]; useShell: boolean } {
-  // 优先复用当前运行中的 Pi cli.js（免 cmd.exe 中转，Windows 下零黑框且退出更稳）
+/** 解析本机 Pi 可执行入口（100% `shell: false`，彻底杜绝 Windows `cmd.exe` 多行参数截断与命令注入） */
+export function resolvePiCliEntry(): { command: string; prefixArgs: string[] } {
+  // 1. 优先复用当前运行中的 Pi cli.js
   const argvEntry = process.argv[1] || "";
   if (argvEntry && /\.(?:c|m)?js$/i.test(argvEntry) && fs.existsSync(argvEntry)) {
-    return { command: process.execPath, prefixArgs: [argvEntry], useShell: false };
+    return { command: process.execPath, prefixArgs: [argvEntry] };
   }
 
-  const dBundle = "D:\\aiwork\\dev-env\\npm-global\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\cli.js";
+  // 2. 检查 D 盘便携全局目录
+  const dBundle =
+    "D:\\aiwork\\dev-env\\npm-global\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\cli.js";
   if (fs.existsSync(dBundle)) {
-    return { command: process.execPath, prefixArgs: [dBundle], useShell: false };
+    return { command: process.execPath, prefixArgs: [dBundle] };
   }
 
-  const bin = process.platform === "win32" ? "pi.cmd" : "pi";
-  return { command: bin, prefixArgs: [], useShell: process.platform === "win32" };
+  // 3. 扫描 PATH：在 Windows 下直接解析 pi.cmd 同级 node_modules 中的 cli.js 或独立二进制 pi.exe
+  const rawPath = process.env.Path || process.env.PATH || "";
+  const pathDirs = rawPath
+    .split(path.delimiter)
+    .map((d) => d.trim())
+    .filter(Boolean);
+
+  for (const dir of pathDirs) {
+    const npmBundle = path.join(
+      dir,
+      "node_modules",
+      "@earendil-works",
+      "pi-coding-agent",
+      "dist",
+      "bundle",
+      "cli.js"
+    );
+    if (fs.existsSync(npmBundle)) {
+      return { command: process.execPath, prefixArgs: [npmBundle] };
+    }
+
+    if (process.platform === "win32") {
+      const cmdWrapper = path.join(dir, "pi.cmd");
+      if (fs.existsSync(cmdWrapper)) {
+        try {
+          const cmdContent = fs.readFileSync(cmdWrapper, "utf8");
+          const m = cmdContent.match(/["']?([^"'\r\n]*?pi-coding-agent[\\/][^\r\n"']*?cli\.js)["']?/i);
+          if (m?.[1]) {
+            const relPart = m[1].replace(/^%~dp0[\\/]?/i, "").replace(/^\$basedir[\\/]?/i, "");
+            const candidate = path.isAbsolute(relPart) ? relPart : path.resolve(dir, relPart);
+            if (fs.existsSync(candidate)) {
+              return { command: process.execPath, prefixArgs: [candidate] };
+            }
+          }
+        } catch {
+          // 继续尝试其他候选
+        }
+      }
+
+      const exeCandidate = path.join(dir, "pi.exe");
+      if (fs.existsSync(exeCandidate)) {
+        return { command: exeCandidate, prefixArgs: [] };
+      }
+    } else {
+      const posixBin = path.join(dir, "pi");
+      if (fs.existsSync(posixBin)) {
+        return { command: posixBin, prefixArgs: [] };
+      }
+    }
+  }
+
+  return { command: process.platform === "win32" ? "pi.exe" : "pi", prefixArgs: [] };
 }
 
 function killProcessTree(pid?: number): void {
@@ -77,6 +131,12 @@ export default function (pi: ExtensionAPI) {
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const role = String(params.role || "只读调研员").trim().slice(0, 32);
       const task = String(params.task || "").trim();
+      if (signal?.aborted) {
+        return {
+          content: [{ type: "text", text: "子代理任务已随主任务中止。" }],
+          details: { role, ok: false },
+        };
+      }
       if (!task) {
         return {
           content: [{ type: "text", text: "子代理任务描述不能为空。" }],
@@ -91,6 +151,9 @@ export default function (pi: ExtensionAPI) {
         "--mode",
         "json",
         "--no-session",
+        "--no-mcp",
+        "--no-skills",
+        "--no-prompt-templates",
         "--tools",
         "read,grep,find,ls",
       ];
@@ -101,7 +164,6 @@ export default function (pi: ExtensionAPI) {
       }
 
       const promptBody = `你是一名只读子代理（角色：${role}）。请直接基于当前工作区完成以下调研任务，最后输出清晰、有精确文件路径与行号支撑的精炼结论（不要修改任何文件）：\n\n${task}`;
-      args.push("-p", promptBody);
 
       onUpdate?.({
         content: [{ type: "text", text: `[子代理 · ${role}] 正在独立上下文中启动调研…` }],
@@ -119,15 +181,25 @@ export default function (pi: ExtensionAPI) {
         const child = spawn(spec.command, args, {
           cwd,
           env: childEnv,
-          stdio: ["ignore", "pipe", "pipe"],
+          stdio: ["pipe", "pipe", "pipe"],
           windowsHide: true,
-          shell: spec.useShell,
+          shell: false,
         });
+
+        // 通过 stdin UTF-8 管道投递完整多行 Prompt，彻底避免命令行长度限制与转义问题
+        child.stdin.on("error", () => {});
+        try {
+          child.stdin.end(promptBody, "utf8");
+        } catch {
+          // 忽略早期退出错误
+        }
 
         let stdoutBuf = "";
         const decoder = new StringDecoder("utf8");
         let stderrText = "";
         let lastAssistantText = "";
+        let lastStopReason = "";
+        let lastErrorMessage = "";
         let toolCallCount = 0;
         let settled = false;
 
@@ -157,13 +229,19 @@ export default function (pi: ExtensionAPI) {
           killProcessTree(child.pid);
           finish("子代理任务已随主任务中止。", false);
         };
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
         signal?.addEventListener("abort", onAbort, { once: true });
 
         const timeoutTimer = setTimeout(() => {
           killProcessTree(child.pid);
           finish(
-            lastAssistantText || "子代理调研超过 120 秒自动收尾，请缩小任务范围重试。",
-            Boolean(lastAssistantText)
+            lastAssistantText && lastStopReason !== "error"
+              ? `${lastAssistantText}\n\n（注：子代理运行达 120 秒超时，以上为最新阶段结论）`
+              : "子代理调研超过 120 秒自动收尾，请缩小任务范围重试。",
+            Boolean(lastAssistantText && lastStopReason !== "error")
           );
         }, 120_000);
 
@@ -192,15 +270,46 @@ export default function (pi: ExtensionAPI) {
             } else if (ev.type === "message_end") {
               const msg = ev.message as {
                 role?: string;
+                provider?: string;
+                model?: string;
+                stopReason?: string;
+                errorMessage?: string;
+                usage?: {
+                  input: number;
+                  output: number;
+                  cacheRead: number;
+                  cacheWrite: number;
+                  totalTokens: number;
+                  cost: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
+                };
                 content?: Array<{ type?: string; text?: string }>;
               };
-              if (msg?.role === "assistant" && Array.isArray(msg.content)) {
-                const txt = msg.content
-                  .filter((b) => b.type === "text" && typeof b.text === "string")
-                  .map((b) => b.text)
-                  .join("\n")
-                  .trim();
-                if (txt) lastAssistantText = txt;
+              if (msg?.role === "assistant") {
+                lastStopReason = typeof msg.stopReason === "string" ? msg.stopReason : "";
+                if (typeof msg.errorMessage === "string" && msg.errorMessage.trim()) {
+                  lastErrorMessage = msg.errorMessage.trim();
+                }
+                if (msg.provider && msg.model && msg.usage && typeof msg.usage.totalTokens === "number") {
+                  try {
+                    pi.appendUsage({
+                      kind: "subagent",
+                      provider: msg.provider,
+                      model: msg.model,
+                      usage: msg.usage,
+                      note: role,
+                    });
+                  } catch {
+                    // 忽略无会话落盘时的记账错误
+                  }
+                }
+                if (Array.isArray(msg.content)) {
+                  const txt = msg.content
+                    .filter((b) => b.type === "text" && typeof b.text === "string")
+                    .map((b) => b.text)
+                    .join("\n")
+                    .trim();
+                  if (txt) lastAssistantText = txt;
+                }
               }
             }
           } catch {
@@ -231,11 +340,29 @@ export default function (pi: ExtensionAPI) {
         child.on("exit", (code) => {
           const tail = (stdoutBuf + decoder.end()).trim();
           if (tail) processLine(tail);
+
+          // 严格检查最终轮次是否发生模型/鉴权/限流报错，绝不把前序半截过渡语误报为成功结论
+          if (lastStopReason === "error" || lastStopReason === "aborted") {
+            const reasonDetail =
+              lastErrorMessage ||
+              stderrText.trim() ||
+              `模型请求未完成（stopReason=${lastStopReason}）`;
+            finish(`子代理执行失败：${reasonDetail}`, false);
+            return;
+          }
+
+          if (code !== 0 && code !== null && !lastAssistantText) {
+            finish(stderrText.trim() || `子代理异常退出（code=${code}）。`, false);
+            return;
+          }
+
           if (lastAssistantText) {
             finish(lastAssistantText, true);
           } else {
             finish(
-              stderrText.trim() || `子代理退出（code=${code ?? "?"}），未返回总结内容。`,
+              lastErrorMessage ||
+                stderrText.trim() ||
+                `子代理退出（code=${code ?? "?"}），未返回总结内容。`,
               false
             );
           }

@@ -564,7 +564,15 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
       {blocks.map((block, idx) => {
         if (block.type === 'code') {
           if (block.lang.toLowerCase() === 'mermaid') {
-            return <MermaidBlock key={idx} code={block.value} />;
+            const diagramHead =
+              block.value
+                .replace(/%%\{[\s\S]*?\}%%/g, '')
+                .split(/\r?\n/)
+                .map((l) => l.trim())
+                .find((l) => l && !l.startsWith('%%'))
+                ?.split(/[\s{:]/)[0]
+                ?.toLowerCase() || 'mmd';
+            return <MermaidBlock key={`mermaid-${idx}-${diagramHead}`} code={block.value} />;
           }
           return (
             <div

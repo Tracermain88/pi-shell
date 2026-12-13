@@ -22,7 +22,9 @@ import path from 'path';
 import { pathToFileURL } from 'url';
 import {
   buildPiChildEnv,
+  buildWinCmdVerbatimArgs,
   detectPiVersion,
+  invalidatePiLaunchSpecCache,
   resolveNpmLaunchSpec,
   resolvePiAgentDir,
   resolvePiLaunchSpec,
@@ -313,15 +315,20 @@ function execCommandAsync(
     ...(extraEnv || {}),
   };
   return new Promise((resolve) => {
+    const isWinCmd =
+      process.platform === 'win32' && (useShell || /\.(?:cmd|bat)$/i.test(command));
+    const execBin = isWinCmd ? process.env.ComSpec || 'cmd.exe' : command;
+    const execArgs = isWinCmd ? buildWinCmdVerbatimArgs(command, args) : args;
     execFile(
-      command,
-      args,
+      execBin,
+      execArgs,
       {
         encoding: 'utf8',
         timeout: timeoutMs,
         maxBuffer: 8 * 1024 * 1024,
         windowsHide: true,
-        shell: useShell,
+        shell: false,
+        windowsVerbatimArguments: isWinCmd,
         cwd: cwd && fs.existsSync(cwd) ? cwd : undefined,
         env: childEnv,
       },
@@ -565,13 +572,13 @@ export async function removeProviderAuth(
       }
     }
 
-    // 尝试调用官方 pi auth logout 确保原生层彻底清理（若本就无残留则静默忽略非零退出码）
+    // 尝试调用官方 pi auth logout 确保原生层彻底清理（严格白名单校验 providerId 杜绝特殊字符参数风险）
     const piSpec = resolvePiLaunchSpec();
-    if (piSpec.foundLocalBundle) {
+    if (piSpec.foundLocalBundle && /^[a-zA-Z0-9._-]+$/.test(cleanId)) {
       await execCommandAsync(
         piSpec.command,
         [...piSpec.prefixArgs, 'auth', 'logout', cleanId],
-        { timeoutMs: 4000, useShell: piSpec.command.toLowerCase().endsWith('.cmd'), agentDir }
+        { timeoutMs: 4000, useShell: false, agentDir }
       );
     }
 
@@ -596,16 +603,32 @@ export async function loginProviderOAuth(providerId?: string): Promise<void> {
   const titleLabel = safeId ? `Pi 原生账号登录 (${safeId})` : 'Pi 原生账号登录 (pi auth login)';
 
   if (process.platform === 'win32') {
-    const escapedAgentDir = agentDir.replace(/'/g, "''");
+    const escPs = (s: string) => s.replace(/'/g, "''");
+    const piSpec = resolvePiLaunchSpec();
+    const extraPathDirs = [
+      path.isAbsolute(piSpec.command) ? path.dirname(piSpec.command) : '',
+      path.isAbsolute(piSpec.binaryPath) ? path.dirname(piSpec.binaryPath) : '',
+      'D:\\aiwork\\dev-env\\npm-global',
+      'C:\\Program Files\\nodejs',
+    ].filter((p) => p && fs.existsSync(p));
+    const pathPrefix = extraPathDirs.length > 0 ? `${extraPathDirs.join(';')};` : '';
+    const invokeExpr = piSpec.foundLocalBundle
+      ? `& ${[piSpec.command, ...piSpec.prefixArgs, 'auth', 'login', ...(safeId ? [safeId] : [])]
+          .map((arg) => `'${escPs(arg)}'`)
+          .join(' ')}`
+      : `pi.cmd ${loginArgs}`;
+
     const psScript = [
-      `$env:PATH = 'D:\\aiwork\\dev-env\\npm-global;C:\\Program Files\\nodejs;' + $env:PATH`,
-      `$env:PI_CODING_AGENT_DIR = '${escapedAgentDir}'`,
+      pathPrefix ? `$env:PATH = '${escPs(pathPrefix)}' + $env:PATH` : '',
+      `$env:PI_CODING_AGENT_DIR = '${escPs(agentDir)}'`,
       `Write-Host '============================================================' -ForegroundColor DarkCyan`,
       `Write-Host ' 正在启动 Pi 官方原生登录向导: pi ${loginArgs}' -ForegroundColor Cyan`,
       `Write-Host ' 请按提示在浏览器完成授权或输入设备码；成功后回到 Pi Shell 点击「刷新状态」即可！' -ForegroundColor Yellow`,
       `Write-Host '============================================================' -ForegroundColor DarkCyan`,
-      `pi.cmd ${loginArgs}`,
-    ].join('; ');
+      invokeExpr,
+    ]
+      .filter(Boolean)
+      .join('; ');
 
     const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
     const oauthChild = spawn(
@@ -685,26 +708,54 @@ export async function saveLocalProviderEndpoint(config: {
 // 二、Pi 内核版本检查与一键无感更新引擎
 // ============================================================================
 
-/** 解析语义化版本号并判断 latest 是否比 current 更新 */
-function isSemverNewer(currentRaw: string, latestRaw: string): boolean {
-  const clean = (v: string) => v.trim().replace(/^[vV]/, '');
-  const cur = clean(currentRaw);
-  const lat = clean(latestRaw);
-  if (!cur || !lat || cur === lat) return false;
+/** 解析语义化版本号（兼容 v1.3.0 / release-v1.3.0 / 1.3.0-beta.2+build）并判断 latest 是否比 current 更新 */
+function parseSemver(raw: string): { core: [number, number, number]; pre: string[] } | null {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return null;
+  const m = /(?:^|[^0-9A-Za-z])v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/i.exec(
+    trimmed
+  );
+  if (!m) return null;
+  return {
+    core: [parseInt(m[1], 10) || 0, parseInt(m[2], 10) || 0, parseInt(m[3], 10) || 0],
+    pre: m[4] ? m[4].split('.').filter(Boolean) : [],
+  };
+}
 
-  const [curCore, curPre] = cur.split('-', 2);
-  const [latCore, latPre] = lat.split('-', 2);
-  const curParts = curCore.split('.').map((n) => parseInt(n, 10) || 0);
-  const latParts = latCore.split('.').map((n) => parseInt(n, 10) || 0);
+function isSemverNewer(currentRaw: string, latestRaw: string): boolean {
+  const cur = parseSemver(currentRaw);
+  const lat = parseSemver(latestRaw);
+  if (!cur || !lat) return false;
 
   for (let i = 0; i < 3; i++) {
-    const a = curParts[i] ?? 0;
-    const b = latParts[i] ?? 0;
-    if (b > a) return true;
-    if (b < a) return false;
+    if (lat.core[i] > cur.core[i]) return true;
+    if (lat.core[i] < cur.core[i]) return false;
   }
-  // 主版本号相同时，正式版高于预发布版（如 1.9.1 > 1.9.1-beta.1）
-  if (curPre && !latPre) return true;
+
+  // 主版本号相同时：正式版高于预发布版（如 1.3.0 > 1.3.0-beta.1）
+  if (cur.pre.length > 0 && lat.pre.length === 0) return true;
+  if (cur.pre.length === 0 && lat.pre.length > 0) return false;
+  if (cur.pre.length === 0 && lat.pre.length === 0) return false;
+
+  // 双方均为预发布版时按 SemVer 2.0 逐段对比（如 1.3.0-beta.2 > 1.3.0-beta.1）
+  const maxLen = Math.max(cur.pre.length, lat.pre.length);
+  for (let i = 0; i < maxLen; i++) {
+    const a = cur.pre[i];
+    const b = lat.pre[i];
+    if (a === undefined) return true;
+    if (b === undefined) return false;
+    if (a === b) continue;
+    const aNum = /^\d+$/.test(a);
+    const bNum = /^\d+$/.test(b);
+    if (aNum && bNum) {
+      return parseInt(b, 10) > parseInt(a, 10);
+    }
+    if (aNum !== bNum) {
+      // SemVer 2.0: 纯数字标识符优先级低于字母标识符
+      return !bNum;
+    }
+    return b > a;
+  }
   return false;
 }
 
@@ -812,7 +863,8 @@ export async function runPiUpdate(): Promise<PiUpdateRunResult> {
     updateSucceeded = npmRes.code === 0;
   }
 
-  // 重新检测升级后的实际版本号
+  // 清空旧路径缓存并重新检测升级后的实际最新入口与版本号
+  invalidatePiLaunchSpecCache();
   const afterSpec = resolvePiLaunchSpec();
   const afterDetected = detectPiVersion(afterSpec);
   const newVersion =
@@ -1129,6 +1181,31 @@ function isShellPackaged(): boolean {
   return Boolean(getElectronModule()?.app?.isPackaged);
 }
 
+/** 从项目 package.json 的 repository / homepage 提取默认官方 GitHub 仓库标识（供打包正式版开箱直检更新） */
+function readDefaultShellRepoSlug(): string {
+  try {
+    const pkgPath = path.join(resolveShellProjectRoot(), 'package.json');
+    const pkg = readJsonObjectSafe(pkgPath);
+    const repoField = pkg.repository;
+    if (typeof repoField === 'string' && repoField.trim()) {
+      const parsed = parseGitHubRepoSlug(repoField);
+      if (parsed) return parsed;
+    } else if (repoField && typeof repoField === 'object' && !Array.isArray(repoField)) {
+      const url = (repoField as { url?: unknown }).url;
+      if (typeof url === 'string' && url.trim()) {
+        const parsed = parseGitHubRepoSlug(url);
+        if (parsed) return parsed;
+      }
+    }
+    if (typeof pkg.homepage === 'string' && pkg.homepage.trim()) {
+      const parsed = parseGitHubRepoSlug(pkg.homepage);
+      if (parsed) return parsed;
+    }
+  } catch {
+    // 忽略读取异常
+  }
+  return '';
+}
 /** 读取当前 Pi Shell 客户端版本号（源自项目 package.json） */
 function readShellCurrentVersion(): string {
   try {
@@ -1229,11 +1306,21 @@ interface ShellMetaDoc {
   workspaces?: string[];
   archivedSessionIds?: string[];
   desktopNotifyEnabled?: boolean;
+  bundledFileHashes?: Record<string, string>;
 }
 
 /** 安全读取壳子元数据 */
 function readShellMeta(): ShellMetaDoc {
   const raw = readJsonObjectSafe(getShellMetaFilePath());
+  const rawHashes = raw.bundledFileHashes;
+  const bundledFileHashes: Record<string, string> = {};
+  if (rawHashes && typeof rawHashes === 'object' && !Array.isArray(rawHashes)) {
+    for (const [k, v] of Object.entries(rawHashes as Record<string, unknown>)) {
+      if (typeof v === 'string' && v.trim()) {
+        bundledFileHashes[k] = v.trim();
+      }
+    }
+  }
   return {
     repoSlug: typeof raw.repoSlug === 'string' ? raw.repoSlug : '',
     workspaces: Array.isArray(raw.workspaces)
@@ -1244,6 +1331,7 @@ function readShellMeta(): ShellMetaDoc {
       : [],
     desktopNotifyEnabled:
       typeof raw.desktopNotifyEnabled === 'boolean' ? raw.desktopNotifyEnabled : true,
+    bundledFileHashes,
   };
 }
 
@@ -1261,9 +1349,23 @@ function updateShellMeta(patch: Partial<ShellMetaDoc>): ShellMetaDoc {
       patch.desktopNotifyEnabled !== undefined
         ? patch.desktopNotifyEnabled
         : current.desktopNotifyEnabled ?? true,
+    bundledFileHashes:
+      patch.bundledFileHashes !== undefined
+        ? patch.bundledFileHashes
+        : current.bundledFileHashes || {},
   };
   writeJsonObjectAtomic(getShellMetaFilePath(), next as unknown as Record<string, unknown>);
   return next;
+}
+
+/** 读取上次释放的官方内置扩展/Skill 模板哈希映射（供升级时无损热更新官方扩展并保护用户自定义修改） */
+export function getBundledFileHashes(): Record<string, string> {
+  return readShellMeta().bundledFileHashes || {};
+}
+
+/** 更新官方内置扩展/Skill 模板哈希映射 */
+export function saveBundledFileHashes(hashes: Record<string, string>): void {
+  updateShellMeta({ bundledFileHashes: hashes });
 }
 
 /** 读取桌面任务完成提醒开关（默认开启） */
@@ -1572,7 +1674,7 @@ export async function checkShellUpdate(): Promise<ShellUpdateStatus> {
     ? { hasDotGit: false, originUrl: '', originSlug: '' }
     : await detectLocalGitOrigin(projectRoot);
 
-  const repoSlug = savedSlug || gitInfo.originSlug;
+  const repoSlug = savedSlug || gitInfo.originSlug || readDefaultShellRepoSlug();
   if (!repoSlug) {
     return {
       currentVersion,
@@ -2623,20 +2725,29 @@ function getPiSettingsJsonPath(): string {
 function readPiSettingsJson(): Record<string, unknown> {
   const filePath = getPiSettingsJsonPath();
   if (!fs.existsSync(filePath)) return {};
+  let raw = '';
   try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '').trim();
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
       ? (parsed as Record<string, unknown>)
       : {};
   } catch {
+    if (raw) {
+      try {
+        fs.copyFileSync(filePath, `${filePath}.bak`);
+      } catch {
+        // 忽略备份异常
+      }
+    }
     return {};
   }
 }
 
 function writePiSettingsJson(data: Record<string, unknown>): void {
   const filePath = getPiSettingsJsonPath();
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  writeJsonObjectAtomic(filePath, data);
 }
 
 function isValidBashPath(candidate: string): boolean {

@@ -9,7 +9,7 @@
  *   4. 右上角轻量通知气泡（notify）：info / warning / error。
  * ============================================================
  */
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -84,6 +84,14 @@ export const ExtensionUiHost: React.FC<ExtensionUiHostProps> = ({
   // submit_plan 审批补充意见
   const [planFeedback, setPlanFeedback] = useState('');
 
+  // 用 Ref 持有最新回调与审批意见，确保独立键盘监听不因父组件内联回调引用变化而误重置表单
+  const onRespondRef = useRef(onRespond);
+  onRespondRef.current = onRespond;
+  const planFeedbackRef = useRef(planFeedback);
+  planFeedbackRef.current = planFeedback;
+  const activeDialogRef = useRef(activeDialog);
+  activeDialogRef.current = activeDialog;
+
   // 解析专属富交互卡片载荷（ask_question 或 submit_plan）
   const askPayload = useMemo<{ questions: AskQuestionItem[] } | null>(() => {
     if (!activeDialog || activeDialog.method !== 'input' || activeDialog.title !== ASK_QUESTION_MARKER) {
@@ -121,13 +129,14 @@ export const ExtensionUiHost: React.FC<ExtensionUiHostProps> = ({
     return null;
   }, [activeDialog]);
 
-  // 每次弹出新弹窗时重置表单状态，并支持按 Esc 优雅取消
+  // 仅在切换至全新弹窗（activeDialog.id 变化）时初始化表单状态，绝不被后台流式/Toast 重渲染清空
   useEffect(() => {
-    if (!activeDialog) return;
-    setTextValue(activeDialog.prefill || '');
+    const dialog = activeDialogRef.current;
+    if (!dialog) return;
+    setTextValue(dialog.prefill || '');
     setPlanFeedback('');
     if (askPayload) {
-      // 若每道单选题首位带 (推荐)，默认轻选以减少点击成本（用户随时可改选）
+      // 若每道单选题首位带 (推荐)，默认轻选以减少点击成本（用户可再次点击取消或改选）
       const initSelected: Record<number, string[]> = {};
       askPayload.questions.forEach((q, idx) => {
         if (!q.multiSelect && q.options[0] && parseOptionLabel(q.options[0]).recommended) {
@@ -142,25 +151,48 @@ export const ExtensionUiHost: React.FC<ExtensionUiHostProps> = ({
       setSelectedByQ({});
       setCustomByQ({});
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeDialog?.id]);
 
+  // 独立处理按 Esc 关闭弹窗（submit_plan 保持与右上角 X / 继续调整方案一致以保留已填意见；上层有菜单/灯箱时不误杀）
+  const activeDialogId = activeDialog?.id;
+  const isPlanApprovalDialog = Boolean(planPayload);
+  useEffect(() => {
+    if (!activeDialogId) return;
     const handleEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onRespond({ id: activeDialog.id, cancelled: true });
+      if (e.key !== 'Escape') return;
+      if (
+        document.querySelector('[role="menu"]') ||
+        document.querySelector('[data-trace-lightbox="true"]')
+      ) {
+        return;
+      }
+      e.preventDefault();
+      if (isPlanApprovalDialog) {
+        onRespondRef.current({
+          id: activeDialogId,
+          value: JSON.stringify({
+            approved: false,
+            feedback: planFeedbackRef.current.trim() || undefined,
+          }),
+        });
+      } else {
+        onRespondRef.current({ id: activeDialogId, cancelled: true });
       }
     };
     window.addEventListener('keydown', handleEsc);
     return () => window.removeEventListener('keydown', handleEsc);
-  }, [activeDialog, askPayload, onRespond]);
+  }, [activeDialogId, isPlanApprovalDialog]);
 
   const toggleQuestionOption = (qIdx: number, opt: string, multiSelect?: boolean) => {
     setSelectedByQ((prev) => {
       const cur = prev[qIdx] || [];
+      const exists = cur.includes(opt);
       if (multiSelect) {
-        const exists = cur.includes(opt);
         return { ...prev, [qIdx]: exists ? cur.filter((x) => x !== opt) : [...cur, opt] };
       }
-      return { ...prev, [qIdx]: [opt] };
+      // 单选支持再次点击取消选中，方便用户取消推荐项后仅填写自定义补充输入
+      return { ...prev, [qIdx]: exists ? [] : [opt] };
     });
   };
 
@@ -521,10 +553,11 @@ export const ExtensionUiHost: React.FC<ExtensionUiHostProps> = ({
                 <div className="flex items-center justify-end gap-2 pt-1">
                   <button
                     type="button"
+                    autoFocus={isGuardConfirm}
                     onClick={() => onRespond({ id: activeDialog.id, confirmed: false })}
-                    className="px-3.5 py-2 rounded-lg border border-[#E5E5E3] text-xs text-[#57606A] hover:bg-[#F7F7F5] cursor-pointer"
+                    className="px-3.5 py-2 rounded-lg border border-[#E5E5E3] text-xs text-[#57606A] hover:bg-[#F7F7F5] cursor-pointer focus:outline-none focus:ring-2 focus:ring-zinc-400/60"
                   >
-                    {isGuardConfirm ? '拒绝拦截' : '拒绝 / 取消'}
+                    {isGuardConfirm ? '阻止执行' : '拒绝 / 取消'}
                   </button>
                   <button
                     type="button"

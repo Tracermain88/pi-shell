@@ -61,12 +61,51 @@ export interface GitFileDiffResult {
 const MAX_DIFF_BYTES = 260 * 1024;
 const MAX_DIFF_LINES = 2500;
 
-function resolveGitBinary(): string {
-  if (process.platform === 'win32') {
-    const portable = 'D:\\aiwork\\dev-env\\PortableGit\\cmd\\git.exe';
-    if (fs.existsSync(portable)) return portable;
+export function resolveWindowsGitBinary(): string {
+  if (process.platform !== 'win32') {
+    return 'git';
+  }
+  const rawPath = process.env.Path || process.env.PATH || '';
+  const localAppData = process.env.LOCALAPPDATA || '';
+  const candidates: string[] = [
+    'D:\\aiwork\\dev-env\\PortableGit\\cmd\\git.exe',
+    'D:\\aiwork\\dev-env\\PortableGit\\bin\\git.exe',
+    ...rawPath
+      .split(';')
+      .map((d) => d.trim())
+      .filter(Boolean)
+      .map((d) => path.join(d, 'git.exe')),
+    'C:\\Program Files\\Git\\cmd\\git.exe',
+    'C:\\Program Files\\Git\\bin\\git.exe',
+    'C:\\Program Files (x86)\\Git\\cmd\\git.exe',
+    localAppData ? path.join(localAppData, 'Programs', 'Git', 'cmd', 'git.exe') : '',
+  ].filter(Boolean);
+
+  if (localAppData) {
+    const wingetPkgRoot = path.join(localAppData, 'Microsoft', 'WinGet', 'Packages');
+    if (fs.existsSync(wingetPkgRoot)) {
+      try {
+        for (const entry of fs.readdirSync(wingetPkgRoot, { withFileTypes: true })) {
+          if (entry.isDirectory() && entry.name.startsWith('Git.')) {
+            candidates.push(path.join(wingetPkgRoot, entry.name, 'cmd', 'git.exe'));
+          }
+        }
+      } catch {
+        // 忽略目录枚举异常
+      }
+    }
+  }
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
   }
   return 'git';
+}
+
+function resolveGitBinary(): string {
+  return resolveWindowsGitBinary();
 }
 
 function runGit(
@@ -195,7 +234,11 @@ export async function getGitWorkspaceStatus(cwd: string): Promise<GitWorkspaceSt
     runGit(repoRoot, ['diff', '--cached', '--numstat', '-z']),
   ]);
 
-  const branch = branchRes.ok && branchRes.stdout.trim() ? branchRes.stdout.trim() : 'main';
+  let branch = branchRes.ok && branchRes.stdout.trim() ? branchRes.stdout.trim() : '';
+  if (!branch) {
+    const symRes = await runGit(repoRoot, ['symbolic-ref', '--short', 'HEAD']);
+    branch = symRes.ok && symRes.stdout.trim() ? symRes.stdout.trim() : 'main';
+  }
   if (!statusRes.ok) {
     return {
       isGitRepo: true,
@@ -234,7 +277,7 @@ export async function getGitWorkspaceStatus(cwd: string): Promise<GitWorkspaceSt
     let status: GitFileChangeKind = 'modified';
     if (x === '?' && y === '?') status = 'untracked';
     else if (x === 'R' || y === 'R') status = 'renamed';
-    else if (x === 'A' || y === 'A') status = 'added';
+    else if (x === 'A' || y === 'A' || x === 'C' || y === 'C') status = 'added';
     else if (x === 'D' || y === 'D') status = 'deleted';
     else status = 'modified';
 
@@ -353,7 +396,8 @@ function parseUnifiedDiff(rawDiff: string): {
 export async function getGitFileDiff(
   cwd: string,
   relPath: string,
-  status: GitFileChangeKind
+  status: GitFileChangeKind,
+  oldPath?: string
 ): Promise<GitFileDiffResult> {
   const rootRes = await runGit(cwd, ['rev-parse', '--show-toplevel']);
   if (!rootRes.ok || !rootRes.stdout.trim()) {
@@ -447,13 +491,24 @@ export async function getGitFileDiff(
     }
   }
 
-  // 已跟踪文件：优先对比 HEAD（包含暂存区+工作区合并后的最终真实改动），空仓库无 HEAD 时回退 diff --cached
-  let diffRes = await runGit(repoRoot, ['diff', 'HEAD', '--unified=3', '--', cleanRel]);
+  // 已跟踪文件：重命名时同时传入原路径与新路径并开启 -M，确保精确展示重命名行级差异而非误判为全文件新增
+  const cleanOld =
+    status === 'renamed' && typeof oldPath === 'string' && oldPath.trim()
+      ? oldPath.trim().replace(/\\/g, '/')
+      : '';
+  const useRenamePair =
+    Boolean(cleanOld) &&
+    cleanOld !== cleanRel &&
+    isInsideRepo(repoRoot, path.resolve(repoRoot, cleanOld));
+  const pathArgs = useRenamePair ? [cleanOld, cleanRel] : [cleanRel];
+  const renameFlags = useRenamePair ? ['-M'] : [];
+
+  let diffRes = await runGit(repoRoot, ['diff', 'HEAD', ...renameFlags, '--unified=3', '--', ...pathArgs]);
   if (!diffRes.ok) {
-    diffRes = await runGit(repoRoot, ['diff', '--cached', '--unified=3', '--', cleanRel]);
+    diffRes = await runGit(repoRoot, ['diff', '--cached', ...renameFlags, '--unified=3', '--', ...pathArgs]);
   }
   if (!diffRes.ok && !diffRes.stdout) {
-    diffRes = await runGit(repoRoot, ['diff', '--unified=3', '--', cleanRel]);
+    diffRes = await runGit(repoRoot, ['diff', ...renameFlags, '--unified=3', '--', ...pathArgs]);
   }
 
   if (!diffRes.ok && !diffRes.stdout) {

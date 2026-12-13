@@ -258,10 +258,12 @@ export class BuiltinBrowserBridge {
     try {
       // 1. 打开网页或本地 HTML 文件到客户端右侧内置浏览器
       if (endpoint === '/navigate') {
+        const effectiveCwd =
+          typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : this.getCwd();
         const targetUrl = normalizeTargetUrl(
           typeof body.url === 'string' ? body.url : undefined,
           typeof body.filePath === 'string' ? body.filePath : undefined,
-          this.getCwd()
+          effectiveCwd
         );
         if (!targetUrl) {
           sendJson(400, { ok: false, error: '请提供有效的 url 或 filePath 参数' });
@@ -286,12 +288,11 @@ export class BuiltinBrowserBridge {
         }>((resolve) => {
           const timer = setTimeout(() => {
             this.pendingNavs.delete(reqId);
-            const wc = this.getActiveWebContents();
             resolve({
-              ok: Boolean(wc),
-              url: wc?.getURL() || targetUrl,
-              title: wc?.getTitle() || '',
-              error: wc ? undefined : '内置浏览器面板未能完成页面挂载，请检查窗口状态后重试',
+              ok: false,
+              url: targetUrl,
+              title: '',
+              error: '页面加载超时（12s）',
             });
           }, 12000);
 

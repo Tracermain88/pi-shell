@@ -3,12 +3,12 @@
  * 【模块说明】Pi 原生联网搜索与纯净网页抓取扩展（extensions/web-tools.ts）
  * 【对标能力】Antigravity `search_web` / Claude Code `WebSearch` & `WebFetch`
  * 【核心机制】
- *   1. `web_fetch`：完全免配置、0 元免费！本地抓取 http(s) 网页并剥离 script/style/广告/导航，
- *      转为清爽 Markdown 正文返回给模型（默认上限 14,000 字，绝不塞爆上下文）；
+ *   1. `web_fetch`：完全免配置、0 元免费！本地抓取公开 http(s) 网页并剥离 script/style/广告/导航，
+ *      转为清爽 Markdown 正文（完整保护代码块泛型/JSX 与 GFM 表格，上限 14,000 字，流式限 2MB 防爆内存）；
  *   2. `web_search`：双档智能路由——
  *      - 已配置专业 AI 搜索 Key（博查 Bocha / Tavily / Brave Search，存于 `<agent-dir>/pi-shell-web-search.json` 或环境变量）
  *        时，直连对应官方 API 获取高质摘要与结果；
- *      - 未配置 Key 时自动走免配开放搜索源（Bing RSS / DuckDuckGo Lite），开箱即用；
+ *      - 未配置 Key 或显式选为免费模式时自动走免配开放搜索源（Bing RSS / DuckDuckGo Lite），开箱即用；
  *      - 绝不绕过验证码或反爬，受限时诚实提示可在设置中填入免费博查/Tavily Key。
  * ============================================================
  */
@@ -18,15 +18,27 @@ import path from "path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
+type PaidSearchProvider = "bocha" | "tavily" | "brave";
+type SearchProvider = "free" | PaidSearchProvider;
+
 interface WebSearchConfig {
-  provider?: "free" | "bocha" | "tavily" | "brave";
+  provider?: SearchProvider;
   apiKey?: string;
+  apiKeys?: Partial<Record<PaidSearchProvider, string>>;
 }
 
 interface SearchResultItem {
   title: string;
   url: string;
   snippet: string;
+}
+
+const MAX_FETCH_BYTES = 2 * 1024 * 1024; // 单次网页流式读取硬上限 2MB，杜绝大文件撑爆内存
+
+/** 叠加工具取消信号与固定超时（解决 Pi 恒传非空 AbortSignal 导致 `signal ?? timeout` 超时失效的缺陷） */
+export function combineTimeoutSignal(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeoutSig = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeoutSig]) : timeoutSig;
 }
 
 function resolveAgentDir(): string {
@@ -38,18 +50,26 @@ function resolveAgentDir(): string {
   return path.join(os.homedir(), ".pi", "agent");
 }
 
-function loadWebSearchConfig(): { provider: "free" | "bocha" | "tavily" | "brave"; apiKey: string } {
+export function loadWebSearchConfig(): { provider: SearchProvider; apiKey: string } {
   const cfgPath = path.join(resolveAgentDir(), "pi-shell-web-search.json");
   if (fs.existsSync(cfgPath)) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8")) as WebSearchConfig;
-      const provider = parsed.provider || "free";
-      const key = String(parsed.apiKey || "").trim();
-      if (provider !== "free" && key) {
-        return { provider, apiKey: key };
+      const raw = fs.readFileSync(cfgPath, "utf8").replace(/^\uFEFF/, "").trim();
+      const parsed = JSON.parse(raw) as WebSearchConfig;
+      // 若用户在设置中心显式选择「免费免配置」，严格尊重用户选择，不再穿透环境变量
+      if (parsed.provider === "free") {
+        return { provider: "free", apiKey: "" };
+      }
+      if (parsed.provider === "bocha" || parsed.provider === "tavily" || parsed.provider === "brave") {
+        const bucketKey = String(parsed.apiKeys?.[parsed.provider] ?? "").trim();
+        const legacyKey = String(parsed.apiKey ?? "").trim();
+        const key = bucketKey || legacyKey;
+        if (key) {
+          return { provider: parsed.provider, apiKey: key };
+        }
       }
     } catch {
-      // 忽略损坏配置，降级免配源
+      // 忽略损坏配置，降级后续环境变量或免配源
     }
   }
 
@@ -65,16 +85,23 @@ function loadWebSearchConfig(): { provider: "free" | "bocha" | "tavily" | "brave
   return { provider: "free", apiKey: "" };
 }
 
-function decodeHtmlEntities(input: string): string {
+function safeCodePointToChar(cp: number): string {
+  if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+    return "\uFFFD";
+  }
+  return String.fromCodePoint(cp);
+}
+
+export function decodeHtmlEntities(input: string): string {
   return input
     .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
     .replace(/&lt;/gi, "<")
     .replace(/&gt;/gi, ">")
     .replace(/&quot;/gi, '"')
     .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&#(\d+);/g, (_m, dec) => String.fromCodePoint(parseInt(dec, 10) || 32))
-    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => String.fromCodePoint(parseInt(hex, 16) || 32));
+    .replace(/&#(\d+);/g, (_m, dec) => safeCodePointToChar(parseInt(dec, 10)))
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => safeCodePointToChar(parseInt(hex, 16)))
+    .replace(/&amp;/gi, "&");
 }
 
 function stripTags(html: string): string {
@@ -83,53 +110,240 @@ function stripTags(html: string): string {
     .trim();
 }
 
-/** 零依赖轻量 HTML → 纯净 Markdown 清洗器 */
-function htmlToCleanMarkdown(rawHtml: string): { title: string; markdown: string } {
+function resolveSafeHttpHref(rawHref: string, baseUrl?: string): string | null {
+  const decoded = decodeHtmlEntities(rawHref).trim();
+  if (!decoded || /^(?:javascript|data|vbscript|file):/i.test(decoded)) {
+    return null;
+  }
+  try {
+    const resolved = baseUrl ? new URL(decoded, baseUrl) : new URL(decoded);
+    if (resolved.protocol === "http:" || resolved.protocol === "https:") {
+      return resolved.href;
+    }
+  } catch {
+    // 非法相对路径或无 baseUrl 时回退纯文本
+  }
+  return null;
+}
+
+/** 将 HTML <table> 转换为合法的 GFM Markdown 表格（保留行内代码占位符） */
+function htmlTableToMarkdown(tableInnerHtml: string): string {
+  const rowRe = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
+  const rows: string[][] = [];
+  let rowMatch: RegExpExecArray | null;
+  while ((rowMatch = rowRe.exec(tableInnerHtml)) !== null) {
+    const cellRe = /<(?:th|td)\b[^>]*>([\s\S]*?)<\/(?:th|td)>/gi;
+    const cells: string[] = [];
+    let cellMatch: RegExpExecArray | null;
+    while ((cellMatch = cellRe.exec(rowMatch[1])) !== null) {
+      const cellText = stripTags(cellMatch[1]).replace(/\|/g, "\\|");
+      cells.push(cellText);
+    }
+    if (cells.length > 0) {
+      rows.push(cells);
+    }
+  }
+  if (rows.length === 0) return "";
+  const colCount = rows.reduce((max, r) => Math.max(max, r.length), 0);
+  if (colCount === 0) return "";
+
+  const formatRow = (r: string[]) => {
+    const padded = Array.from({ length: colCount }, (_, idx) => r[idx] ?? "");
+    return `| ${padded.join(" | ")} |`;
+  };
+  const headerLine = formatRow(rows[0]);
+  const sepLine = `| ${Array.from({ length: colCount }, () => "---").join(" | ")} |`;
+  const bodyLines = rows.slice(1).map(formatRow);
+  return `\n\n${[headerLine, sepLine, ...bodyLines].join("\n")}\n\n`;
+}
+
+/** 零依赖轻量 HTML → 纯净 Markdown 清洗器（占位符隔离保护代码块泛型/JSX 标签不被二次剥离） */
+export function htmlToCleanMarkdown(rawHtml: string, baseUrl?: string): { title: string; markdown: string } {
   const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(rawHtml);
   const title = titleMatch ? stripTags(titleMatch[1]) : "";
 
-  // 优先聚焦 <main> 或 <article> 正文区域，避开侧栏与页眉噪音
+  // 1. 优先提取唯一 <main> 正文；若无 <main> 且仅有单个 <article> 再聚焦 <article>，杜绝多 <article> 列表被首篇截断
   let body = rawHtml;
-  const mainMatch = /<(?:main|article)\b[^>]*>([\s\S]*?)<\/(?:main|article)>/i.exec(rawHtml);
+  const mainMatch = /<main\b[^>]*>([\s\S]*?)<\/main>/i.exec(rawHtml);
   if (mainMatch && mainMatch[1].length > 300) {
     body = mainMatch[1];
   } else {
-    const bodyMatch = /<body\b[^>]*>([\s\S]*?)<\/body>/i.exec(rawHtml);
-    if (bodyMatch) body = bodyMatch[1];
+    const articleOpenCount = (rawHtml.match(/<article\b/gi) || []).length;
+    const articleMatch =
+      articleOpenCount === 1 ? /<article\b[^>]*>([\s\S]*?)<\/article>/i.exec(rawHtml) : null;
+    if (articleMatch && articleMatch[1].length > 300) {
+      body = articleMatch[1];
+    } else {
+      const bodyMatch = /<body\b[^>]*>([\s\S]*?)<\/body>/i.exec(rawHtml);
+      if (bodyMatch) body = bodyMatch[1];
+    }
   }
 
-  // 彻底剔除非正文标签与注释
+  // 2. 先剔除注释与非正文脚本/样式/导航标签
   body = body
     .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/<(script|style|noscript|svg|canvas|iframe|nav|footer|aside|form|button)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
+    .replace(/<(script|style|noscript|svg|canvas|iframe|nav|footer|aside|form|button)\b[^>]*>[\s\S]*?<\/\1>/gi, "");
+
+  // 3. 将 <pre> 与 <code> 提前抽离为无尖括号占位符，彻底防止代码内的 <T> / <Component /> 被后续 stripTag 误删
+  const codePlaceholders: string[] = [];
+  const stashCode = (rendered: string): string => {
+    const idx = codePlaceholders.length;
+    codePlaceholders.push(rendered);
+    return `\u0000PICODE_${idx}_\u0000`;
+  };
+
+  body = body
+    .replace(/<pre\b[^>]*>([\s\S]*?)<\/pre>/gi, (_m, inner: string) => {
+      const withBreaks = inner.replace(/<br\s*\/?>/gi, "\n");
+      const clean = decodeHtmlEntities(withBreaks.replace(/<[^>]+>/g, "")).replace(/\r\n/g, "\n").trim();
+      const fence = clean.includes("```") ? "````" : "```";
+      return `\n\n${stashCode(`${fence}\n${clean}\n${fence}`)}\n\n`;
+    })
+    .replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (_m, inner: string) => {
+      const clean = decodeHtmlEntities(inner.replace(/<[^>]+>/g, ""))
+        .replace(/\s+/g, " ")
+        .trim();
+      if (!clean) return "";
+      const tick = clean.includes("`") ? "``" : "`";
+      const pad = clean.startsWith("`") || clean.endsWith("`") ? " " : "";
+      return stashCode(`${tick}${pad}${clean}${pad}${tick}`);
+    });
+
+  // 4. 结构化转换表格、标题、链接、列表与段落
+  body = body
+    .replace(/<table\b[^>]*>([\s\S]*?)<\/table>/gi, (_m, tableInner: string) => htmlTableToMarkdown(tableInner))
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<hr\s*\/?>/gi, "\n---\n")
     .replace(/<h([1-6])\b[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, lvl, inner) => {
       const hashes = "#".repeat(Math.min(6, Math.max(1, Number(lvl) || 2)));
       return `\n\n${hashes} ${stripTags(inner)}\n\n`;
     })
-    .replace(/<pre\b[^>]*>([\s\S]*?)<\/pre>/gi, (_m, inner) => {
-      const clean = decodeHtmlEntities(inner.replace(/<[^>]+>/g, "")).trim();
-      return `\n\n\`\`\`\n${clean}\n\`\`\`\n\n`;
-    })
-    .replace(/<code\b[^>]*>([\s\S]*?)<\/code>/gi, (_m, inner) => `\`${stripTags(inner)}\``)
     .replace(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi, (_m, href, inner) => {
       const label = stripTags(inner);
       if (!label) return "";
-      if (/^https?:\/\//i.test(href)) return `[${label}](${href})`;
-      return label;
+      const resolvedHref = resolveSafeHttpHref(href, baseUrl);
+      return resolvedHref ? `[${label}](${resolvedHref})` : label;
     })
     .replace(/<li\b[^>]*>([\s\S]*?)<\/li>/gi, (_m, inner) => `\n- ${stripTags(inner)}`)
-    .replace(/<\/(?:p|div|section|tr|blockquote)>/gi, "\n\n")
-    .replace(/<(?:td|th)\b[^>]*>([\s\S]*?)<\/(?:td|th)>/gi, (_m, inner) => `${stripTags(inner)} | `)
+    .replace(/<\/(?:p|div|section|blockquote)>/gi, "\n\n")
     .replace(/<[^>]+>/g, "");
 
-  const cleaned = decodeHtmlEntities(body)
+  // 5. 解码普通文本实体后，无损回填 <pre> 与 <code> 代码块内容
+  let cleaned = decodeHtmlEntities(body);
+  cleaned = cleaned.replace(/\u0000PICODE_(\d+)_\u0000/g, (_m, idxStr) => {
+    const idx = Number(idxStr);
+    return codePlaceholders[idx] ?? "";
+  });
+
+  cleaned = cleaned
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
 
   return { title, markdown: cleaned };
+}
+
+/** 拦截本机回环与链路本地元数据地址，防止 web_fetch 触碰本地回环控制桥 */
+export function isBlockedLoopbackOrMetadataUrl(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return true;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return true;
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "0.0.0.0" ||
+    host === "::1" ||
+    host === "::" ||
+    host === "0:0:0:0:0:0:0:1" ||
+    host === "0:0:0:0:0:0:0:0" ||
+    host.startsWith("127.") ||
+    host.startsWith("::ffff:127.") ||
+    host.startsWith("::ffff:7f") ||
+    host === "169.254.169.254" ||
+    host.startsWith("fe80:")
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isReadableTextContentType(contentType: string): boolean {
+  const mime = contentType.split(";")[0].trim().toLowerCase();
+  if (!mime) return true;
+  if (mime.startsWith("text/")) return true;
+  if (
+    mime === "application/xhtml+xml" ||
+    mime === "application/json" ||
+    mime.endsWith("+json") ||
+    mime === "application/xml" ||
+    mime.endsWith("+xml") ||
+    mime === "application/javascript" ||
+    mime === "application/x-javascript" ||
+    mime === "application/typescript" ||
+    mime === "application/x-yaml" ||
+    mime === "application/yaml" ||
+    mime === "application/toml"
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/** 流式受限读取响应文本（超过 maxBytes 立即停止拉流，杜绝大文件撑爆进程内存） */
+async function readResponseTextBounded(
+  resp: Response,
+  maxBytes: number
+): Promise<{ text: string; byteTruncated: boolean }> {
+  if (!resp.body) {
+    const fallback = await resp.text();
+    return { text: fallback, byteTruncated: false };
+  }
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  let byteTruncated = false;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      if (totalBytes + value.byteLength > maxBytes) {
+        const remain = maxBytes - totalBytes;
+        if (remain > 0) {
+          chunks.push(value.subarray(0, remain));
+          totalBytes += remain;
+        }
+        byteTruncated = true;
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(value);
+      totalBytes += value.byteLength;
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // 忽略
+    }
+  }
+
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.byteLength;
+  }
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  return { text: decoder.decode(merged), byteTruncated };
 }
 
 async function searchWithBocha(query: string, count: number, apiKey: string, signal?: AbortSignal) {
@@ -140,7 +354,7 @@ async function searchWithBocha(query: string, count: number, apiKey: string, sig
       Authorization: `Bearer ${apiKey}`,
     },
     body: JSON.stringify({ query, count, summary: true }),
-    signal: signal ?? AbortSignal.timeout(15000),
+    signal: combineTimeoutSignal(signal, 15000),
   });
   if (!resp.ok) {
     throw new Error(`博查搜索 API 返回 HTTP ${resp.status}`);
@@ -172,7 +386,7 @@ async function searchWithTavily(query: string, count: number, apiKey: string, si
       include_answer: true,
       search_depth: "basic",
     }),
-    signal: signal ?? AbortSignal.timeout(15000),
+    signal: combineTimeoutSignal(signal, 15000),
   });
   if (!resp.ok) {
     throw new Error(`Tavily API 返回 HTTP ${resp.status}`);
@@ -196,7 +410,7 @@ async function searchWithBrave(query: string, count: number, apiKey: string, sig
       Accept: "application/json",
       "X-Subscription-Token": apiKey,
     },
-    signal: signal ?? AbortSignal.timeout(15000),
+    signal: combineTimeoutSignal(signal, 15000),
   });
   if (!resp.ok) {
     throw new Error(`Brave Search API 返回 HTTP ${resp.status}`);
@@ -222,7 +436,7 @@ async function searchWithFreeOpenSource(query: string, count: number, signal?: A
     const bingUrl = `https://www.bing.com/search?format=rss&q=${encodeURIComponent(query)}`;
     const resp = await fetch(bingUrl, {
       headers: { "User-Agent": ua, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8" },
-      signal: signal ?? AbortSignal.timeout(12000),
+      signal: combineTimeoutSignal(signal, 12000),
     });
     if (resp.ok) {
       const xml = await resp.text();
@@ -242,18 +456,18 @@ async function searchWithFreeOpenSource(query: string, count: number, signal?: A
       }
     }
   } catch {
-    // 尝试下一个免配开放源
+    if (signal?.aborted) throw new Error("搜索已中止");
   }
 
-  // 2. 若 Bing RSS 无结果，回退 DuckDuckGo HTML 轻页（仅静态解析，不绕验证）
-  if (results.length === 0) {
+  // 2. 若 Bing RSS 无结果，回退 DuckDuckGo HTML 轻页（仅静态解析，200 状态码才取结果，严格不绕验证）
+  if (results.length === 0 && !signal?.aborted) {
     try {
       const ddgUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
       const resp = await fetch(ddgUrl, {
         headers: { "User-Agent": ua },
-        signal: signal ?? AbortSignal.timeout(12000),
+        signal: combineTimeoutSignal(signal, 10000),
       });
-      if (resp.ok) {
+      if (resp.status === 200) {
         const html = await resp.text();
         const linkRe = /<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
         const snippetRe = /<a[^>]*class="result__snippet"[^>]*>([\s\S]*?)<\/a>/gi;
@@ -263,7 +477,13 @@ async function searchWithFreeOpenSource(query: string, count: number, signal?: A
         while ((m = linkRe.exec(html)) !== null && links.length < count) {
           let href = decodeHtmlEntities(m[1]);
           const uddg = /[?&]uddg=([^&]+)/.exec(href);
-          if (uddg) href = decodeURIComponent(uddg[1]);
+          if (uddg) {
+            try {
+              href = decodeURIComponent(uddg[1]);
+            } catch {
+              // 保留原值
+            }
+          }
           if (/^https?:\/\//i.test(href)) {
             links.push({ url: href, title: stripTags(m[2]) });
           }
@@ -367,13 +587,13 @@ export default function (pi: ExtensionAPI) {
     name: "web_fetch",
     label: "Web Fetch",
     description:
-      "抓取指定 http(s) 网页或接口内容，自动剥离 HTML 脚本/广告/导航噪音，转换为清爽 Markdown 正文返回，保护上下文不被撑爆。",
+      "抓取指定公开 http(s) 网页或接口内容，自动剥离 HTML 脚本/广告/导航噪音，转换为清爽 Markdown 正文返回，保护上下文不被撑爆。",
     promptSnippet: "Fetch a URL and extract clean readable Markdown content without HTML noise",
     promptGuidelines: [
-      "Use web_fetch to read documentation pages, articles, or JSON endpoints cleanly instead of dumping raw HTML with curl.",
+      "Use web_fetch to read public documentation pages, articles, or JSON endpoints cleanly instead of dumping raw HTML with curl.",
     ],
     parameters: Type.Object({
-      url: Type.String({ description: "目标网页完整地址（必须以 http:// 或 https:// 开头）" }),
+      url: Type.String({ description: "目标网页完整地址（必须以 http:// 或 https:// 开头，仅限公开网页地址）" }),
       maxChars: Type.Optional(
         Type.Number({
           description: "最大返回字符数（默认 14000，上限 32000）",
@@ -391,6 +611,17 @@ export default function (pi: ExtensionAPI) {
           details: { url: targetUrl, ok: false },
         };
       }
+      if (isBlockedLoopbackOrMetadataUrl(targetUrl)) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "出于安全限制，web_fetch 不支持访问 localhost / 127.0.0.1 等本机回环地址。如需在桌面端查看本地前端开发服务（如 127.0.0.1:5173），请使用 builtin_browser_open。",
+            },
+          ],
+          details: { url: targetUrl, ok: false, blocked: true },
+        };
+      }
       const maxChars = Math.min(32000, Math.max(1000, Math.round(Number(params.maxChars) || 14000)));
 
       try {
@@ -402,10 +633,20 @@ export default function (pi: ExtensionAPI) {
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
           },
           redirect: "follow",
-          signal: signal ?? AbortSignal.timeout(15000),
+          signal: combineTimeoutSignal(signal, 15000),
         });
 
+        // 防止公网链接 302 重定向到本机回环地址（SSRF 防护）
+        if (resp.url && isBlockedLoopbackOrMetadataUrl(resp.url)) {
+          await resp.body?.cancel().catch(() => {});
+          return {
+            content: [{ type: "text", text: `抓取被拦截：目标地址重定向到了受限的本地回环地址（${resp.url}）。` }],
+            details: { url: resp.url, ok: false, blocked: true },
+          };
+        }
+
         if (!resp.ok) {
+          await resp.body?.cancel().catch(() => {});
           return {
             content: [{ type: "text", text: `抓取失败：${targetUrl} 返回 HTTP ${resp.status} ${resp.statusText}` }],
             details: { url: targetUrl, status: resp.status, ok: false },
@@ -413,12 +654,26 @@ export default function (pi: ExtensionAPI) {
         }
 
         const contentType = (resp.headers.get("content-type") || "").toLowerCase();
-        const rawText = await resp.text();
+        if (!isReadableTextContentType(contentType)) {
+          await resp.body?.cancel().catch(() => {});
+          return {
+            content: [
+              {
+                type: "text",
+                text: `抓取已跳过：${targetUrl} 返回的是非文本/二进制内容（Content-Type: ${contentType || "unknown"}），web_fetch 仅支持 HTML/JSON/纯文本页面。`,
+              },
+            ],
+            details: { url: resp.url || targetUrl, contentType, ok: false },
+          };
+        }
+
+        const { text: rawText, byteTruncated } = await readResponseTextBounded(resp, MAX_FETCH_BYTES);
+        const finalUrl = resp.url || targetUrl;
         let title = "";
         let output = rawText;
 
         if (contentType.includes("html") || /^\s*<!doctype html|^\s*<html/i.test(rawText)) {
-          const parsed = htmlToCleanMarkdown(rawText);
+          const parsed = htmlToCleanMarkdown(rawText, finalUrl);
           title = parsed.title;
           output = parsed.markdown;
         } else if (contentType.includes("json")) {
@@ -429,13 +684,16 @@ export default function (pi: ExtensionAPI) {
           }
         }
 
-        const truncated = output.length > maxChars;
-        const bodySlice = truncated
-          ? `${output.slice(0, maxChars)}\n\n...[正文过长，已安全截断于 ${maxChars} 字符]`
-          : output;
+        const truncated = output.length > maxChars || byteTruncated;
+        const bodySlice =
+          output.length > maxChars
+            ? `${output.slice(0, maxChars)}\n\n...[正文过长，已安全截断于 ${maxChars} 字符]`
+            : byteTruncated
+              ? `${output}\n\n...[原始响应超过 2MB，已流式安全截断]`
+              : output;
 
         const header = [
-          `URL: ${resp.url || targetUrl}`,
+          `URL: ${finalUrl}`,
           title ? `标题: ${title}` : "",
           `长度: ${output.length} 字符${truncated ? "（已截断）" : ""}`,
         ]
@@ -443,8 +701,13 @@ export default function (pi: ExtensionAPI) {
           .join("\n");
 
         return {
-          content: [{ type: "text", text: `${header}\n\n${bodySlice || "（页面正文为空，若为纯客户端 SPA 渲染页可改用 builtin_browser_open 查看）"}` }],
-          details: { url: resp.url || targetUrl, title, ok: true, truncated, charCount: output.length },
+          content: [
+            {
+              type: "text",
+              text: `${header}\n\n${bodySlice || "（页面正文为空，若为纯客户端 SPA 渲染页可改用 builtin_browser_open 查看）"}`,
+            },
+          ],
+          details: { url: finalUrl, title, ok: true, truncated, charCount: output.length },
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);

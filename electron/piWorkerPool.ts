@@ -36,6 +36,11 @@ export interface ActivateSessionOptions {
   isNew?: boolean;
 }
 
+interface WorkerWidgetSnapshot {
+  lines?: string[];
+  placement?: 'aboveEditor' | 'belowEditor';
+}
+
 interface WorkerSlot {
   slotId: string;
   bridge: PiRpcBridge;
@@ -50,6 +55,8 @@ interface WorkerSlot {
   lastActiveAt: number;
   idleGcTimer: NodeJS.Timeout | null;
   pendingDialogs: Map<string, Record<string, unknown>>;
+  statuses: Map<string, string>;
+  widgets: Map<string, WorkerWidgetSnapshot>;
 }
 
 const MAX_CONCURRENT_WORKERS = 5;
@@ -262,7 +269,26 @@ export class PiWorkerPool extends EventEmitter {
       promotedSlot.lastActiveAt = Date.now();
       const rt = promotedSlot.bridge.getRuntimeInfo();
       this.emit('runtime', rt);
-      // 若该后台会话在后台挂起了待确认弹窗，提拔回前台后立即重放给 UI 让用户确认
+      // 提拔回前台后重放后台驻留期间的扩展状态栏（如 pi-shell-mode）、挂件与待确认弹窗，确保前后端状态 100% 同步
+      for (const [statusKey, statusText] of promotedSlot.statuses.entries()) {
+        this.emit('event', {
+          type: 'extension_ui_request',
+          id: `replay-status-${promotedSlot.slotId}-${statusKey}`,
+          method: 'setStatus',
+          statusKey,
+          statusText,
+        });
+      }
+      for (const [widgetKey, w] of promotedSlot.widgets.entries()) {
+        this.emit('event', {
+          type: 'extension_ui_request',
+          id: `replay-widget-${promotedSlot.slotId}-${widgetKey}`,
+          method: 'setWidget',
+          widgetKey,
+          widgetLines: w.lines,
+          widgetPlacement: w.placement,
+        });
+      }
       for (const dlg of promotedSlot.pendingDialogs.values()) {
         this.emit('event', dlg);
       }
@@ -287,14 +313,31 @@ export class PiWorkerPool extends EventEmitter {
       prevActive.bridge.getRuntimeInfo().connected &&
       normPathKey(prevActive.cwd) === normPathKey(targetCwd)
     ) {
+      const prevStatuses = new Map(prevActive.statuses);
+      const prevWidgets = new Map(prevActive.widgets);
+      const prevDialogs = new Map(prevActive.pendingDialogs);
       try {
+        // 先清空旧会话缓存，以便捕获 switch_session / new_session 期间 session_start 钩子发出的最新 setStatus
+        prevActive.pendingDialogs.clear();
+        prevActive.statuses.clear();
+        prevActive.widgets.clear();
+
+        let switchRes: { cancelled?: boolean } | undefined;
         if (opts.isNew) {
-          await prevActive.bridge.sendCommand({ type: 'new_session' });
+          switchRes = await prevActive.bridge.sendCommand<{ cancelled?: boolean }>({
+            type: 'new_session',
+          });
         } else if (opts.sessionPath && fs.existsSync(opts.sessionPath)) {
-          await prevActive.bridge.sendCommand({
+          switchRes = await prevActive.bridge.sendCommand<{ cancelled?: boolean }>({
             type: 'switch_session',
             sessionPath: opts.sessionPath,
           });
+        }
+        if (switchRes?.cancelled) {
+          prevActive.statuses = prevStatuses;
+          prevActive.widgets = prevWidgets;
+          prevActive.pendingDialogs = prevDialogs;
+          return prevActive.bridge.getRuntimeInfo();
         }
         prevActive.sessionId = targetSessionId;
         prevActive.sessionFile = opts.isNew ? undefined : opts.sessionPath;
@@ -342,13 +385,17 @@ export class PiWorkerPool extends EventEmitter {
       this.emitPoolStatus();
     } else if (cmdType === 'prompt') {
       slot.isStreaming = true;
-      slot.runStartedAt = Date.now();
+      if (!prevStreaming) {
+        slot.runStartedAt = Date.now();
+      }
       slot.lastActiveAt = Date.now();
       if (typeof command.message === 'string' && (!slot.title || slot.title === '新对话')) {
         const clean = command.message
           .replace(/^Attached files in workspace \(read as needed\):[\s\S]*?\n\n/, '')
           .trim();
-        if (clean) slot.title = clean.slice(0, 36);
+        if (clean && !clean.startsWith('/')) {
+          slot.title = clean.slice(0, 36);
+        }
       }
       this.emitPoolStatus();
     }
@@ -462,9 +509,11 @@ export class PiWorkerPool extends EventEmitter {
       );
 
     const toStop: WorkerSlot[] = [];
+    let clearedActive = false;
     if (this.activeSlot && matches(this.activeSlot)) {
       toStop.push(this.activeSlot);
       this.activeSlot = null;
+      clearedActive = true;
     }
     for (const [key, slot] of this.backgroundSlots.entries()) {
       if (matches(slot)) {
@@ -476,6 +525,9 @@ export class PiWorkerPool extends EventEmitter {
       this.cancelIdleGc(s);
     }
     await Promise.all(toStop.map((s) => s.bridge.stop().catch(() => {})));
+    if (clearedActive) {
+      this.emit('runtime', this.getRuntimeInfo());
+    }
     if (toStop.length > 0) {
       this.emitPoolStatus();
     }
@@ -491,9 +543,11 @@ export class PiWorkerPool extends EventEmitter {
     };
 
     const toStop: WorkerSlot[] = [];
+    let clearedActive = false;
     if (this.activeSlot && isInside(this.activeSlot.cwd)) {
       toStop.push(this.activeSlot);
       this.activeSlot = null;
+      clearedActive = true;
     }
     for (const [key, slot] of this.backgroundSlots.entries()) {
       if (isInside(slot.cwd)) {
@@ -505,6 +559,9 @@ export class PiWorkerPool extends EventEmitter {
       this.cancelIdleGc(s);
     }
     await Promise.all(toStop.map((s) => s.bridge.stop().catch(() => {})));
+    if (clearedActive) {
+      this.emit('runtime', this.getRuntimeInfo());
+    }
     if (toStop.length > 0) {
       this.emitPoolStatus();
     }
@@ -553,6 +610,8 @@ export class PiWorkerPool extends EventEmitter {
       lastActiveAt: Date.now(),
       idleGcTimer: null,
       pendingDialogs: new Map<string, Record<string, unknown>>(),
+      statuses: new Map<string, string>(),
+      widgets: new Map<string, WorkerWidgetSnapshot>(),
     };
 
     bridge.on('event', (record: Record<string, unknown>) => {
@@ -639,7 +698,7 @@ export class PiWorkerPool extends EventEmitter {
     if (total < MAX_CONCURRENT_WORKERS) return;
 
     const idleCandidates = Array.from(this.backgroundSlots.entries())
-      .filter(([, s]) => !s.isStreaming && !s.isRunningBash)
+      .filter(([, s]) => !s.isStreaming && !s.isRunningBash && !s.needsAttention)
       .sort((a, b) => a[1].lastActiveAt - b[1].lastActiveAt);
 
     for (const [key, slot] of idleCandidates) {
@@ -667,42 +726,68 @@ export class PiWorkerPool extends EventEmitter {
       slot.isStreaming = false;
       slot.runStartedAt = null;
 
-      if (!isForeground) {
-        // 后台任务完成：标亮未读绿点、发系统通知并预约空闲回收
-        const badgeKey = slot.sessionId || normPathKey(slot.sessionFile) || slot.slotId;
-        this.unreadCompleted.set(badgeKey, {
-          sessionId: slot.sessionId,
-          sessionFile: slot.sessionFile,
-          cwd: slot.cwd,
-          title: slot.title || '后台会话',
-          status: 'completed',
-          updatedAt: Date.now(),
-        });
-        this.scheduleIdleGc(slot);
-        this.maybeShowDesktopNotification({
-          title: 'Pi Shell · 后台任务已完成',
-          body: `「${slot.title || '后台会话'}」已完成响应，点击立即查看`,
-          slot,
-        });
-      } else {
-        // 前台长任务（>3s）完成且窗口不在焦点时，也礼貌提醒用户回来查看
-        const win = this.getWindow();
-        const isWinFocused = Boolean(win && !win.isDestroyed() && win.isFocused());
-        if (!isWinFocused && elapsedMs >= 3000) {
+      const finalizeSettled = () => {
+        const stillForeground = this.activeSlot === slot;
+        if (!stillForeground) {
+          // 后台任务完成：标亮未读绿点、发系统通知并预约空闲回收
+          const badgeKey = slot.sessionId || normPathKey(slot.sessionFile) || slot.slotId;
+          this.unreadCompleted.set(badgeKey, {
+            sessionId: slot.sessionId,
+            sessionFile: slot.sessionFile,
+            cwd: slot.cwd,
+            title: slot.title || '后台会话',
+            status: 'completed',
+            updatedAt: Date.now(),
+          });
+          this.scheduleIdleGc(slot);
           this.maybeShowDesktopNotification({
-            title: 'Pi Shell · 任务已完成',
-            body: `「${slot.title || '当前会话'}」已完成响应`,
+            title: 'Pi Shell · 后台任务已完成',
+            body: `「${slot.title || '后台会话'}」已完成响应，点击立即查看`,
             slot,
           });
+        } else {
+          // 前台长任务（>3s）完成且窗口不在焦点时，也礼貌提醒用户回来查看
+          const win = this.getWindow();
+          const isWinFocused = Boolean(win && !win.isDestroyed() && win.isFocused());
+          if (!isWinFocused && elapsedMs >= 3000) {
+            this.maybeShowDesktopNotification({
+              title: 'Pi Shell · 任务已完成',
+              body: `「${slot.title || '当前会话'}」已完成响应`,
+              slot,
+            });
+          }
         }
+        this.emitPoolStatus();
+      };
+
+      // 新建会话首轮落盘后可能尚未回填 sessionFile：立即刷新一次，防止 30s 后台 GC 回收后点击桌面通知丢失目标会话路径
+      if (!slot.sessionFile || !slot.sessionId) {
+        void this.refreshSlotIdentity(slot).finally(finalizeSettled);
+      } else {
+        finalizeSettled();
       }
-      this.emitPoolStatus();
     } else if (type === 'session_info_changed' && typeof record.name === 'string') {
       slot.title = record.name.trim() || slot.title;
     } else if (type === 'extension_ui_request') {
       const method = String(record.method || '');
       const reqId = typeof record.id === 'string' ? record.id : '';
-      if (['select', 'confirm', 'input', 'editor'].includes(method) && reqId) {
+      if (method === 'setStatus' && typeof record.statusKey === 'string') {
+        if (typeof record.statusText === 'string' && record.statusText.length > 0) {
+          slot.statuses.set(record.statusKey, record.statusText);
+        } else {
+          slot.statuses.delete(record.statusKey);
+        }
+      } else if (method === 'setWidget' && typeof record.widgetKey === 'string') {
+        if (Array.isArray(record.widgetLines) && record.widgetLines.length > 0) {
+          slot.widgets.set(record.widgetKey, {
+            lines: (record.widgetLines as unknown[]).map(String),
+            placement:
+              record.widgetPlacement === 'belowEditor' ? 'belowEditor' : 'aboveEditor',
+          });
+        } else {
+          slot.widgets.delete(record.widgetKey);
+        }
+      } else if (['select', 'confirm', 'input', 'editor'].includes(method) && reqId) {
         slot.pendingDialogs.set(reqId, record);
         const win = this.getWindow();
         const isWinFocused = Boolean(win && !win.isDestroyed() && win.isFocused());

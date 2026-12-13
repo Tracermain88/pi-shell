@@ -37,11 +37,20 @@ const UpdateStepsParams = Type.Object({
 });
 
 export default function (pi: ExtensionAPI) {
+  // 只读子代理内部无需向主界面渲染步骤清单
+  if (Number(process.env.PI_SUBAGENT_DEPTH || "0") > 0) {
+    return;
+  }
+
   pi.registerTool({
     name: "update_steps",
     label: "Task Plan",
     description:
       "向用户展示并更新当前复杂任务的高层阶段拆解清单（Task Plan）。仅在任务包含多个明确阶段（3 步及以上）时调用；简单提问、闲聊或单步操作无需调用。每条 title 必须是人类可读的阶段目标，禁止填写 read/bash/mcp 等底层工具名。每次传入完整列表，开始某阶段标为 in_progress，完成标为 done，全部完成后再更新一次收尾。",
+    promptSnippet: "Display and update a live checklist of high-level milestones for multi-stage tasks",
+    promptGuidelines: [
+      "Use update_steps for complex tasks with 3 or more distinct phases to keep a human-readable milestone checklist up to date; skip update_steps for simple questions or 1-2 step edits.",
+    ],
     parameters: UpdateStepsParams,
 
     async execute(_toolCallId, params) {
@@ -51,6 +60,18 @@ export default function (pi: ExtensionAPI) {
           status: s.status,
         }))
         .filter((s) => s.title.length > 0);
+
+      if (steps.length === 0) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "update_steps 参数无效：至少需要提供 1 条非空的阶段标题（title）。",
+            },
+          ],
+          details: { steps: [], skipped: true },
+        };
+      }
 
       const doneCount = steps.filter((s) => s.status === "done").length;
       const summary = steps

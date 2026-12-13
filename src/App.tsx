@@ -587,11 +587,13 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        if (dialogQueue.length > 0) return;
         setIsCommandPaletteOpen((v) => !v);
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key === ',') {
         e.preventDefault();
+        if (dialogQueue.length > 0) return;
         handleOpenSettings('providers');
         return;
       }
@@ -1392,8 +1394,27 @@ export function App() {
   const handleSendPrompt = async (message: string, images: PiImageContent[]) => {
     if (!api) return;
     try {
-      // 在 Git 仓库内发送对话前等待拍完零污染代码快照（限 1.8s 防大仓卡顿），确保严格捕获本轮修改前的干净状态
-      if (gitStatus?.isGitRepo && sessionState?.sessionId && api.createGitCheckpoint) {
+      const slashCmdMatch =
+        images.length === 0 && message.trim().startsWith('/')
+          ? /^\/([a-zA-Z0-9:_-]+)(?:\s|$)/.exec(message.trim())
+          : null;
+      const isExtensionSlashCmd = Boolean(
+        slashCmdMatch &&
+          (slashCmdMatch[1].toLowerCase() === 'mode' ||
+            commands.some(
+              (c) =>
+                c.source === 'extension' &&
+                c.name.toLowerCase() === slashCmdMatch[1].toLowerCase()
+            ))
+      );
+
+      // 在 Git 仓库内发送对话前等待拍完零污染代码快照（限 1.8s 防大仓卡顿；纯扩展控制指令如 /mode 跳过拍快照）
+      if (
+        !isExtensionSlashCmd &&
+        gitStatus?.isGitRepo &&
+        sessionState?.sessionId &&
+        api.createGitCheckpoint
+      ) {
         const gen = sessionGenRef.current;
         const turnIndex = messages.filter((m) => m.role === 'user').length;
         const cleanPreview = message
@@ -1670,17 +1691,20 @@ export function App() {
     }
   };
 
-  const handleRespondDialog = async (payload: {
-    id: string;
-    value?: string;
-    confirmed?: boolean;
-    cancelled?: boolean;
-  }) => {
-    setDialogQueue((prev) => prev.filter((d) => d.id !== payload.id));
-    if (api) {
-      await api.sendExtensionUiResponse(payload);
-    }
-  };
+  const handleRespondDialog = useCallback(
+    async (payload: {
+      id: string;
+      value?: string;
+      confirmed?: boolean;
+      cancelled?: boolean;
+    }) => {
+      setDialogQueue((prev) => prev.filter((d) => d.id !== payload.id));
+      if (api) {
+        await api.sendExtensionUiResponse(payload);
+      }
+    },
+    [api]
+  );
 
   /** 一键联网刷新 Pi 云端模型目录（pi update --models）并热重连同步最新可用模型 */
   const handleRefreshModelCatalog = useCallback(async () => {
@@ -2332,7 +2356,7 @@ export function App() {
       {/* 4. 原生 Extension UI 弹窗与轻量通知宿主 */}
       <ExtensionUiHost
         activeDialog={dialogQueue[0] || null}
-        onRespond={(payload) => void handleRespondDialog(payload)}
+        onRespond={handleRespondDialog}
         toasts={toasts}
         onDismissToast={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
       />

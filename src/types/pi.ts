@@ -845,6 +845,8 @@ export interface PiShellApi {
   listWorkspaceFiles: (query?: string) => Promise<string[]>;
   /** Electron 32+ WebUtils 辅助方法：从拖拽的浏览器 File 对象提取本地磁盘真实路径（可选） */
   getPathForFile?: (file: File) => string;
+  /** Electron preload 暴露的 WebUtils 文件路径提取别名（与 preload.ts 对齐） */
+  getFilePath?: (file: File) => string;
 
   // -------------------- 多工作区管理与会话删除/归档 --------------------
   /** 读取已保存的多工作区目录列表 */
@@ -942,7 +944,8 @@ export interface PiShellApi {
   getGitFileDiff?: (
     relPath: string,
     status: GitFileChangeKind,
-    cwd?: string
+    cwd?: string,
+    oldPath?: string
   ) => Promise<GitFileDiffResult>;
   discardGitFile?: (
     relPath: string,
@@ -1017,6 +1020,8 @@ export interface WebSearchConfigStatus {
   provider: 'free' | 'bocha' | 'tavily' | 'brave';
   configured: boolean;
   maskedKey: string;
+  maskedKeys?: Partial<Record<'bocha' | 'tavily' | 'brave', string>>;
+  envSource?: string;
   configPath: string;
 }
 

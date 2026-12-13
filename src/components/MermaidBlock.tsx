@@ -8,10 +8,38 @@
  *   4. 流式输出半截语法时优雅展示源码，不闪现刺眼红框报错。
  * ============================================================
  */
-import React, { useEffect, useId, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import { Check, Code2, Copy, Download, Maximize2, Network, X, ZoomIn, ZoomOut } from 'lucide-react';
 
 let mermaidInitPromise: Promise<typeof import('mermaid').default> | null = null;
+// 模块级串行渲染互斥队列：防止同屏多张 Mermaid 图并发调用 mermaid.render() 时互相踩踏全局 directive / config 作用域
+let mermaidRenderQueue: Promise<void> = Promise.resolve();
+
+function enqueueMermaidRender<T>(task: () => Promise<T>): Promise<T> {
+  const next = mermaidRenderQueue.then(task, task);
+  mermaidRenderQueue = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
+function cleanupMermaidTempNodes(renderId: string): void {
+  if (typeof document === 'undefined') return;
+  document.getElementById(`d${renderId}`)?.remove();
+  document.getElementById(renderId)?.remove();
+}
+
+/** 提取跳过空行与 %% 注释/指令后的首行图种关键字（用于检测块切换并清空跨图残留 SVG） */
+function extractDiagramTypeHeader(source: string): string {
+  const withoutDirectives = source.replace(/%%\{[\s\S]*?\}%%/g, '');
+  for (const rawLine of withoutDirectives.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('%%')) continue;
+    return (line.split(/[\s{:]/)[0] || '').toLowerCase();
+  }
+  return '';
+}
 
 async function getMermaid() {
   if (!mermaidInitPromise) {
@@ -19,6 +47,7 @@ async function getMermaid() {
       const m = mod.default;
       m.initialize({
         startOnLoad: false,
+        suppressErrorRendering: true,
         theme: 'neutral',
         securityLevel: 'strict',
         fontFamily: 'system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif',
@@ -42,30 +71,55 @@ export const MermaidBlock: React.FC<MermaidBlockProps> = ({ code }) => {
   const [copied, setCopied] = useState(false);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [zoom, setZoom] = useState(1);
+  const lastDiagramTypeRef = useRef<string>('');
+  const renderSeqRef = useRef<number>(0);
 
   useEffect(() => {
     let cancelled = false;
     const trimmed = code.trim();
     if (!trimmed) {
+      lastDiagramTypeRef.current = '';
       setSvgMarkup('');
       setRenderError(null);
       return;
     }
 
+    // 若图表首行类型已发生切换（如组件实例跨图复用或用户替换为另一图种），立即清空旧 SVG 防串图
+    const nextDiagramType = extractDiagramTypeHeader(trimmed);
+    if (
+      lastDiagramTypeRef.current &&
+      nextDiagramType &&
+      lastDiagramTypeRef.current !== nextDiagramType
+    ) {
+      lastDiagramTypeRef.current = nextDiagramType;
+      setSvgMarkup('');
+    }
+
     // 轻微防抖避免流式逐字生成时高频重复渲染
     const timer = window.setTimeout(() => {
       void (async () => {
+        const seq = ++renderSeqRef.current;
+        const renderId = `mmd_${reactId}_${Date.now().toString(36)}_${seq}`;
         try {
-          const mermaid = await getMermaid();
-          const renderId = `mmd_${reactId}_${Date.now().toString(36)}`;
-          const { svg } = await mermaid.render(renderId, trimmed);
-          if (!cancelled) {
+          const svg = await enqueueMermaidRender(async () => {
+            if (cancelled) return '';
+            const mermaid = await getMermaid();
+            try {
+              const res = await mermaid.render(renderId, trimmed);
+              return res.svg;
+            } finally {
+              cleanupMermaidTempNodes(renderId);
+            }
+          });
+          if (!cancelled && svg) {
+            lastDiagramTypeRef.current = nextDiagramType;
             setSvgMarkup(svg);
             setRenderError(null);
           }
         } catch (err) {
+          cleanupMermaidTempNodes(renderId);
           if (!cancelled) {
-            // 流式未闭合或偶发语法报错时保留上次成功 SVG，若首次失败则静默展示源码
+            // 同一图表流式未闭合时保留上一帧成功 SVG，若首次失败或已切换图种则静默展示源码
             setRenderError(err instanceof Error ? err.message : 'Mermaid 语法尚未完整');
           }
         }
@@ -81,10 +135,15 @@ export const MermaidBlock: React.FC<MermaidBlockProps> = ({ code }) => {
   useEffect(() => {
     if (!lightboxOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setLightboxOpen(false);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setLightboxOpen(false);
+      }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [lightboxOpen]);
 
   const handleCopy = async () => {

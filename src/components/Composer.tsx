@@ -434,6 +434,17 @@ export const Composer: React.FC<ComposerProps> = ({
     return merged;
   }, [commands]);
 
+  // 已注册的原生扩展斜杠命令名集合（流式期间发送 /mode 等扩展命令须走 prompt 触发 Pi 即时扩展拦截，而非 steer 插话）
+  const extensionSlashNameSet = useMemo(() => {
+    const set = new Set<string>(['mode']);
+    for (const c of commands) {
+      if (c.source === 'extension' && c.name) {
+        set.add(c.name.toLowerCase());
+      }
+    }
+    return set;
+  }, [commands]);
+
   const slashMatches = useMemo(() => {
     if (!value.startsWith('/') || value.includes('\n') || value.includes(' ')) {
       return [];
@@ -735,6 +746,16 @@ export const Composer: React.FC<ComposerProps> = ({
     setAttachments([]);
     setWorkspaceMatches([]);
 
+    // 若无附件且命中已注册的扩展斜杠命令（如 /mode plan），即使处于流式推理中也必须走 onSendPrompt 交由 Pi 扩展命令即时拦截处理
+    const extSlashMatch =
+      attachments.length === 0 && rawText.startsWith('/')
+        ? /^\/([a-zA-Z0-9:_-]+)(?:\s|$)/.exec(rawText)
+        : null;
+    if (extSlashMatch && extensionSlashNameSet.has(extSlashMatch[1].toLowerCase())) {
+      onSendPrompt(finalMessage, piImages);
+      return;
+    }
+
     if (mode === 'steer') {
       onSendSteer(finalMessage, piImages);
     } else if (mode === 'followUp') {
@@ -792,12 +813,23 @@ export const Composer: React.FC<ComposerProps> = ({
         return;
       }
       if (e.key === 'Enter' && !e.shiftKey) {
-        const exact = slashMatches.find((c) => `/${c.name}` === value.trim());
-        const target = exact || slashMatches[activeMenuIdx];
-        if (target && target.source === 'builtin' && INSTANT_BUILTIN_SLASH_SET.has(target.name)) {
-          e.preventDefault();
-          handleSelectSlashCommand(target);
-          return;
+        const trimmedVal = value.trim();
+        const exact = slashMatches.find(
+          (c) => `/${c.name.toLowerCase()}` === trimmedVal.toLowerCase()
+        );
+        const target = exact || slashMatches[activeMenuIdx] || slashMatches[0];
+        if (target) {
+          if (target.source === 'builtin' && INSTANT_BUILTIN_SLASH_SET.has(target.name)) {
+            e.preventDefault();
+            handleSelectSlashCommand(target);
+            return;
+          }
+          // 当前输入尚未完整匹配高亮命令名（例如敲了 `/m` 高亮 `/mode`）时按 Enter 自动补全，绝不把半截前缀发给 AI
+          if (!exact) {
+            e.preventDefault();
+            handleSelectSlashCommand(target);
+            return;
+          }
         }
       }
     }

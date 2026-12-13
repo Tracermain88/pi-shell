@@ -5,8 +5,8 @@
  * 【核心机制】
  *   1. 通过 Pi 官方 `pi.registerTool()` 注册 `ask_question` 结构化问答工具；
  *   2. 在 Pi Shell 桌面端（RPC 模式）通过官方阻塞交互协议 `ctx.ui.input` 发送专属结构化载荷，
- *      渲染成支持单选/多选/推荐标签/自定义输入的极简决策卡片；
- *   3. 在纯终端 `pi`（TUI 模式）自动回退为标准 `ctx.ui.select` 逐题交互，100% 双端兼容。
+ *      渲染成支持单选/多选/推荐标签/自定义输入的极简决策卡片（透传 AbortSignal 防止停止/切会话死锁）；
+ *   3. 在纯终端 `pi`（TUI 模式）自动回退为标准 `ctx.ui.select` 逐题交互（支持单选与多选循环切换）。
  * ============================================================
  */
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -67,7 +67,7 @@ export default function (pi: ExtensionAPI) {
     ],
     parameters: AskQuestionParams,
 
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       const questions: AskQuestionItem[] = (params.questions || [])
         .map((q) => ({
           question: String(q.question || "").trim(),
@@ -99,7 +99,8 @@ export default function (pi: ExtensionAPI) {
       if (ctx.mode === "rpc") {
         const raw = await ctx.ui.input(
           ASK_QUESTION_MARKER,
-          JSON.stringify({ questions })
+          JSON.stringify({ questions }),
+          { signal }
         );
         if (raw === undefined || !raw.trim()) {
           return {
@@ -140,11 +141,56 @@ export default function (pi: ExtensionAPI) {
         }
       }
 
-      // 2. 纯终端 Pi（TUI 模式）：优雅降级为标准 select / input 逐题交互
+      // 2. 纯终端 Pi（TUI 模式）：优雅降级为标准 select / input 逐题交互（支持单选与多选）
       const answers: AskQuestionAnswer[] = [];
       for (const q of questions) {
+        if (q.multiSelect) {
+          const pickedSet = new Set<string>();
+          let customText = "";
+          while (true) {
+            const toggleLabels = q.options.map((opt) => `${pickedSet.has(opt) ? "[x]" : "[ ]"} ${opt}`);
+            const customLabel = customText
+              ? `其他（已填：${customText}）`
+              : "其他（手动输入补充说明）";
+            const doneLabel = `✓ 完成选择（已选 ${pickedSet.size}${customText ? " + 补充说明" : ""}）`;
+            const choice = await ctx.ui.select(
+              `${q.question}（可多选）`,
+              [...toggleLabels, customLabel, doneLabel],
+              { signal }
+            );
+            if (choice === undefined) {
+              return {
+                content: [{ type: "text", text: "用户已取消回答，请按推荐默认方案处理。" }],
+                details: { skipped: true, answers },
+              };
+            }
+            if (choice === doneLabel) {
+              answers.push({
+                question: q.question,
+                selected: q.options.filter((opt) => pickedSet.has(opt)),
+                ...(customText ? { customText } : {}),
+              });
+              break;
+            }
+            if (choice === customLabel) {
+              const typed = await ctx.ui.input(q.question, "请输入你的偏好或补充说明", { signal });
+              if (typed !== undefined) {
+                customText = typed.trim();
+              }
+              continue;
+            }
+            const optIdx = toggleLabels.indexOf(choice);
+            if (optIdx >= 0) {
+              const targetOpt = q.options[optIdx];
+              if (pickedSet.has(targetOpt)) pickedSet.delete(targetOpt);
+              else pickedSet.add(targetOpt);
+            }
+          }
+          continue;
+        }
+
         const customLabel = "其他（手动输入）";
-        const choice = await ctx.ui.select(q.question, [...q.options, customLabel]);
+        const choice = await ctx.ui.select(q.question, [...q.options, customLabel], { signal });
         if (choice === undefined) {
           return {
             content: [{ type: "text", text: "用户已取消回答，请按推荐默认方案处理。" }],
@@ -152,15 +198,21 @@ export default function (pi: ExtensionAPI) {
           };
         }
         if (choice === customLabel) {
-          const typed = await ctx.ui.input(q.question, "请输入你的偏好或补充说明");
-          answers.push({ question: q.question, selected: [], customText: typed || "" });
+          const typed = await ctx.ui.input(q.question, "请输入你的偏好或补充说明", { signal });
+          answers.push({ question: q.question, selected: [], customText: (typed || "").trim() });
         } else {
           answers.push({ question: q.question, selected: [choice] });
         }
       }
 
       const summary = answers
-        .map((a, i) => `${i + 1}. ${a.question}\n   用户选择：${[...a.selected, a.customText].filter(Boolean).join("；")}`)
+        .map((a, i) => {
+          const items = [
+            ...a.selected,
+            a.customText ? `补充说明：${a.customText}` : "",
+          ].filter(Boolean);
+          return `${i + 1}. ${a.question}\n   用户选择：${items.length > 0 ? items.join("；") : "（未选择）"}`;
+        })
         .join("\n");
 
       return {

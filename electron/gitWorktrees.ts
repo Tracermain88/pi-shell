@@ -11,6 +11,7 @@ import { execFile } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { resolveWindowsGitBinary } from './gitChanges';
 import { buildPiChildEnv, resolvePiAgentDir } from './piRpcBridge';
 
 export interface GitWorktreeEntry {
@@ -42,15 +43,7 @@ function normPath(p: string): string {
 }
 
 function resolveGitBin(): string {
-  const candidates = [
-    'D:\\aiwork\\dev-env\\PortableGit\\cmd\\git.exe',
-    'D:\\aiwork\\dev-env\\PortableGit\\bin\\git.exe',
-    'C:\\Program Files\\Git\\cmd\\git.exe',
-  ];
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
-  }
-  return 'git';
+  return resolveWindowsGitBinary();
 }
 
 function runGit(
@@ -166,7 +159,11 @@ export async function createGitWorktree(cwd: string): Promise<{
     return { success: false, error: '当前工作区不是 Git 仓库，无法创建隔离 Worktree' };
   }
 
-  const repoName = path.basename(info.mainRepoRoot).replace(/[^a-zA-Z0-9._-]/g, '_') || 'repo';
+  const repoName =
+    path
+      .basename(info.mainRepoRoot)
+      .replace(/[^\p{L}\p{N}._-]/gu, '_')
+      .replace(/^_+|_+$/g, '') || 'repo';
   const now = new Date();
   const stamp = `${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}`;
   const rand = crypto.randomBytes(2).toString('hex');
@@ -202,6 +199,18 @@ export async function mergeGitWorktreeToMain(worktreePath: string): Promise<{
   const info = await inspectGitWorktree(worktreePath);
   if (!info.isGitRepo || !info.isManagedWorktree) {
     return { success: false, error: '当前目录不是由 Pi Shell 创建的隔离 Worktree' };
+  }
+  if (!info.branch || info.branch === '(detached)') {
+    return {
+      success: false,
+      error: '当前 Worktree 处于游离 HEAD（detached HEAD）状态，请先切回有效分支后再合并',
+    };
+  }
+  if (!info.mainBranch || info.mainBranch === '(detached)') {
+    return {
+      success: false,
+      error: `主工作区 (${path.basename(info.mainRepoRoot)}) 处于游离 HEAD（detached HEAD）状态，请先在主工作区检出目标分支后再合并`,
+    };
   }
 
   // 1. 检查 Worktree 是否有未提交改动

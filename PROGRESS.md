@@ -209,6 +209,24 @@
   - 采用动态 `import('mermaid')` 独立分包（首屏体积零膨胀）+ `securityLevel: 'strict'`，对话内 ` ```mermaid ` 自动渲染为高清 SVG，内置「图表 | 源码」切换、全屏缩放灯箱、一键复制与导出 SVG；
   - 同步优化 `ToolCallCard.tsx` 与 `TaskStepsTracker.tsx` 对五大新工具的中文摘要识别；通过真实 Pi RPC 6 扩展 0 报错加载验证（`VERIFY_5EXTENSIONS_ALL_PASS=true`）、`1280×820` 全套 Playwright 视觉交互验证（`QA_5AGENT_TOOLS_PASS=true`、`Overflow: 0`、`ConsoleErrors: 0`）及既有审计回归全绿（`AUDIT_FIXES_ALL_PASS=true`），升级至 **`v1.3.0`** 并发布至 GitHub。
 
+### 第十六阶段：v1.3.0 Carbon 四路蜂群全量深度审查与 19 项真机实测缺陷彻底根除
+- [x] **根除 5 项 P0 级高危缺陷**：
+  - **Plan 只读模式 4 重加固（`safety-and-plan.ts` / `piWorkerPool.ts`）**：模式与工具基线经 `pi.appendEntry("pi-shell-mode", ...)` 随分支持久化、`session_start` 自动还原并兜底恢复可写工具集，根除重开会话永久物理锁死；后台 Worker 切回前台自动重放 `statuses`/`widgets` 彻底消除前后端失步；从 `READONLY_ALLOWED_TOOLS` 移除 `tool_search` 并改为 `tool_call` 白名单拦截，堵死通过 MCP 动态加载 RCE 工具的逃逸；`isPathOutsideWorkspace` 对齐 Pi 内核路径解析（`@`/`~`/`file://`/`/d/...`/`realpathSync`）堵死写穿 C 盘并消除 `..env` 误报；
+  - **修复 `ExtensionUiHost.tsx` 后台重渲染清空弹窗表单**：收敛表单初始化 `useEffect` 依赖为 `[activeDialog?.id]`，拆分 `Escape` 监听至 `useRef`，后台 Toast/状态刷新不再清空 `ask_question` / `submit_plan` 已填内容；
+  - **消除 RPC 45s 死锁（`ask-question.ts` / `safety-and-plan.ts` / `builtin-browser.ts`）**：所有 `ctx.ui.input`/`select`/`confirm` 传入 `{ signal }`，弹窗期间点击「停止」或切换会话即刻释放；
+  - **全仓消除 Windows `shell: true` 空格路径崩溃与命令注入（`electron/*.ts` / `subagent.ts`）**：全仓 `0` 处 `shell: true`（VS Code 自动解析 `Code.exe`，Pi 优先直跑 `cli.js`，`subagent.ts` 改用 `stdin` 传递多行 Prompt）；
+  - **修复 `restoreGitCheckpoint` 真实 `.git/index` 错乱**：含 `git add`/`git rm` 暂存工作区回滚后同步校准索引，根除 `D`+`??` 畸形双条目。
+- [x] **根除 11 项 P1 级 + 3 项 P2 级实测缺陷**：
+  - **打包瘦身 `198 MB`**：`package.json` `build.files` 增加 `"!node_modules/**/*"`，剔除 `app.asar` 中 `10,342` 个纯前端冗余依赖文件；同步把 `app.setPath('userData', ...)` 迁至 D 盘彻底消除 C 盘 `AppData\Roaming\Pi Shell` 缓存；
+  - **根除 `MermaidBlock.tsx` `document.body` 垃圾 SVG 泄漏**：开启 `suppressErrorRendering: true` + 串行渲染队列 + `finally` 清理 `#d${renderId}`；
+  - **修复 `web-tools.ts` 6 处超时失效与 `<pre>` 泛型损毁**：改用 `AbortSignal.any` 叠加超时、占位符保护代码块还原 `Array<string>`/JSX、校验码点与 2MB/文本 MIME 上限、拦截 `localhost`/`127.0.0.1` 回环、`free` 配置不穿透环境变量；
+  - **修复 `subagent.ts` MCP 进程风暴与吞错假阳性**：补充 `--no-mcp --no-skills --no-prompt-templates`，检测 `message_end` `stopReason === "error"` 透传真实报错并记账 `pi.appendUsage`；
+  - **修复联网搜索跨厂商 Key 窜写与泄露（`promptTemplatesAndApps.ts` / `SettingsModal.tsx`）**：升级为按厂商分桶存储 `{ provider, apiKeys }` + 环境变量探测 `envSource`；
+  - **修复老用户升级扩展不更新（`main.ts`）与打包版更新检查报 `unconfigured`（`updaterAndAuth.ts`）**：引入 `bundledFileHashes` SHA-256 托管升级、同步 `ui-browser-verify/SKILL.md` 优先内置浏览器、为 `task-steps`/`builtin-browser` 补齐 `promptSnippet`；打包版默认回退解析 `package.json` 仓库地址；
+  - **修复多模态图片静默丢失（`modelCatalogSync.ts`）**：为动态模型写入 `input: ["text", "image"]` 并加 `models.json` 串行写锁、重定向过滤 `x-goog-api-key`；
+  - **修复 Git 重命名 Diff（`oldPath`）、Windows `git.exe` 探测、Worker 池 `taskkill` 等待与新会话通知补全、`sessionScanner` `>4MB` 含图会话检索、护栏「阻止执行」安全聚焦、`submit_plan` `Esc` 保留意见及流式 `/mode` 拦截**；
+  - 10/10 自动化套组全部全绿（5 套新真机破坏性复验 19/19 PASS + `VERIFY_5EXTENSIONS_ALL_PASS` + `AUDIT_FIXES_ALL_PASS` + `QA_5AGENT_TOOLS_PASS` + `POOL_TEST_ALL_PASS` + `BACKEND_6UPGRADES_PASS`）。
+
 ---
 
 ## 🚧 后续可选演进方向

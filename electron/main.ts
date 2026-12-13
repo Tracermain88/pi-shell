@@ -13,6 +13,7 @@
  * ============================================================
  */
 import { app, BrowserWindow, dialog, ipcMain } from 'electron';
+import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -59,6 +60,7 @@ import {
   createDesktopShortcut,
   deleteNativeSession,
   getArchivedSessionIdSet,
+  getBundledFileHashes,
   getDesktopNotifyEnabled,
   getEnvironmentSnapshot,
   getGlobalAgentsMd,
@@ -78,6 +80,7 @@ import {
   revealFileInExplorer,
   runPiUpdate,
   runShellUpdate,
+  saveBundledFileHashes,
   saveGlobalAgentsMd,
   saveLocalProviderEndpoint,
   saveProviderApiKey,
@@ -100,11 +103,12 @@ if (
   process.env.PI_CODING_AGENT_DIR = 'D:\\aiwork\\piwork\\pi-agent';
 }
 
-// 将 Electron 浏览器缓存与会话数据重定向至 D 盘（确保内置浏览器绝不向 C 盘膨胀缓存）
+// 将 Electron 应用用户数据（userData）与浏览器会话缓存（sessionData）统一重定向至 D 盘，彻底杜绝 C 盘 AppData\Roaming 落盘
 if (fs.existsSync('D:\\aiwork\\dev-env')) {
   const dSessionDir = 'D:\\aiwork\\dev-env\\pishell-browser-data';
   try {
     fs.mkdirSync(dSessionDir, { recursive: true });
+    app.setPath('userData', dSessionDir);
     app.setPath('sessionData', dSessionDir);
   } catch {
     // 忽略目录设置失败，回退默认路径
@@ -146,7 +150,32 @@ function getDefaultWorkspaceDir(): string {
   return os.homedir() || process.cwd();
 }
 
-/** 首次运行自动补齐 Pi 原生扩展与技能模板（若用户已有自定义版本则不覆盖） */
+/** 计算缓冲区 SHA-256 十六进制摘要 */
+function sha256Hex(buf: Buffer): string {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+/** 识别文件是否属于旧版 Pi Shell 官方释放的内置扩展或 Skill（防止老用户未记录初始哈希时卡在旧版，同时保护真正手写的自定义文件） */
+function isLegacyOfficialBundledContent(relKey: string, text: string): boolean {
+  if (relKey.startsWith('extensions/')) {
+    return (
+      text.includes('【模块说明】Pi Shell') ||
+      text.includes('【模块说明】Pi 原生') ||
+      text.includes('【模块说明】Pi ')
+    );
+  }
+  if (relKey === 'skills/ui-browser-verify/SKILL.md') {
+    return text.includes('name: ui-browser-verify');
+  }
+  return false;
+}
+
+/**
+ * 启动时自动补齐并无感热升级 Pi 原生扩展与技能模板：
+ * - 新安装文件：直接拷贝并记录官方模板 SHA-256 至 pi-shell-meta.json；
+ * - 老版本升级：若磁盘文件哈希等于上次记录的旧官方哈希（说明用户未自行魔改），或含有旧版官方头标识且内容落后于新模板，自动覆盖升级；
+ * - 用户自定义魔改文件：哈希既不等于新模板也不等于旧官方基线时安全跳过，100% 尊重用户定制。
+ */
 function ensureBundledExtensions(): void {
   const extNames = [
     'task-steps.ts',
@@ -159,22 +188,74 @@ function ensureBundledExtensions(): void {
   const skillNames = ['ui-browser-verify'];
   try {
     const agentDir = resolvePiAgentDir();
+    const prevHashes = getBundledFileHashes();
+    const nextHashes: Record<string, string> = { ...prevHashes };
+    let hashesChanged = false;
+
+    const syncBundledItem = (relKey: string, templatePath: string, targetPath: string) => {
+      if (!fs.existsSync(templatePath)) return;
+      const tplBuf = fs.readFileSync(templatePath);
+      const tplHash = sha256Hex(tplBuf);
+
+      if (!fs.existsSync(targetPath)) {
+        fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+        fs.writeFileSync(targetPath, tplBuf);
+        nextHashes[relKey] = tplHash;
+        hashesChanged = true;
+        return;
+      }
+
+      const curBuf = fs.readFileSync(targetPath);
+      const curHash = sha256Hex(curBuf);
+      if (curHash === tplHash) {
+        if (nextHashes[relKey] !== tplHash) {
+          nextHashes[relKey] = tplHash;
+          hashesChanged = true;
+        }
+        return;
+      }
+
+      const recordedOfficialHash = prevHashes[relKey];
+      const shouldUpgradeOfficial = recordedOfficialHash
+        ? curHash === recordedOfficialHash
+        : isLegacyOfficialBundledContent(relKey, curBuf.toString('utf8'));
+
+      if (shouldUpgradeOfficial) {
+        const tmpTarget = `${targetPath}.tmp-${process.pid}-${Date.now()}`;
+        try {
+          fs.writeFileSync(tmpTarget, tplBuf);
+          fs.renameSync(tmpTarget, targetPath);
+        } catch {
+          try {
+            if (fs.existsSync(tmpTarget)) fs.unlinkSync(tmpTarget);
+          } catch {
+            // 忽略清理异常
+          }
+          fs.writeFileSync(targetPath, tplBuf);
+        }
+        nextHashes[relKey] = tplHash;
+        hashesChanged = true;
+      }
+    };
+
     const extDir = path.join(agentDir, 'extensions');
     for (const fileName of extNames) {
-      const targetPath = path.join(extDir, fileName);
-      if (fs.existsSync(targetPath)) continue;
-      const templatePath = path.join(__dirname, '..', 'templates', 'extensions', fileName);
-      if (!fs.existsSync(templatePath)) continue;
-      fs.mkdirSync(extDir, { recursive: true });
-      fs.copyFileSync(templatePath, targetPath);
+      syncBundledItem(
+        `extensions/${fileName}`,
+        path.join(__dirname, '..', 'templates', 'extensions', fileName),
+        path.join(extDir, fileName)
+      );
     }
     for (const skillName of skillNames) {
-      const targetSkillMd = path.join(agentDir, 'skills', skillName, 'SKILL.md');
-      if (fs.existsSync(targetSkillMd)) continue;
-      const templateSkillMd = path.join(__dirname, '..', 'templates', 'skills', skillName, 'SKILL.md');
-      if (!fs.existsSync(templateSkillMd)) continue;
-      fs.mkdirSync(path.dirname(targetSkillMd), { recursive: true });
-      fs.copyFileSync(templateSkillMd, targetSkillMd);
+      syncBundledItem(
+        `skills/${skillName}/SKILL.md`,
+        path.join(__dirname, '..', 'templates', 'skills', skillName, 'SKILL.md'),
+        path.join(agentDir, 'skills', skillName, 'SKILL.md')
+      );
+    }
+
+    if (hashesChanged) {
+      saveBundledFileHashes(nextHashes);
     }
   } catch {
     // 静默容错，不影响主进程启动
@@ -238,6 +319,13 @@ function createMainWindow(): void {
 
   // 隐藏默认顶部传统菜单栏，保持纯净现代桌面观感
   mainWindow.setMenuBarVisibility(false);
+
+  // 安全加固：强制剥离任何 <webview> 挂载时的非法 preload 并锁死 nodeIntegration=false / contextIsolation=true
+  mainWindow.webContents.on('will-attach-webview', (_event, webPreferences) => {
+    delete webPreferences.preload;
+    webPreferences.nodeIntegration = false;
+    webPreferences.contextIsolation = true;
+  });
 
   // 安全防护：阻止外部链接意外导航劫持主窗口，未拦截的新窗口默认交由外部浏览器处理
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -490,7 +578,7 @@ function registerIpcHandlers(): void {
     const targetCwd = prevRuntime.cwd || getDefaultWorkspaceDir();
     let activeSessionFile = bridge.getLastSessionPath();
 
-    // 更新前若后台连接在线，先读取当前会话文件路径并优雅停止 bridge，避免 Windows 文件锁占用
+    // 更新前若前台在线先读取当前会话文件，随后无条件停止全部前/后台 Worker 以彻底释放 Windows 文件锁
     if (prevRuntime.connected) {
       try {
         const state = await bridge
@@ -502,8 +590,8 @@ function registerIpcHandlers(): void {
       } catch {
         // 忽略
       }
-      await bridge.stop();
     }
+    await bridge.stop();
 
     const updateResult = await runPiUpdate();
 
@@ -702,9 +790,9 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     'pi:git-diff',
-    async (_e, relPath: string, status: GitFileChangeKind, cwd?: string) => {
+    async (_e, relPath: string, status: GitFileChangeKind, cwd?: string, oldPath?: string) => {
       const targetCwd = cwd || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
-      return getGitFileDiff(targetCwd, relPath, status);
+      return getGitFileDiff(targetCwd, relPath, status, oldPath);
     }
   );
 
@@ -777,8 +865,10 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('pi:git-worktree-remove', async (_e, worktreePath?: string) => {
     const targetCwd = worktreePath || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
-    // 清理 Worktree 目录前先停掉全部工作目录位于此处的 Worker，彻底消除 Windows 目录锁 Permission denied
-    await bridge.stopWorkersInDir(targetCwd);
+    // 先解析真实 Worktree 根目录，停掉该根目录及其子目录下全部 Worker，彻底消除 Windows 目录锁 Permission denied
+    const wtInfo = await inspectGitWorktree(targetCwd);
+    const stopRoot = wtInfo.isManagedWorktree && wtInfo.repoRoot ? wtInfo.repoRoot : targetCwd;
+    await bridge.stopWorkersInDir(stopRoot);
     return removeGitWorktree(targetCwd);
   });
 
