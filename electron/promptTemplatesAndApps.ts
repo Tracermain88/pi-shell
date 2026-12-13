@@ -156,6 +156,111 @@ export async function deletePromptTemplate(
   }
 }
 
+export interface WebSearchConfigStatus {
+  provider: 'free' | 'bocha' | 'tavily' | 'brave';
+  configured: boolean;
+  maskedKey: string;
+  configPath: string;
+}
+
+function getWebSearchConfigPath(): string {
+  const dir = resolvePiAgentDir();
+  fs.mkdirSync(dir, { recursive: true });
+  return path.join(dir, 'pi-shell-web-search.json');
+}
+
+function maskKeySafe(raw: string): string {
+  const s = raw.trim();
+  if (!s) return '';
+  if (s.length <= 8) return '••••••';
+  return `${s.slice(0, 4)}•••${s.slice(-4)}`;
+}
+
+/** 读取联网搜索配置状态（脱敏返回，绝不向前端暴露明文 API Key） */
+export function getWebSearchConfigStatus(): WebSearchConfigStatus {
+  const configPath = getWebSearchConfigPath();
+  if (fs.existsSync(configPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as {
+        provider?: string;
+        apiKey?: string;
+      };
+      const provider =
+        parsed.provider === 'bocha' || parsed.provider === 'tavily' || parsed.provider === 'brave'
+          ? parsed.provider
+          : 'free';
+      const key = String(parsed.apiKey || '').trim();
+      return {
+        provider,
+        configured: provider === 'free' || Boolean(key),
+        maskedKey: maskKeySafe(key),
+        configPath,
+      };
+    } catch {
+      // 忽略损坏配置
+    }
+  }
+  return {
+    provider: 'free',
+    configured: true,
+    maskedKey: '',
+    configPath,
+  };
+}
+
+/** 保存联网搜索服务商与可选 API Key（留空 key 切换回免配免费源或保留已存 Key） */
+export function saveWebSearchConfig(opts: {
+  provider: 'free' | 'bocha' | 'tavily' | 'brave';
+  apiKey?: string;
+  clearKey?: boolean;
+}): { success: boolean; status: WebSearchConfigStatus; error?: string } {
+  const configPath = getWebSearchConfigPath();
+  try {
+    let existingKey = '';
+    if (fs.existsSync(configPath)) {
+      try {
+        const prev = JSON.parse(fs.readFileSync(configPath, 'utf8')) as { apiKey?: string };
+        existingKey = String(prev.apiKey || '').trim();
+      } catch {
+        existingKey = '';
+      }
+    }
+
+    const provider =
+      opts.provider === 'bocha' || opts.provider === 'tavily' || opts.provider === 'brave'
+        ? opts.provider
+        : 'free';
+    const nextKey = opts.clearKey
+      ? ''
+      : typeof opts.apiKey === 'string' && opts.apiKey.trim()
+        ? opts.apiKey.trim()
+        : provider === 'free'
+          ? ''
+          : existingKey;
+
+    if (provider !== 'free' && !nextKey) {
+      return {
+        success: false,
+        status: getWebSearchConfigStatus(),
+        error: '请输入对应搜索引擎的 API Key，或选择「免费免配置」模式',
+      };
+    }
+
+    fs.writeFileSync(
+      configPath,
+      JSON.stringify({ provider, apiKey: nextKey }, null, 2) + '\n',
+      'utf8'
+    );
+    return { success: true, status: getWebSearchConfigStatus() };
+  } catch (err) {
+    return {
+      success: false,
+      status: getWebSearchConfigStatus(),
+      error: err instanceof Error ? err.message : '保存联网搜索配置失败',
+    };
+  }
+}
+
 // ============================================================
 // Windows 外部开发工具一键接力（VS Code / Terminal / Explorer）
 // ============================================================

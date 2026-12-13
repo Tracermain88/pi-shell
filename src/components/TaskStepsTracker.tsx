@@ -47,6 +47,20 @@ export function describeToolStep(toolName: string, args: Record<string, unknown>
   if (toolName === 'update_steps' || toolName === 'update_plan') {
     return '更新任务拆解清单';
   }
+  if (toolName === 'ask_question') return '等待你的方案选择确认';
+  if (toolName === 'submit_plan') return '提交规划方案等待批准';
+  if (toolName === 'web_search') {
+    const q = typeof args.query === 'string' ? args.query.slice(0, 28) : '';
+    return q ? `联网搜索「${q}」` : '联网搜索资料';
+  }
+  if (toolName === 'web_fetch') {
+    const u = typeof args.url === 'string' ? args.url.replace(/^https?:\/\//i, '').slice(0, 32) : '';
+    return u ? `抓取网页正文 ${u}` : '抓取纯净网页正文';
+  }
+  if (toolName === 'run_subagent') {
+    const role = typeof args.role === 'string' ? args.role : '只读调研员';
+    return `委派子代理 · ${role}`;
+  }
   if (toolName === 'builtin_browser_open') return '在右侧内置浏览器打开页面';
   if (toolName === 'builtin_browser_eval') return '在内置浏览器执行交互脚本';
   if (toolName === 'builtin_browser_screenshot') return '截取右侧内置浏览器画面';

@@ -297,4 +297,12 @@ contextBridge.exposeInMainWorld('piShell', {
 
   openInExternalTool: (targetPath: string, tool: 'vscode' | 'terminal' | 'explorer') =>
     ipcRenderer.invoke('pi:open-external-tool', targetPath, tool),
+
+  // --- 新增：联网搜索服务商配置（免费开放源 / 博查 / Tavily / Brave） ---
+  getWebSearchConfig: () => ipcRenderer.invoke('pi:get-web-search-config'),
+  saveWebSearchConfig: (opts: {
+    provider: 'free' | 'bocha' | 'tavily' | 'brave';
+    apiKey?: string;
+    clearKey?: boolean;
+  }) => ipcRenderer.invoke('pi:save-web-search-config', opts),
 });

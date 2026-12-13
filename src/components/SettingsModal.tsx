@@ -63,6 +63,7 @@ import type {
   ShellEnvironmentStatus,
   ShellUpdateRunResult,
   ShellUpdateStatus,
+  WebSearchConfigStatus,
 } from '../types/pi';
 import { ProviderIcon } from './ProviderIcons';
 
@@ -283,6 +284,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [promptContentDraft, setPromptContentDraft] = useState('');
   const [isPromptEditorOpen, setIsPromptEditorOpen] = useState(false);
   const [isSavingPrompt, setIsSavingPrompt] = useState(false);
+  // 联网搜索服务商配置（免费免配 / 博查 / Tavily / Brave）
+  const [webSearchStatus, setWebSearchStatus] = useState<WebSearchConfigStatus | null>(null);
+  const [webSearchProviderDraft, setWebSearchProviderDraft] = useState<'free' | 'bocha' | 'tavily' | 'brave'>('free');
+  const [webSearchKeyDraft, setWebSearchKeyDraft] = useState('');
+  const [isSavingWebSearch, setIsSavingWebSearch] = useState(false);
   const [extFeedback, setExtFeedback] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -373,6 +379,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       if (bridge?.listPromptTemplates) {
         const templates = await bridge.listPromptTemplates();
         setPromptTemplates(Array.isArray(templates) ? templates : []);
+      }
+      if (bridge?.getWebSearchConfig) {
+        const wsCfg = await bridge.getWebSearchConfig();
+        setWebSearchStatus(wsCfg);
+        setWebSearchProviderDraft(wsCfg.provider || 'free');
       }
     } catch {
       // 忽略异常
@@ -542,6 +553,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setExtFeedback({ type: 'success', text: `已将模板 /${tpl.name} 移入回收站` });
     } else {
       setExtFeedback({ type: 'error', text: res.error || '删除模板失败' });
+    }
+  };
+
+  /** 保存联网搜索服务商与可选 API Key */
+  const handleSaveWebSearchConfig = async (clearKey = false) => {
+    const bridge = getShellBridge();
+    if (!bridge?.saveWebSearchConfig) return;
+    setIsSavingWebSearch(true);
+    setExtFeedback(null);
+    try {
+      const targetProvider = clearKey ? 'free' : webSearchProviderDraft;
+      const res = await bridge.saveWebSearchConfig({
+        provider: targetProvider,
+        apiKey: clearKey ? '' : webSearchKeyDraft.trim() || undefined,
+        clearKey,
+      });
+      setWebSearchStatus(res.status);
+      setWebSearchProviderDraft(res.status.provider);
+      if (res.success) {
+        setWebSearchKeyDraft('');
+        setExtFeedback({
+          type: 'success',
+          text:
+            targetProvider === 'free'
+              ? '已切换为免配置免费联网搜索源（立即可用）'
+              : `已保存 ${targetProvider.toUpperCase()} 联网搜索配置并立即生效`,
+        });
+      } else {
+        setExtFeedback({ type: 'error', text: res.error || '保存联网搜索配置失败' });
+      }
+    } catch (err) {
+      setExtFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : '保存联网搜索配置失败',
+      });
+    } finally {
+      setIsSavingWebSearch(false);
     }
   };
 
@@ -2489,6 +2537,113 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     ))}
                   </div>
                 )}
+              </div>
+
+              {/* 5. 联网搜索服务（web_search 可选加速配置） */}
+              <div className="rounded-xl border border-[#ECECEE] bg-white overflow-hidden">
+                <div className="px-4 py-3 border-b border-[#F1F2F4] flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Globe className="w-4 h-4 text-zinc-600 shrink-0" />
+                    <span className="text-[13px] font-medium text-[#18181B] truncate">
+                      联网搜索服务 (web_search)
+                    </span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded text-[10.5px] font-medium shrink-0 ${
+                        webSearchStatus?.provider && webSearchStatus.provider !== 'free'
+                          ? 'bg-emerald-50 text-emerald-700'
+                          : 'bg-zinc-100 text-zinc-600'
+                      }`}
+                    >
+                      {webSearchStatus?.provider === 'bocha'
+                        ? '博查 Bocha'
+                        : webSearchStatus?.provider === 'tavily'
+                          ? 'Tavily'
+                          : webSearchStatus?.provider === 'brave'
+                            ? 'Brave Search'
+                            : '免配置免费源'}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="p-3.5 space-y-3">
+                  <div className="text-[11.5px] text-zinc-500 leading-relaxed">
+                    <code className="font-mono text-zinc-700">web_fetch</code> 网页正文抓取永久免费免配；
+                    <code className="font-mono text-zinc-700 ml-1">web_search</code> 默认走免配开放源，也可按需填一个免费额度的专业 AI 搜索 Key（国内推荐博查，海外编程推荐 Tavily）。
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        { id: 'free' as const, label: '免配置免费源' },
+                        { id: 'bocha' as const, label: '博查 Bocha（国内推荐）' },
+                        { id: 'tavily' as const, label: 'Tavily（海外推荐）' },
+                        { id: 'brave' as const, label: 'Brave Search' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setWebSearchProviderDraft(opt.id)}
+                        className={`h-7 px-2.5 rounded-lg border text-[11.5px] transition-colors cursor-pointer ${
+                          webSearchProviderDraft === opt.id
+                            ? 'bg-[#18181B] border-[#18181B] text-white font-medium'
+                            : 'bg-white border-zinc-200 text-zinc-600 hover:bg-zinc-50 hover:text-zinc-900'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {webSearchProviderDraft !== 'free' ? (
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="password"
+                        value={webSearchKeyDraft}
+                        onChange={(e) => setWebSearchKeyDraft(e.target.value)}
+                        placeholder={
+                          webSearchStatus?.maskedKey
+                            ? `已配置 ${webSearchStatus.maskedKey}（留空保持原密钥，或输入新 Key 替换）`
+                            : `输入 ${webSearchProviderDraft.toUpperCase()} API Key…`
+                        }
+                        className="flex-1 h-8 px-2.5 rounded-lg bg-[#FAFAFA] focus:bg-white border border-zinc-200 focus:border-zinc-400 outline-none text-[12px] font-mono text-zinc-900"
+                      />
+                      <button
+                        type="button"
+                        disabled={isSavingWebSearch}
+                        onClick={() => void handleSaveWebSearchConfig(false)}
+                        className="inline-flex items-center gap-1 h-8 px-3 rounded-lg bg-[#18181B] hover:bg-zinc-800 text-white text-[11.5px] font-medium disabled:opacity-40 cursor-pointer shrink-0"
+                      >
+                        {isSavingWebSearch ? <Loader2 className="w-3 h-3 animate-spin" /> : <Save className="w-3 h-3" />}
+                        <span>保存</span>
+                      </button>
+                      {webSearchStatus?.maskedKey && (
+                        <button
+                          type="button"
+                          disabled={isSavingWebSearch}
+                          onClick={() => void handleSaveWebSearchConfig(true)}
+                          className="h-8 px-2.5 rounded-lg border border-zinc-200 bg-white hover:bg-rose-50 hover:text-rose-600 text-[11.5px] text-zinc-600 cursor-pointer shrink-0"
+                        >
+                          恢复免费
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    webSearchStatus?.provider &&
+                    webSearchStatus.provider !== 'free' && (
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          disabled={isSavingWebSearch}
+                          onClick={() => void handleSaveWebSearchConfig(true)}
+                          className="h-7 px-3 rounded-lg bg-[#18181B] hover:bg-zinc-800 text-white text-[11.5px] font-medium cursor-pointer"
+                        >
+                          确认切回免配置免费源
+                        </button>
+                      </div>
+                    )
+                  )}
+                </div>
               </div>
             </div>
           )}

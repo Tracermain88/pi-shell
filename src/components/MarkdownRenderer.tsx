@@ -11,6 +11,7 @@
  */
 import React, { useMemo, useState } from 'react';
 import { Check, Copy, FileText } from 'lucide-react';
+import { MermaidBlock } from './MermaidBlock';
 
 export interface MarkdownRendererProps {
   text: string;
@@ -562,6 +563,9 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
     <div className="space-y-2.5 text-[14px] leading-7 text-zinc-800 select-text">
       {blocks.map((block, idx) => {
         if (block.type === 'code') {
+          if (block.lang.toLowerCase() === 'mermaid') {
+            return <MermaidBlock key={idx} code={block.value} />;
+          }
           return (
             <div
               key={idx}

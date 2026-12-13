@@ -1004,6 +1004,20 @@ export interface PiShellApi {
     targetPath: string,
     tool: 'vscode' | 'terminal' | 'explorer'
   ) => Promise<{ success: boolean; error?: string }>;
+  getWebSearchConfig?: () => Promise<WebSearchConfigStatus>;
+  saveWebSearchConfig?: (opts: {
+    provider: 'free' | 'bocha' | 'tavily' | 'brave';
+    apiKey?: string;
+    clearKey?: boolean;
+  }) => Promise<{ success: boolean; status: WebSearchConfigStatus; error?: string }>;
+}
+
+/** 联网搜索可选服务商配置状态（脱敏返回，绝不含明文 Key） */
+export interface WebSearchConfigStatus {
+  provider: 'free' | 'bocha' | 'tavily' | 'brave';
+  configured: boolean;
+  maskedKey: string;
+  configPath: string;
 }
 
 /** 原生 .jsonl 全文检索命中条目 */

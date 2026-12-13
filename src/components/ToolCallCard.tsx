@@ -10,14 +10,19 @@
 import React, { useMemo, useState } from 'react';
 import { diffLines } from 'diff';
 import {
+  Bot,
   Check,
   ChevronDown,
   ChevronRight,
+  ClipboardCheck,
   Eye,
   FileDiff,
   FilePlus2,
   FileText,
+  Globe,
+  HelpCircle,
   Loader2,
+  Search,
   Terminal,
   Wrench,
   XCircle,
@@ -55,7 +60,18 @@ function getToolMeta(toolName: string): { icon: React.ReactNode; label: string }
     case 'edit':
       return { icon: <FileDiff className="w-3.5 h-3.5 text-blue-600" />, label: '编辑' };
     case 'bash':
+    case 'powershell':
       return { icon: <Terminal className="w-3.5 h-3.5 text-zinc-600" />, label: '终端' };
+    case 'web_search':
+      return { icon: <Search className="w-3.5 h-3.5 text-blue-600" />, label: '联网搜索' };
+    case 'web_fetch':
+      return { icon: <Globe className="w-3.5 h-3.5 text-sky-600" />, label: '抓取网页' };
+    case 'run_subagent':
+      return { icon: <Bot className="w-3.5 h-3.5 text-violet-600" />, label: '只读子代理' };
+    case 'ask_question':
+      return { icon: <HelpCircle className="w-3.5 h-3.5 text-zinc-700" />, label: '方案询问' };
+    case 'submit_plan':
+      return { icon: <ClipboardCheck className="w-3.5 h-3.5 text-amber-600" />, label: '规划审批' };
     default:
       return { icon: <Wrench className="w-3.5 h-3.5 text-zinc-500" />, label: toolName };
   }
@@ -80,8 +96,22 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = ({
   }, [toolName, args]);
 
   const summaryTarget = useMemo(() => {
-    if (toolName === 'bash') {
+    if (toolName === 'bash' || toolName === 'powershell') {
       return pickStr(args, ['command', 'cmd']);
+    }
+    if (toolName === 'web_search') {
+      return pickStr(args, ['query']);
+    }
+    if (toolName === 'web_fetch') {
+      return pickStr(args, ['url']);
+    }
+    if (toolName === 'run_subagent') {
+      const role = pickStr(args, ['role']);
+      const task = pickStr(args, ['task']).slice(0, 56);
+      return role && task ? `${role} · ${task}` : role || task;
+    }
+    if (toolName === 'submit_plan') {
+      return pickStr(args, ['title']);
     }
     const filePath = pickStr(args, ['path', 'file_path', 'filePath', 'file']);
     if (filePath) return filePath;

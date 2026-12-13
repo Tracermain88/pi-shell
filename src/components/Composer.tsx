@@ -18,6 +18,7 @@ import {
   AtSign,
   Check,
   ChevronDown,
+  ClipboardCheck,
   FileCode2,
   FileText,
   FolderSearch,
@@ -25,12 +26,14 @@ import {
   RefreshCw,
   Search,
   Settings,
+  Shield,
   Slash,
   Sparkles,
   Square,
   Trash2,
   Upload,
   X,
+  Zap,
 } from 'lucide-react';
 import type {
   ComposerAttachment,
@@ -101,6 +104,10 @@ export interface ComposerProps {
   onAbortBash?: () => void;
   /** 当前会话/工作区唯一键（切会话或切工作区时自动清空待发送附件，防跨项目误发） */
   sessionScopeKey?: string;
+  /** Pi 原生安全护栏与只读规划模式（由 safety-and-plan.ts 扩展驱动） */
+  safetyMode?: 'auto' | 'guard' | 'plan';
+  /** 切换安全与规划模式回调（通过 /mode auto|guard|plan 0 Token 生效） */
+  onSelectSafetyMode?: (mode: 'auto' | 'guard' | 'plan') => void;
   /** 点击已添加的文件附件直接在右侧预览 */
   onPreviewFile?: (filePath: string) => void;
 }
@@ -316,6 +323,8 @@ export const Composer: React.FC<ComposerProps> = ({
   onRunUserBash,
   onAbortBash,
   sessionScopeKey,
+  safetyMode = 'auto',
+  onSelectSafetyMode,
   onPreviewFile,
 }) => {
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
@@ -333,8 +342,8 @@ export const Composer: React.FC<ComposerProps> = ({
   const [workspaceMatches, setWorkspaceMatches] = useState<string[]>([]);
   const [activeMenuIdx, setActiveMenuIdx] = useState<number>(0);
 
-  // 底部内聚微下拉菜单开关（'model' | 'thinking' | null）
-  const [openDropdown, setOpenDropdown] = useState<'model' | 'thinking' | null>(null);
+  // 底部内聚微下拉菜单开关（'model' | 'thinking' | 'mode' | null）
+  const [openDropdown, setOpenDropdown] = useState<'model' | 'thinking' | 'mode' | null>(null);
   const [modelSearch, setModelSearch] = useState('');
   const [isRefreshingModels, setIsRefreshingModels] = useState(false);
 
@@ -856,7 +865,9 @@ export const Composer: React.FC<ComposerProps> = ({
   const hasQueue = steeringQueue.length > 0 || followUpQueue.length > 0;
   const imageAttachments = attachments.filter((a) => a.kind === 'image');
   const fileAttachments = attachments.filter((a) => a.kind === 'file');
-  const extStatusEntries = extensionStatuses ? Object.entries(extensionStatuses) : [];
+  const extStatusEntries = extensionStatuses
+    ? Object.entries(extensionStatuses).filter(([k]) => k !== 'pi-shell-mode')
+    : [];
 
   // 弹层弹出方向：沉底时向上弹出避免溢出底边，居中首屏时向下自然展开
   const popoverPositionClass =
@@ -1023,7 +1034,9 @@ export const Composer: React.FC<ComposerProps> = ({
             ? 'bg-white border-zinc-400 shadow-[0_2px_14px_rgba(0,0,0,0.06)]'
             : userBashDraft
               ? 'bg-white border-amber-300/90 shadow-[0_2px_12px_rgba(245,158,11,0.06)]'
-              : 'border-zinc-200/90 focus-within:bg-white focus-within:border-zinc-300 focus-within:shadow-[0_2px_12px_rgba(0,0,0,0.04)]'
+              : safetyMode === 'plan'
+                ? 'bg-white border-indigo-300/90 shadow-[0_2px_12px_rgba(99,102,241,0.06)]'
+                : 'border-zinc-200/90 focus-within:bg-white focus-within:border-zinc-300 focus-within:shadow-[0_2px_12px_rgba(0,0,0,0.04)]'
         }`}
       >
         {/* 识别到 `!` / `!!` 快捷终端命令时的极简顶部模式提示 */}
@@ -1040,6 +1053,26 @@ export const Composer: React.FC<ComposerProps> = ({
               </span>
             </span>
             <span className="text-[10.5px] text-zinc-400">Enter 运行</span>
+          </div>
+        )}
+        {/* 只读规划模式 (Plan) 顶部极简提示条 */}
+        {!userBashDraft && safetyMode === 'plan' && (
+          <div className="px-3.5 pt-2.5 pb-0.5 flex items-center justify-between gap-2 text-[11px] select-none">
+            <span className="inline-flex items-center gap-1.5 font-medium text-indigo-700 min-w-0">
+              <ClipboardCheck className="w-3.5 h-3.5 shrink-0 text-indigo-600" />
+              <span className="truncate">
+                只读规划模式 (Plan) · AI 仅调研并提交方案，批准后自动解锁写入
+              </span>
+            </span>
+            {onSelectSafetyMode && (
+              <button
+                type="button"
+                onClick={() => onSelectSafetyMode('auto')}
+                className="shrink-0 text-[10.5px] text-indigo-600 hover:text-indigo-800 hover:underline cursor-pointer"
+              >
+                退出规划
+              </button>
+            )}
           </div>
         )}
         {/* 拖入文件时的虚线高亮提示层 */}
@@ -1384,6 +1417,106 @@ export const Composer: React.FC<ComposerProps> = ({
                 </div>
               )}
             </div>
+
+            {/* 安全护栏与只读规划模式微下拉（/mode auto | guard | plan） */}
+            {onSelectSafetyMode && (
+              <div className="relative shrink-0">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setOpenDropdown((cur) => (cur === 'mode' ? null : 'mode'))
+                  }
+                  className={`inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[12px] transition-colors cursor-pointer ${
+                    safetyMode === 'plan'
+                      ? 'bg-indigo-50/90 text-indigo-700 border border-indigo-200/80 hover:bg-indigo-100/80 font-medium'
+                      : safetyMode === 'guard'
+                        ? 'bg-amber-50/90 text-amber-800 border border-amber-200/80 hover:bg-amber-100/80 font-medium'
+                        : openDropdown === 'mode'
+                          ? 'bg-zinc-200/70 text-zinc-900 font-medium'
+                          : 'text-zinc-500 hover:bg-zinc-200/60 hover:text-zinc-900'
+                  }`}
+                  title="切换执行权限模式（/mode auto · guard · plan）"
+                  data-testid="safety-mode-trigger"
+                >
+                  {safetyMode === 'plan' ? (
+                    <ClipboardCheck className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                  ) : safetyMode === 'guard' ? (
+                    <Shield className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                  ) : (
+                    <Zap className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                  )}
+                  <span>
+                    {safetyMode === 'plan' ? '规划' : safetyMode === 'guard' ? '护栏' : '全自动'}
+                  </span>
+                  <ChevronDown className="w-3 h-3 opacity-60 shrink-0" />
+                </button>
+
+                {openDropdown === 'mode' && (
+                  <div
+                    className={`pi-popover-enter absolute ${microDropdownPositionClass} left-0 w-60 rounded-xl bg-white border border-zinc-200/90 shadow-lg py-1 z-40`}
+                  >
+                    {(
+                      [
+                        {
+                          id: 'auto' as const,
+                          label: '全自动',
+                          desc: '自由读写执行，零弹窗打断',
+                          Icon: Zap,
+                          iconColor: 'text-zinc-500',
+                        },
+                        {
+                          id: 'guard' as const,
+                          label: '护栏模式',
+                          desc: '高危命令与跨工作区修改前弹窗确认',
+                          Icon: Shield,
+                          iconColor: 'text-amber-600',
+                        },
+                        {
+                          id: 'plan' as const,
+                          label: '只读规划 (Plan)',
+                          desc: '物理锁定只读，提交方案批准后解锁',
+                          Icon: ClipboardCheck,
+                          iconColor: 'text-indigo-600',
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const isCurrent = safetyMode === opt.id;
+                      const OptIcon = opt.Icon;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            onSelectSafetyMode(opt.id);
+                            setOpenDropdown(null);
+                          }}
+                          className={`w-full px-3 py-2 text-left flex items-start justify-between gap-2 transition-colors cursor-pointer ${
+                            isCurrent ? 'bg-zinc-100/90' : 'hover:bg-zinc-50'
+                          }`}
+                        >
+                          <div className="flex items-start gap-2 min-w-0">
+                            <OptIcon className={`w-3.5 h-3.5 mt-0.5 shrink-0 ${opt.iconColor}`} />
+                            <div className="min-w-0">
+                              <div
+                                className={`text-[12px] leading-tight ${
+                                  isCurrent ? 'font-semibold text-zinc-900' : 'font-medium text-zinc-700'
+                                }`}
+                              >
+                                {opt.label}
+                              </div>
+                              <div className="text-[10.5px] text-zinc-400 leading-snug mt-0.5">
+                                {opt.desc}
+                              </div>
+                            </div>
+                          </div>
+                          {isCurrent && <Check className="w-3.5 h-3.5 text-zinc-900 shrink-0 mt-0.5" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* 右侧一组：速度/缓存命中/上下文遥测微标 + 32x32 圆形发送/运行控制按钮 */}

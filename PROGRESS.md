@@ -193,6 +193,22 @@
   - 修复点击当前活跃会话/通知误清流式状态、切会话未清扩展弹窗与附件、`liveTelemetryStore` 在 `agent_settled` 收口、`TracePanoramaView` 渲染期调父 `setState`、右键菜单支持密码框粘贴、检查点发消息前 `await`（限 1.8s）与点击外部关闭、以及 `MarkdownRenderer` 不再误把 `Node.js`/`Next.js` 当成文件胶囊；
   - 全部通过 4 套自动化回归测试（`POOL_TEST_ALL_PASS=true`、`BACKEND_6UPGRADES_PASS=true`、`AUDIT_FIXES_ALL_PASS=true`、`QA_6UPGRADES_PASS=true`、`qa-trace-redesign` 6/6 PASS），升级至 **`v1.2.0`** 并发布至 GitHub。
 
+### 第十五阶段：五大旗舰纯原生扩展与可视化协作升级（零私有数据库 · 零私改 System Prompt）
+- [x] **交互选择题澄清卡片（`templates/extensions/ask-question.ts` / `ExtensionUiHost.tsx`）**：
+  - 对标 Antigravity `ask_question` / Claude Code `AskUserQuestion`，通过官方 `pi.registerTool("ask_question")` 注册结构化决策工具；在桌面端通过官方 RPC `ctx.ui.input` 协议封装渲染为支持单选/多选、`✨ 推荐` 标签与自定义补充输入的极简决策卡片，在纯终端 `pi` 下自动降级为原生 `ctx.ui.select`。
+- [x] **联网搜索与纯净网页正文抓取（`templates/extensions/web-tools.ts` / `promptTemplatesAndApps.ts` / `SettingsModal.tsx`）**：
+  - `web_fetch` 完全免配置、零费用，自动提取 `<main>`/`<article>` 并清洗 `<script>`/`<style>`/`<nav>` 为清爽 Markdown 正文；
+  - `web_search` 采用双档架构：开箱默认免配置免费开放源（Bing RSS / DuckDuckGo 静态页回退），同时在 `设置 → 扩展与习惯` 提供「联网搜索服务 (web_search)」卡片按需升级 **博查 Bocha / Tavily / Brave Search** API Key（落盘 D 盘 `pi-shell-web-search.json`，后端严格脱敏展示绝不返明文）。
+- [x] **独立只读子代理外包工具（`templates/extensions/subagent.ts`）**：
+  - 注册 `run_subagent` 工具，拉起独立隔离原生子进程（`pi --mode json --no-session --tools read,grep,find,ls`）完成大规模仓库调研与代码审查，仅将精炼结论返还主会话以保护 Prompt 缓存命中率，内置 `PI_SUBAGENT_DEPTH=1` 防套娃递归锁与中断信号联动清理。
+- [x] **纯原生「Plan 只读规划模式 + 高危操作安全护栏」（`templates/extensions/safety-and-plan.ts` / `Composer.tsx` / `ExtensionUiHost.tsx`）**：
+  - 注册零 Token 原生命令 `/mode auto | guard | plan` 并同步底部极简模式微下拉胶囊（`全自动` / `护栏` / `规划`）；
+  - `plan` 模式通过官方 `pi.setActiveTools()` 从工具层物理锁定为只读，模型调研完调用 `submit_plan` 弹出结构化实施计划审批卡片，点击「批准并开始执行」后自动恢复读写工具；
+  - `guard` 模式通过官方 `tool_call` 前置拦截高危终端命令（`rm -rf` / `git reset --hard` / `git push -f` / `DROP TABLE` 等）与跨工作区写入，弹出红盾「安全护栏拦截」确认框放行或拒绝。
+- [x] **Mermaid 流程图 / 思维导图 / 时序图原生矢量渲染（`src/components/MermaidBlock.tsx` / `MarkdownRenderer.tsx`）**：
+  - 采用动态 `import('mermaid')` 独立分包（首屏体积零膨胀）+ `securityLevel: 'strict'`，对话内 ` ```mermaid ` 自动渲染为高清 SVG，内置「图表 | 源码」切换、全屏缩放灯箱、一键复制与导出 SVG；
+  - 同步优化 `ToolCallCard.tsx` 与 `TaskStepsTracker.tsx` 对五大新工具的中文摘要识别；通过真实 Pi RPC 6 扩展 0 报错加载验证（`VERIFY_5EXTENSIONS_ALL_PASS=true`）、`1280×820` 全套 Playwright 视觉交互验证（`QA_5AGENT_TOOLS_PASS=true`、`Overflow: 0`、`ConsoleErrors: 0`）及既有审计回归全绿（`AUDIT_FIXES_ALL_PASS=true`）。
+
 ---
 
 ## 🚧 后续可选演进方向

@@ -1572,6 +1572,24 @@ export function App() {
     }
   };
 
+  /** 切换 Pi 原生安全与只读规划模式（通过 safety-and-plan.ts 注册的 /mode 指令，0 Token 即刻生效） */
+  const activeSafetyMode: 'auto' | 'guard' | 'plan' =
+    extensionStatuses['pi-shell-mode'] === 'plan'
+      ? 'plan'
+      : extensionStatuses['pi-shell-mode'] === 'guard'
+        ? 'guard'
+        : 'auto';
+
+  const handleSelectSafetyMode = async (mode: 'auto' | 'guard' | 'plan') => {
+    setExtensionStatuses((prev) => ({ ...prev, 'pi-shell-mode': mode }));
+    if (!api) return;
+    try {
+      await api.sendCommand({ type: 'prompt', message: `/mode ${mode}` });
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '切换运行模式失败', 'error');
+    }
+  };
+
   /** 执行 Pi 官方原生 `!` / `!!` 快捷终端命令（直连 RPC `bash` 指令，流式输出并落盘） */
   const handleRunUserBash = async (command: string, excludeFromContext: boolean) => {
     if (!api || !command.trim()) return;
@@ -2154,6 +2172,8 @@ export function App() {
                   onRunUserBash={(cmd, ex) => void handleRunUserBash(cmd, ex)}
                   onAbortBash={() => void handleAbortBash()}
                   sessionScopeKey={`${runtime.cwd}::${sessionState?.sessionId || 'new'}`}
+                  safetyMode={activeSafetyMode}
+                  onSelectSafetyMode={(mode) => void handleSelectSafetyMode(mode)}
                   onPreviewFile={handlePreviewFile}
                 />
               </div>

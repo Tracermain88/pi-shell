@@ -46,9 +46,11 @@ import {
 } from './gitWorktrees';
 import {
   deletePromptTemplate,
+  getWebSearchConfigStatus,
   listPromptTemplates,
   openInExternalTool,
   savePromptTemplate,
+  saveWebSearchConfig,
 } from './promptTemplatesAndApps';
 import {
   addWorkspace,
@@ -146,7 +148,14 @@ function getDefaultWorkspaceDir(): string {
 
 /** 首次运行自动补齐 Pi 原生扩展与技能模板（若用户已有自定义版本则不覆盖） */
 function ensureBundledExtensions(): void {
-  const extNames = ['task-steps.ts', 'builtin-browser.ts'];
+  const extNames = [
+    'task-steps.ts',
+    'builtin-browser.ts',
+    'ask-question.ts',
+    'web-tools.ts',
+    'subagent.ts',
+    'safety-and-plan.ts',
+  ];
   const skillNames = ['ui-browser-verify'];
   try {
     const agentDir = resolvePiAgentDir();
@@ -802,6 +811,21 @@ function registerIpcHandlers(): void {
     async (_e, targetPath: string, tool: 'vscode' | 'terminal' | 'explorer') => {
       const resolved = targetPath || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
       return openInExternalTool(resolved, tool);
+    }
+  );
+
+  // --- 15. 联网搜索服务商与可选 API Key 配置（供原生 web-tools.ts 扩展即时读取） ---
+  ipcMain.handle('pi:get-web-search-config', async () => {
+    return getWebSearchConfigStatus();
+  });
+
+  ipcMain.handle(
+    'pi:save-web-search-config',
+    async (
+      _e,
+      opts: { provider: 'free' | 'bocha' | 'tavily' | 'brave'; apiKey?: string; clearKey?: boolean }
+    ) => {
+      return saveWebSearchConfig(opts);
     }
   );
 }
