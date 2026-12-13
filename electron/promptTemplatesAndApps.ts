@@ -1,0 +1,251 @@
+/**
+ * ============================================================
+ * 【模块说明】Pi 原生 Prompt 模板库（prompts/*.md）与外部工具一键接力（electron/promptTemplatesAndApps.ts）
+ * 【核心职责】
+ *   1. 管理 PI_CODING_AGENT_DIR/prompts/*.md 原生斜杠指令模板（写入即可在输入框输入 `/模板名` 原生触发）；
+ *   2. Windows 外部开发工具接力：一键在 VS Code / Windows Terminal / 资源管理器中打开工作区或文件。
+ * ============================================================
+ */
+import { spawn } from 'child_process';
+import fs from 'fs';
+import path from 'path';
+import { shell } from 'electron';
+import { resolvePiAgentDir } from './piRpcBridge';
+
+export interface NativePromptTemplate {
+  name: string;
+  fileName: string;
+  filePath: string;
+  description: string;
+  content: string;
+  updatedAt: number;
+}
+
+function getPromptsDir(): string {
+  const dir = path.join(resolvePiAgentDir(), 'prompts');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+/** 清理模板文件名，保持与 Pi 原生 /斜杠命令完全兼容 */
+function sanitizeTemplateName(raw: string): string {
+  return raw
+    .trim()
+    .replace(/\.md$/i, '')
+    .replace(/[/\\:*?"<>|\s]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+}
+
+/** 从 Markdown 正文首行提取简短描述（跳过 YAML frontmatter） */
+function extractPromptDescription(content: string): string {
+  const cleaned = content.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, '').trim();
+  const firstLine = cleaned.split(/\r?\n/).find((l) => l.trim().length > 0) || '';
+  return firstLine.replace(/^#+\s*/, '').trim().slice(0, 80);
+}
+
+/** 列出 PI_CODING_AGENT_DIR/prompts/ 下所有原生 .md 指令模板 */
+export function listPromptTemplates(): NativePromptTemplate[] {
+  const dir = getPromptsDir();
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const list: NativePromptTemplate[] = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.md')) continue;
+    const filePath = path.join(dir, entry.name);
+    try {
+      const stat = fs.statSync(filePath);
+      const content = fs.readFileSync(filePath, 'utf8');
+      list.push({
+        name: entry.name.replace(/\.md$/i, ''),
+        fileName: entry.name,
+        filePath,
+        description: extractPromptDescription(content) || '无描述',
+        content,
+        updatedAt: stat.mtimeMs,
+      });
+    } catch {
+      // 忽略单文件读取错误
+    }
+  }
+
+  list.sort((a, b) => a.name.localeCompare(b.name, 'zh-Hans-CN'));
+  return list;
+}
+
+/** 新建或更新一条原生 Prompt 模板（写入 <agent-dir>/prompts/<name>.md） */
+export function savePromptTemplate(
+  rawName: string,
+  content: string,
+  previousFileName?: string
+): { success: boolean; template?: NativePromptTemplate; error?: string } {
+  const cleanName = sanitizeTemplateName(rawName);
+  if (!cleanName) {
+    return { success: false, error: '请输入合法的模板名称（如 review、explain）' };
+  }
+  const dir = getPromptsDir();
+  const fileName = `${cleanName}.md`;
+  const filePath = path.join(dir, fileName);
+
+  try {
+    fs.writeFileSync(filePath, content, 'utf8');
+    if (previousFileName && previousFileName !== fileName) {
+      const oldPath = path.join(dir, path.basename(previousFileName));
+      if (fs.existsSync(oldPath)) {
+        fs.unlinkSync(oldPath);
+      }
+    }
+    const stat = fs.statSync(filePath);
+    return {
+      success: true,
+      template: {
+        name: cleanName,
+        fileName,
+        filePath,
+        description: extractPromptDescription(content) || '无描述',
+        content,
+        updatedAt: stat.mtimeMs,
+      },
+    };
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : '保存模板失败',
+    };
+  }
+}
+
+/** 删除原生 Prompt 模板（移入回收站防误删） */
+export async function deletePromptTemplate(
+  fileName: string
+): Promise<{ success: boolean; error?: string }> {
+  const dir = getPromptsDir();
+  const target = path.join(dir, path.basename(fileName));
+  if (!fs.existsSync(target)) {
+    return { success: true };
+  }
+  try {
+    await shell.trashItem(target);
+    return { success: true };
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : '删除模板失败',
+    };
+  }
+}
+
+// ============================================================
+// Windows 外部开发工具一键接力（VS Code / Terminal / Explorer）
+// ============================================================
+function findVsCodeExecutable(): string | null {
+  const localAppData = process.env.LOCALAPPDATA || '';
+  const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
+  const candidates = [
+    path.join(localAppData, 'Programs', 'Microsoft VS Code', 'Code.exe'),
+    path.join(programFiles, 'Microsoft VS Code', 'Code.exe'),
+    'D:\\Microsoft VS Code\\Code.exe',
+  ];
+  for (const c of candidates) {
+    if (c && fs.existsSync(c)) return c;
+  }
+
+  // 从 PATH 查找 code.cmd / code.exe
+  const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  for (const d of pathDirs) {
+    for (const bin of ['code.cmd', 'code.exe']) {
+      const full = path.join(d, bin);
+      if (fs.existsSync(full)) return full;
+    }
+  }
+  return null;
+}
+
+function findWindowsTerminalExecutable(): string | null {
+  const localAppData = process.env.LOCALAPPDATA || '';
+  const wtAlias = path.join(localAppData, 'Microsoft', 'WindowsApps', 'wt.exe');
+  if (fs.existsSync(wtAlias)) return wtAlias;
+  return null;
+}
+
+export async function openInExternalTool(
+  targetPath: string,
+  tool: 'vscode' | 'terminal' | 'explorer'
+): Promise<{ success: boolean; error?: string }> {
+  if (!targetPath || !fs.existsSync(targetPath)) {
+    return { success: false, error: '目标目录或文件不存在' };
+  }
+
+  const stat = fs.statSync(targetPath);
+  const dirPath = stat.isDirectory() ? targetPath : path.dirname(targetPath);
+
+  if (tool === 'explorer') {
+    if (stat.isDirectory()) {
+      const err = await shell.openPath(dirPath);
+      return err ? { success: false, error: err } : { success: true };
+    }
+    shell.showItemInFolder(targetPath);
+    return { success: true };
+  }
+
+  if (tool === 'vscode') {
+    const codeBin = findVsCodeExecutable();
+    if (!codeBin) {
+      return { success: false, error: '未在本机检测到 VS Code，请确认已安装或已加入 PATH' };
+    }
+    try {
+      const child = spawn(codeBin, [targetPath], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+        shell: codeBin.toLowerCase().endsWith('.cmd'),
+      });
+      child.unref();
+      return { success: true };
+    } catch (err) {
+      return {
+        success: false,
+        error: err instanceof Error ? err.message : '启动 VS Code 失败',
+      };
+    }
+  }
+
+  // terminal：优先 Windows Terminal (wt.exe)，回退 D 盘 Git Bash 或 PowerShell
+  const wtBin = findWindowsTerminalExecutable();
+  if (wtBin) {
+    try {
+      const child = spawn(wtBin, ['-d', dirPath], {
+        detached: true,
+        stdio: 'ignore',
+      });
+      child.unref();
+      return { success: true };
+    } catch {
+      // 回退 PowerShell
+    }
+  }
+
+  try {
+    const child = spawn(
+      'cmd.exe',
+      ['/c', 'start', '""', 'powershell.exe', '-NoExit', '-Command', `Set-Location -LiteralPath '${dirPath.replace(/'/g, "''")}'`],
+      {
+        cwd: dirPath,
+        detached: true,
+        stdio: 'ignore',
+      }
+    );
+    child.unref();
+    return { success: true };
+  } catch (err) {
+    return {
+      success: false,
+      error: err instanceof Error ? err.message : '打开外部终端失败',
+    };
+  }
+}

@@ -49,6 +49,7 @@ import type {
   BridgeRuntimeInfo,
   FetchProviderModelsResult,
   LiveDiscoveredModel,
+  NativePromptTemplate,
   PiEnvironmentSnapshot,
   PiMcpExposure,
   PiModel,
@@ -275,6 +276,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [agentsMdDraft, setAgentsMdDraft] = useState('');
   const [agentsMdOriginal, setAgentsMdOriginal] = useState('');
   const [isSavingAgentsMd, setIsSavingAgentsMd] = useState(false);
+  // Pi 原生 Prompt 模板库（<agent-dir>/prompts/*.md）
+  const [promptTemplates, setPromptTemplates] = useState<NativePromptTemplate[]>([]);
+  const [editingPromptFile, setEditingPromptFile] = useState<string | null>(null);
+  const [promptNameDraft, setPromptNameDraft] = useState('');
+  const [promptContentDraft, setPromptContentDraft] = useState('');
+  const [isPromptEditorOpen, setIsPromptEditorOpen] = useState(false);
+  const [isSavingPrompt, setIsSavingPrompt] = useState(false);
   const [extFeedback, setExtFeedback] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -361,6 +369,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         const doc = await bridge.getGlobalAgentsMd();
         setAgentsMdDraft(doc.content || '');
         setAgentsMdOriginal(doc.content || '');
+      }
+      if (bridge?.listPromptTemplates) {
+        const templates = await bridge.listPromptTemplates();
+        setPromptTemplates(Array.isArray(templates) ? templates : []);
       }
     } catch {
       // 忽略异常
@@ -460,6 +472,76 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       });
     } finally {
       setIsSavingAgentsMd(false);
+    }
+  };
+
+  /** 打开新建或编辑原生 Prompt 模板表单 */
+  const handleStartNewPromptTemplate = (preset?: { name: string; content: string }) => {
+    setEditingPromptFile(null);
+    setPromptNameDraft(preset?.name || '');
+    setPromptContentDraft(preset?.content || '');
+    setIsPromptEditorOpen(true);
+    setExtFeedback(null);
+  };
+
+  const handleEditPromptTemplate = (tpl: NativePromptTemplate) => {
+    setEditingPromptFile(tpl.fileName);
+    setPromptNameDraft(tpl.name);
+    setPromptContentDraft(tpl.content);
+    setIsPromptEditorOpen(true);
+    setExtFeedback(null);
+  };
+
+  const handleSavePromptTemplate = async () => {
+    const cleanName = promptNameDraft.trim();
+    if (!cleanName || !promptContentDraft.trim()) {
+      setExtFeedback({ type: 'error', text: '请填写模板名称与指令正文' });
+      return;
+    }
+    setIsSavingPrompt(true);
+    setExtFeedback(null);
+    try {
+      const bridge = getShellBridge();
+      if (bridge?.savePromptTemplate) {
+        const res = await bridge.savePromptTemplate(
+          cleanName,
+          promptContentDraft,
+          editingPromptFile || undefined
+        );
+        if (!res.success) {
+          setExtFeedback({ type: 'error', text: res.error || '保存指令模板失败' });
+          return;
+        }
+        setIsPromptEditorOpen(false);
+        await refreshExtensionsState();
+        onProvidersChanged();
+        setExtFeedback({
+          type: 'success',
+          text: `已保存模板 /${res.template?.name || cleanName}（在输入框输入 / 即可直接唤出）`,
+        });
+      }
+    } catch (err) {
+      setExtFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : '保存指令模板失败',
+      });
+    } finally {
+      setIsSavingPrompt(false);
+    }
+  };
+
+  const handleDeletePromptTemplate = async (tpl: NativePromptTemplate) => {
+    const bridge = getShellBridge();
+    if (!bridge?.deletePromptTemplate) return;
+    setExtFeedback(null);
+    const res = await bridge.deletePromptTemplate(tpl.fileName);
+    if (res.success) {
+      if (editingPromptFile === tpl.fileName) setIsPromptEditorOpen(false);
+      await refreshExtensionsState();
+      onProvidersChanged();
+      setExtFeedback({ type: 'success', text: `已将模板 /${tpl.name} 移入回收站` });
+    } else {
+      setExtFeedback({ type: 'error', text: res.error || '删除模板失败' });
     }
   };
 
@@ -2273,6 +2355,139 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     className="w-full rounded-lg border border-zinc-200/90 bg-[#FAFAFA] focus:bg-white focus:border-zinc-400 outline-none p-3 text-[12px] font-mono text-zinc-800 leading-relaxed resize-y"
                   />
                 </div>
+              </div>
+
+              {/* 4. 原生指令模板库（PI_CODING_AGENT_DIR/prompts/*.md） */}
+              <div className="rounded-xl border border-[#ECECEE] bg-white overflow-hidden">
+                <div className="px-4 py-3 border-b border-[#F1F2F4] flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Terminal className="w-4 h-4 text-zinc-600 shrink-0" />
+                    <span className="text-[13px] font-medium text-[#18181B] truncate">
+                      原生指令模板 (prompts/*.md)
+                    </span>
+                    <span className="text-[11px] font-mono text-zinc-400 shrink-0">
+                      {promptTemplates.length}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {promptTemplates.length === 0 && !isPromptEditorOpen && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleStartNewPromptTemplate({
+                            name: 'review',
+                            content:
+                              '请审查当前工作区最近的改动（可通过 git diff 查看），重点指出：\n1. 潜在 Bug、空值边界与并发风险\n2. 性能或安全隐患\n3. 给出简洁、可直接落地的修复建议',
+                          })
+                        }
+                        className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg bg-[#F8F9FA] border border-zinc-200 hover:bg-zinc-100 text-[11.5px] text-zinc-700 cursor-pointer transition-colors"
+                      >
+                        <Sparkles className="w-3 h-3 text-zinc-500" />
+                        <span>示例 /review</span>
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => handleStartNewPromptTemplate()}
+                      className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg bg-[#18181B] hover:bg-zinc-800 text-white text-[11.5px] font-medium cursor-pointer transition-colors"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <span>新建模板</span>
+                    </button>
+                  </div>
+                </div>
+
+                {isPromptEditorOpen && (
+                  <div className="p-3.5 border-b border-[#F1F2F4] bg-[#FAFAFB] space-y-2.5">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[12px] font-mono text-zinc-400">/</span>
+                      <input
+                        type="text"
+                        value={promptNameDraft}
+                        onChange={(e) => setPromptNameDraft(e.target.value)}
+                        placeholder="模板命令名（如 review、explain、refactor）"
+                        className="flex-1 h-8 px-2.5 rounded-lg bg-white border border-zinc-200 focus:border-zinc-400 outline-none text-[12px] font-mono text-zinc-900"
+                      />
+                    </div>
+                    <textarea
+                      value={promptContentDraft}
+                      onChange={(e) => setPromptContentDraft(e.target.value)}
+                      rows={4}
+                      placeholder="输入 Markdown 指令正文（支持使用 $@ 接收你在 /命令 后附带的补充说明）…"
+                      className="w-full rounded-lg border border-zinc-200 bg-white focus:border-zinc-400 outline-none p-2.5 text-[12px] font-mono text-zinc-800 leading-relaxed resize-y"
+                    />
+                    <div className="flex items-center justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setIsPromptEditorOpen(false)}
+                        className="h-7 px-2.5 rounded-lg border border-zinc-200 bg-white hover:bg-zinc-50 text-[11.5px] text-zinc-600 cursor-pointer"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isSavingPrompt}
+                        onClick={() => void handleSavePromptTemplate()}
+                        className="inline-flex items-center gap-1 h-7 px-3 rounded-lg bg-[#18181B] hover:bg-zinc-800 text-white text-[11.5px] font-medium disabled:opacity-40 cursor-pointer"
+                      >
+                        {isSavingPrompt ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <Save className="w-3 h-3" />
+                        )}
+                        <span>保存模板</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {promptTemplates.length === 0 ? (
+                  <div className="px-4 py-4 text-[12px] text-zinc-400">
+                    暂无自定义指令模板。新建保存为 <code className="font-mono text-zinc-600">prompts/名称.md</code> 后，可在对话输入框输入 <code className="font-mono text-zinc-600">/名称</code> 原生唤出。
+                  </div>
+                ) : (
+                  <div className="divide-y divide-[#F4F4F6]">
+                    {promptTemplates.map((tpl) => (
+                      <div
+                        key={tpl.fileName}
+                        className="px-4 py-2.5 flex items-center justify-between gap-3 hover:bg-[#FAFAFA] transition-colors"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-[12px] font-semibold text-zinc-900">
+                              /{tpl.name}
+                            </span>
+                            <span className="text-[11px] font-mono text-zinc-400 truncate">
+                              {tpl.fileName}
+                            </span>
+                          </div>
+                          <div className="text-[11.5px] text-zinc-500 truncate mt-0.5">
+                            {tpl.description}
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleEditPromptTemplate(tpl)}
+                            className="h-7 px-2 rounded-md border border-zinc-200 bg-white hover:bg-zinc-50 text-[11.5px] text-zinc-700 cursor-pointer"
+                          >
+                            编辑
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeletePromptTemplate(tpl)}
+                            className="p-1.5 rounded-md text-zinc-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
+                            title="移入回收站"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           )}

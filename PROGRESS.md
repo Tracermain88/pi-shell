@@ -165,6 +165,21 @@
   - 直连 Pi 官方 RPC `bash` / `abort_bash` 协议与 `bash_execution_update`（`delta`）实时流：输入 `!命令` 执行并纳入下一轮对话上下文，输入 `!!命令` 仅本地运行不占 AI 上下文；输入框展示清晰模式条与「停止命令」按钮，消息流渲染实时输出卡片与落盘结果（含 `仅本地` 徽标与彩色退出码）；
   - 通过后端实测（`gitChanges.js`、`PiWorkerPool` 并发状态机、真实 Pi RPC `bash`/`abort_bash`）与 `1280×820` 全窗口 Playwright 交互视觉验收（`ConsoleErrors: 0`、`Overflow: 0`）。
 
+### 第十三阶段：对标旗舰桌面 Agent 的 6 项纯原生进阶打磨
+- [x] **零依赖 GFM Markdown 渲染与柔和代码语法高亮（`src/components/MarkdownRenderer.tsx` / `MessageList.tsx`）**：
+  - 完整支持 GFM 对齐表格、分级标题（`#`~`####`）、有序/无序与任务复选列表、引用块、分割线、加粗/斜体/删除线与多语言代码块语法高亮（含 Diff 红绿着色与一键复制），保留 `file://` 点击预览与链接内置浏览器跳转；零外部依赖、零 `dangerouslySetInnerHTML`。
+- [x] **全局快捷面板 `Ctrl+K` 与原生 `.jsonl` 全文历史检索（`electron/sessionScanner.ts` / `CommandPaletteModal.tsx`）**：
+  - 按 `Ctrl+K` 或点侧边栏检索图标呼出极简命令浮层，直接读取原生 `.jsonl` 检索全部历史会话标题与正文命中片段（零私有数据库），同时支持一键触发常用动作、切换工作区与模糊切模型。
+- [x] **气泡悬停「编辑重发」与零污染纯 Git 轮次代码检查点回滚（`electron/gitCheckpoints.ts` / `MessageList.tsx` / `App.tsx`）**：
+  - 每次在 Git 仓库发送提问前，通过 D 盘临时 `GIT_INDEX_FILE` + `git write-tree` 生成无感只读快照（绝不污染 `git log`、`git stash` 与真实暂存区）；悬停用户消息可一键「编辑重发」（原生 `fork`）或展开检查点菜单选择「回滚代码并分叉对话」（自动先留保护快照，新增多余文件移入 Windows 回收站）。
+- [x] **D 盘 Git Worktree 并发隔离工作区（`electron/gitWorktrees.ts` / `SessionSidebar.tsx` / `GitChangesDrawer.tsx`）**：
+  - Git 仓库下侧边栏「新建对话」旁提供隔离分支按钮，通过标准 `git worktree add` 在 D 盘 `<agent-dir>/worktrees/` 开辟独立分支目录并发运行，彻底避免同仓多任务互覆盖；在右侧 Git 抽屉提供一键纯本地「合并回主分支」与内联确认清理。
+- [x] **外部开发工具一键接力（`electron/promptTemplatesAndApps.ts` / `SessionSidebar.tsx` / `GitChangesDrawer.tsx`）**：
+  - 在工作区下拉菜单、Git 抽屉顶栏及 `Ctrl+K` 面板提供一键打开 **VS Code / Windows Terminal (PowerShell 回退) / 资源管理器**，保持壳子轻盈不臃肿。
+- [x] **Pi 原生指令模板库管理（`electron/promptTemplatesAndApps.ts` / `SettingsModal.tsx`）**：
+  - 在 `设置 → 扩展与习惯` 新增 `原生指令模板 (prompts/*.md)` 卡片，支持新建、编辑、示例 `/review` 与回收站删除，保存后立即通过 Pi 原生 `/命令名` 生效；
+  - 全部通过真实临时 Git 仓库后端实测（`BACKEND_6UPGRADES_PASS=true`）与 `1280×820` Playwright 全窗口视觉交互验收（`QA_6UPGRADES_PASS=true`、`ConsoleErrors: 0`、`Overflow: 0`）。
+
 ---
 
 ## 🚧 后续可选演进方向

@@ -12,12 +12,15 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   Check,
+  Code2,
   Eye,
   FileDiff,
   GitBranch,
   GitCommitHorizontal,
+  GitMerge,
   Loader2,
   RefreshCw,
+  Trash2,
   Undo2,
   X,
 } from 'lucide-react';
@@ -26,6 +29,7 @@ import type {
   GitFileChangeKind,
   GitFileDiffResult,
   GitWorkspaceStatus,
+  GitWorktreeInfo,
 } from '../types/pi';
 
 export interface GitChangesDrawerProps {
@@ -39,6 +43,11 @@ export interface GitChangesDrawerProps {
   onClose: () => void;
   onPreviewFile: (filePath: string) => void;
   onNotify?: (message: string, type?: 'info' | 'warning' | 'error') => void;
+  /** 若当前工作区为 Pi 管理的隔离 Git Worktree，提供一键本地合并与清理 */
+  worktreeInfo?: GitWorktreeInfo | null;
+  onMergeWorktree?: () => void;
+  onRemoveWorktree?: () => void;
+  onOpenExternalTool?: (tool: 'vscode' | 'terminal' | 'explorer') => void;
 }
 
 function getStatusBadge(kind: GitFileChangeKind): { letter: string; cls: string; label: string } {
@@ -66,11 +75,16 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
   onClose,
   onPreviewFile,
   onNotify,
+  worktreeInfo = null,
+  onMergeWorktree,
+  onRemoveWorktree,
+  onOpenExternalTool,
 }) => {
   const [selectedRelPath, setSelectedRelPath] = useState<string | null>(null);
   const [diffResult, setDiffResult] = useState<GitFileDiffResult | null>(null);
   const [isLoadingDiff, setIsLoadingDiff] = useState(false);
   const [confirmDiscardPath, setConfirmDiscardPath] = useState<string | null>(null);
+  const [confirmRemoveWorktree, setConfirmRemoveWorktree] = useState(false);
   const [isDiscarding, setIsDiscarding] = useState(false);
   const [commitMessage, setCommitMessage] = useState('');
   const [isCommitting, setIsCommitting] = useState(false);
@@ -195,6 +209,16 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
+          {onOpenExternalTool && (
+            <button
+              type="button"
+              onClick={() => onOpenExternalTool('vscode')}
+              className="p-1.5 rounded-md text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 transition-colors cursor-pointer"
+              title="在 VS Code 中打开当前工作区"
+            >
+              <Code2 className="w-3.5 h-3.5" />
+            </button>
+          )}
           <button
             type="button"
             onClick={onRefresh}
@@ -213,6 +237,59 @@ export const GitChangesDrawer: React.FC<GitChangesDrawerProps> = ({
           </button>
         </div>
       </div>
+
+      {/* 1b. 若处于 Pi 管理的隔离 Worktree 中，展示极简 32px 本地合并与清理条 */}
+      {worktreeInfo?.isManagedWorktree && (
+        <div className="h-8 px-3.5 border-b border-[#ECECEE] bg-[#FAFAFB] flex items-center justify-between gap-2 shrink-0 text-[11px]">
+          <span className="text-zinc-600 truncate">
+            隔离 Worktree · <span className="font-mono text-zinc-800">{worktreeInfo.branch}</span>
+          </span>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {onMergeWorktree && (
+              <button
+                type="button"
+                onClick={onMergeWorktree}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-zinc-900 hover:bg-zinc-800 text-white font-medium cursor-pointer transition-colors"
+                title={`将此 Worktree 的本地提交合并回主分支 ${worktreeInfo.mainBranch}（仅本地操作，绝不推送）`}
+              >
+                <GitMerge className="w-3 h-3" />
+                <span>合并回主分支</span>
+              </button>
+            )}
+            {onRemoveWorktree &&
+              (confirmRemoveWorktree ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmRemoveWorktree(false);
+                      onRemoveWorktree();
+                    }}
+                    className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white font-medium cursor-pointer"
+                  >
+                    确认清理
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmRemoveWorktree(false)}
+                    className="px-1.5 py-0.5 rounded bg-zinc-200/80 hover:bg-zinc-200 text-zinc-700 cursor-pointer"
+                  >
+                    取消
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmRemoveWorktree(true)}
+                  className="p-1 rounded text-zinc-400 hover:text-rose-600 hover:bg-rose-50 cursor-pointer"
+                  title="清理并删除此隔离 Worktree 目录"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              ))}
+          </div>
+        </div>
+      )}
 
       {/* ==================== 2. 主体内容区 ==================== */}
       {!status?.isGitRepo ? (

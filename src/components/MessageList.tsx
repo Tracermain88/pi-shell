@@ -18,14 +18,16 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
-  FileText,
   GitFork,
   Loader2,
   Maximize2,
   Minimize2,
+  Pencil,
+  RotateCcw,
   Terminal,
 } from 'lucide-react';
 import type {
+  GitCheckpointRecord,
   LiveToolExecution,
   LiveUserBashState,
   PiAgentMessage,
@@ -37,6 +39,7 @@ import type {
 import { ToolCallCard } from './ToolCallCard';
 import { FileCard } from './FileCard';
 import { describeToolStep } from './TaskStepsTracker';
+import { isLikelyLocalFilePath, MarkdownRenderer } from './MarkdownRenderer';
 
 export interface MessageListProps {
   messages: PiAgentMessage[];
@@ -48,8 +51,16 @@ export interface MessageListProps {
   liveUserBash?: LiveUserBashState | null;
   /** 可用于 Fork 的历史用户消息映射 */
   forkableMessages: PiForkMessageItem[];
+  /** 当前会话记录的轮次 Git 代码检查点 */
+  checkpoints?: GitCheckpointRecord[];
   /** 从指定历史节点执行原生 fork 分叉 */
   onForkEntry: (entryId: string) => void;
+  /** 将代码工作区回滚到检查点并分叉对话 */
+  onRewindToCheckpoint?: (opts: {
+    entryId: string;
+    treeHash: string;
+    promptPreview: string;
+  }) => void;
   /** 中央对话阅读区最大宽度（像素，支持左右拖拽同步调宽） */
   chatMaxWidth?: number;
   /** 来自执行轨迹面板或全景复盘的定位跳转请求（滚动并短暂高亮目标消息、工具卡或压缩摘要卡） */
@@ -101,253 +112,18 @@ function parseAttachedFilesHeader(rawText: string): {
 }
 
 /** 严格白名单：判断行内反引号文本是否为真实本地文件路径（避免把 console.log / process.env 等代码标识符误判为文件） */
-const FILE_EXT_WHITELIST =
-  /\.(tsx|ts|jsx|js|mjs|cjs|json|jsonl|md|markdown|mdx|txt|html|htm|css|scss|py|go|rs|java|cpp|cs|sql|sh|ps1|bat|yml|yaml|toml|xml|svg|png|jpg|jpeg|webp|gif|pdf|csv)$/i;
-
-function isLikelyLocalFileToken(token: string): boolean {
-  const t = token.trim();
-  if (!t || t.length > 220) return false;
-  if (/[\s()[\]{}=<>'"*?|]/.test(t)) return false;
-  if (/^https?:\/\//i.test(t)) return false;
-  // 仅允许 Windows 盘符冒号（如 D:\...），禁止其他冒号（如 localhost:5173）
-  const withoutDrive = t.replace(/^[a-zA-Z]:[\\/]/, '');
-  if (withoutDrive.includes(':')) return false;
-  if (!FILE_EXT_WHITELIST.test(withoutDrive)) return false;
-  // 防止类似 foo.ts 方法链误判，要求基名不含连续点号或开头点号过短
-  const base = withoutDrive.replace(/\\/g, '/').split('/').pop() || '';
-  return base.length >= 4 && !base.startsWith('.');
+/** 辅助：从消息列表中提取用户轮次序数，供分叉与代码检查点精准匹配 */
+function computeUserTurnOrdinals(items: Array<{ msg: PiAgentMessage }>): Map<number, number> {
+  const map = new Map<number, number>();
+  let ord = 0;
+  for (let i = 0; i < items.length; i++) {
+    if (items[i].msg.role === 'user') {
+      map.set(i, ord);
+      ord++;
+    }
+  }
+  return map;
 }
-
-/** 将一段纯文本中的行内代码、Markdown 链接、裸网址与加粗语法解析为可交互节点 */
-function renderInlineTokens(
-  raw: string,
-  callbacks: {
-    onOpenInBuiltInBrowser?: (url: string) => void;
-    onOpenExternalUrl?: (url: string) => void;
-    onPreviewFile?: (filePath: string) => void;
-  }
-): React.ReactNode[] {
-  // 统一正则按优先级匹配：行内代码 | Markdown 链接 [text](url) | 裸 http(s) 网址 | **加粗**
-  const tokenRegex =
-    /(`[^`\n]+`)|(\[([^\]\n]+)\]\(((?:https?:\/\/|file:\/\/)[^)\s]+)\))|(https?:\/\/[^\s<>()[\]"'`，。；！？、]+)|(\*\*([^*\n]+)\*\*)/g;
-
-  const nodes: React.ReactNode[] = [];
-  let lastIdx = 0;
-  let match: RegExpExecArray | null;
-  let keySeq = 0;
-
-  while ((match = tokenRegex.exec(raw)) !== null) {
-    if (match.index > lastIdx) {
-      nodes.push(<React.Fragment key={keySeq++}>{raw.slice(lastIdx, match.index)}</React.Fragment>);
-    }
-
-    if (match[1]) {
-      // 行内代码：若识别为明确本地文件路径，支持左键右侧预览与右键文件菜单
-      const codeInner = match[1].slice(1, -1);
-      if (isLikelyLocalFileToken(codeInner)) {
-        nodes.push(
-          <button
-            key={keySeq++}
-            type="button"
-            data-file-path={codeInner}
-            onClick={(e) => {
-              e.preventDefault();
-              callbacks.onPreviewFile?.(codeInner);
-            }}
-            className="inline-flex items-center gap-1 px-1.5 py-[1px] mx-0.5 rounded-md bg-zinc-100 hover:bg-zinc-200/80 border border-zinc-200/70 text-[12.5px] font-mono text-zinc-900 align-baseline cursor-pointer transition-colors"
-            title={`点击在右侧预览文件（右键更多选项）\n${codeInner}`}
-          >
-            <FileText className="w-3 h-3 text-zinc-500 shrink-0" />
-            <span>{codeInner}</span>
-          </button>
-        );
-      } else {
-        nodes.push(
-          <code
-            key={keySeq++}
-            className="px-1.5 py-0.5 mx-0.5 rounded bg-zinc-100 text-[12.5px] font-mono text-zinc-900"
-          >
-            {codeInner}
-          </code>
-        );
-      }
-    } else if (match[2]) {
-      // Markdown 链接 [label](url)
-      const label = match[3];
-      const href = match[4];
-      if (/^file:\/\//i.test(href)) {
-        nodes.push(
-          <button
-            key={keySeq++}
-            type="button"
-            data-file-path={href}
-            onClick={(e) => {
-              e.preventDefault();
-              callbacks.onPreviewFile?.(href);
-            }}
-            className="inline-flex items-center gap-1 px-1.5 py-[1px] mx-0.5 rounded-md bg-zinc-100 hover:bg-zinc-200/80 border border-zinc-200/80 text-[12.5px] font-mono text-zinc-800 align-baseline cursor-pointer transition-colors"
-            title={`点击在右侧预览文件（右键更多选项）\n${href}`}
-          >
-            <FileText className="w-3 h-3 text-zinc-500 shrink-0" />
-            <span>{label}</span>
-          </button>
-        );
-      } else {
-        nodes.push(
-          <a
-            key={keySeq++}
-            href={href}
-            data-link-url={href}
-            onClick={(e) => {
-              e.preventDefault();
-              if (e.ctrlKey || e.metaKey) {
-                callbacks.onOpenExternalUrl?.(href);
-              } else {
-                callbacks.onOpenInBuiltInBrowser?.(href);
-              }
-            }}
-            className="text-blue-600 hover:text-blue-700 underline decoration-blue-300/80 underline-offset-2 hover:decoration-blue-600 cursor-pointer break-all"
-            title={`左键在客户端浏览器打开 · Ctrl+左键或右键可选择外部浏览器打开\n${href}`}
-          >
-            {label}
-          </a>
-        );
-      }
-    } else if (match[5]) {
-      // 裸 http(s):// 链接（剥离末尾常见标点）
-      let url = match[5];
-      let trailing = '';
-      while (/[.,;:!?)}\]]$/.test(url) && !url.endsWith('()')) {
-        trailing = url.slice(-1) + trailing;
-        url = url.slice(0, -1);
-      }
-      nodes.push(
-        <React.Fragment key={keySeq++}>
-          <a
-            href={url}
-            data-link-url={url}
-            onClick={(e) => {
-              e.preventDefault();
-              if (e.ctrlKey || e.metaKey) {
-                callbacks.onOpenExternalUrl?.(url);
-              } else {
-                callbacks.onOpenInBuiltInBrowser?.(url);
-              }
-            }}
-            className="text-blue-600 hover:text-blue-700 underline decoration-blue-300/80 underline-offset-2 hover:decoration-blue-600 cursor-pointer break-all"
-            title={`左键在客户端浏览器打开 · 右键可选客户端内/外部浏览器打开\n${url}`}
-          >
-            {url}
-          </a>
-          {trailing}
-        </React.Fragment>
-      );
-    } else if (match[6]) {
-      // **加粗文本**
-      nodes.push(
-        <strong key={keySeq++} className="font-semibold text-zinc-900">
-          {match[7]}
-        </strong>
-      );
-    }
-
-    lastIdx = tokenRegex.lastIndex;
-  }
-
-  if (lastIdx < raw.length) {
-    nodes.push(<React.Fragment key={keySeq++}>{raw.slice(lastIdx)}</React.Fragment>);
-  }
-  return nodes;
-}
-
-/** 轻量极简 Markdown 正文与代码卡片渲染器（支持点击/右键链接与本地文件预览） */
-const SimpleMarkdownText: React.FC<{
-  text: string;
-  onOpenInBuiltInBrowser?: (url: string) => void;
-  onOpenExternalUrl?: (url: string) => void;
-  onPreviewFile?: (filePath: string) => void;
-}> = ({ text, onOpenInBuiltInBrowser, onOpenExternalUrl, onPreviewFile }) => {
-  const [copiedIdx, setCopiedIdx] = useState<number | null>(null);
-
-  const segments = useMemo(() => {
-    const regex = /```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g;
-    const list: Array<{ type: 'text' | 'code'; lang?: string; value: string }> = [];
-    let lastIndex = 0;
-    let match: RegExpExecArray | null;
-
-    while ((match = regex.exec(text)) !== null) {
-      if (match.index > lastIndex) {
-        list.push({ type: 'text', value: text.slice(lastIndex, match.index) });
-      }
-      list.push({ type: 'code', lang: match[1] || 'code', value: match[2] });
-      lastIndex = regex.lastIndex;
-    }
-
-    if (lastIndex < text.length) {
-      list.push({ type: 'text', value: text.slice(lastIndex) });
-    }
-    return list;
-  }, [text]);
-
-  const copyCode = async (code: string, idx: number) => {
-    try {
-      await navigator.clipboard.writeText(code);
-      setCopiedIdx(idx);
-      setTimeout(() => setCopiedIdx((cur) => (cur === idx ? null : cur)), 1800);
-    } catch {
-      // 忽略剪贴板权限限制
-    }
-  };
-
-  return (
-    <div className="space-y-3 text-[14px] leading-7 text-zinc-800 select-text">
-      {segments.map((seg, idx) => {
-        if (seg.type === 'code') {
-          return (
-            <div
-              key={idx}
-              className="rounded-xl border border-zinc-200/80 bg-[#F8F9FA] overflow-hidden"
-            >
-              <div className="px-3.5 py-1.5 border-b border-zinc-200/60 flex items-center justify-between text-[11px] text-zinc-500 select-none">
-                <span className="font-mono">{seg.lang}</span>
-                <button
-                  type="button"
-                  onClick={() => void copyCode(seg.value, idx)}
-                  className="inline-flex items-center gap-1 hover:text-zinc-900 transition-colors cursor-pointer"
-                >
-                  {copiedIdx === idx ? (
-                    <>
-                      <Check className="w-3 h-3 text-emerald-600" />
-                      <span className="text-emerald-700">已复制</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3 h-3" />
-                      <span>复制</span>
-                    </>
-                  )}
-                </button>
-              </div>
-              <pre className="p-3.5 overflow-x-auto text-[12.5px] leading-5 font-mono text-zinc-900">
-                <code>{seg.value}</code>
-              </pre>
-            </div>
-          );
-        }
-
-        return (
-          <div key={idx} className="whitespace-pre-wrap break-words">
-            {renderInlineTokens(seg.value, {
-              onOpenInBuiltInBrowser,
-              onOpenExternalUrl,
-              onPreviewFile,
-            })}
-          </div>
-        );
-      })}
-    </div>
-  );
-};
 
 /** 从一条 AI 回复（正文 file:// 链接 + read/write/edit 工具调用）中收集去重后的关联文件卡片 */
 function collectAssistantFileCards(
@@ -399,7 +175,7 @@ function collectAssistantFileCards(
       const inlineFileRe = /`([^`\n]+)`/g;
       while ((m = inlineFileRe.exec(withoutCodeBlocks)) !== null) {
         const candidate = m[1].trim();
-        if (isLikelyLocalFileToken(candidate)) {
+        if (isLikelyLocalFilePath(candidate)) {
           register(candidate, undefined, '文件');
         }
       }
@@ -600,7 +376,9 @@ export const MessageList: React.FC<MessageListProps> = ({
   liveTools,
   liveUserBash = null,
   forkableMessages,
+  checkpoints = [],
   onForkEntry,
+  onRewindToCheckpoint,
   chatMaxWidth = 760,
   jumpTarget = null,
   onOpenInBuiltInBrowser,
@@ -613,6 +391,7 @@ export const MessageList: React.FC<MessageListProps> = ({
   const prevItemCountRef = useRef(0);
   const [highlightedKey, setHighlightedKey] = useState<string | null>(null);
   const [copiedReplyIndex, setCopiedReplyIndex] = useState<number | null>(null);
+  const [openRewindIndex, setOpenRewindIndex] = useState<number | null>(null);
 
   const handleOuterScroll = () => {
     const el = scrollContainerRef.current;
@@ -721,11 +500,30 @@ export const MessageList: React.FC<MessageListProps> = ({
     };
   }, [jumpTarget]);
 
-  const findForkId = (userText: string): string | null => {
+  const userTurnOrdinals = useMemo(() => computeUserTurnOrdinals(visibleItems), [visibleItems]);
+
+  const findForkId = (userText: string, turnOrdinal?: number): string | null => {
     const trimmed = userText.trim();
     if (!trimmed) return null;
+    if (
+      typeof turnOrdinal === 'number' &&
+      forkableMessages[turnOrdinal] &&
+      forkableMessages[turnOrdinal].text.trim() === trimmed
+    ) {
+      return forkableMessages[turnOrdinal].entryId;
+    }
     const hit = forkableMessages.find((item) => item.text.trim() === trimmed);
     return hit ? hit.entryId : null;
+  };
+
+  const findCheckpointForTurn = (turnOrdinal?: number): GitCheckpointRecord | null => {
+    if (typeof turnOrdinal !== 'number' || checkpoints.length === 0) return null;
+    for (let i = checkpoints.length - 1; i >= 0; i--) {
+      if (checkpoints[i].turnIndex === turnOrdinal) {
+        return checkpoints[i];
+      }
+    }
+    return null;
   };
 
   if (visibleItems.length === 0) {
@@ -757,26 +555,96 @@ export const MessageList: React.FC<MessageListProps> = ({
               }
             }
             const fullUserText = textBlocks.join('\n');
-            const forkId = findForkId(fullUserText);
+            const turnOrdinal = userTurnOrdinals.get(index);
+            const forkId = findForkId(fullUserText, turnOrdinal);
+            const turnCheckpoint = findCheckpointForTurn(turnOrdinal);
+            const isRewindMenuOpen = openRewindIndex === index;
             const { attachedPaths, bodyText } = parseAttachedFilesHeader(fullUserText);
 
             return (
               <div
                 key={index}
                 data-trace-msg-index={origIndex}
-                className={`group flex items-center justify-end gap-2 rounded-2xl transition-all duration-300 ${
+                className={`group relative flex items-center justify-end gap-1.5 rounded-2xl transition-all duration-300 ${
                   isMsgHighlighted ? 'ring-2 ring-blue-400/50 bg-blue-50/30 p-1 -m-1' : ''
                 }`}
               >
                 {forkId && (
-                  <button
-                    type="button"
-                    onClick={() => onForkEntry(forkId)}
-                    className="opacity-0 group-hover:opacity-100 p-1.5 rounded-md text-zinc-400 hover:text-zinc-800 hover:bg-zinc-100 transition-all cursor-pointer shrink-0"
-                    title="从此消息分叉新分支"
-                  >
-                    <GitFork className="w-3.5 h-3.5" />
-                  </button>
+                  <div className="relative flex items-center gap-0.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOpenRewindIndex(null);
+                        onForkEntry(forkId);
+                      }}
+                      className="opacity-0 group-hover:opacity-100 inline-flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] text-zinc-400 hover:text-zinc-800 hover:bg-zinc-100 transition-all cursor-pointer"
+                      title="编辑此消息并从此处分叉重发"
+                    >
+                      <Pencil className="w-3 h-3" />
+                      <span>编辑重发</span>
+                    </button>
+
+                    {turnCheckpoint && onRewindToCheckpoint && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setOpenRewindIndex((cur) => (cur === index ? null : index))
+                        }
+                        className={`p-1 rounded-md transition-all cursor-pointer ${
+                          isRewindMenuOpen
+                            ? 'opacity-100 bg-zinc-200/80 text-zinc-900'
+                            : 'opacity-0 group-hover:opacity-100 text-zinc-400 hover:text-amber-700 hover:bg-amber-50'
+                        }`}
+                        title="回溯代码检查点（还原到此轮提问前的文件状态）"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+
+                    {isRewindMenuOpen && turnCheckpoint && onRewindToCheckpoint && (
+                      <div className="absolute right-0 top-full mt-1.5 w-60 rounded-xl bg-white border border-zinc-200/90 shadow-lg py-1 z-30">
+                        <div className="px-3 py-1.5 border-b border-zinc-100 text-[10.5px] text-zinc-400">
+                          此轮已记录代码快照 ({turnCheckpoint.treeHash.slice(0, 7)})
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenRewindIndex(null);
+                            onForkEntry(forkId);
+                          }}
+                          className="w-full px-3 py-2 text-left hover:bg-zinc-50 flex items-start gap-2 cursor-pointer"
+                        >
+                          <GitFork className="w-3.5 h-3.5 text-zinc-500 mt-0.5 shrink-0" />
+                          <div>
+                            <div className="text-[12px] font-medium text-zinc-800">仅分叉对话</div>
+                            <div className="text-[10.5px] text-zinc-400">保留当前硬盘代码不变</div>
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenRewindIndex(null);
+                            onRewindToCheckpoint({
+                              entryId: forkId,
+                              treeHash: turnCheckpoint.treeHash,
+                              promptPreview: turnCheckpoint.promptPreview,
+                            });
+                          }}
+                          className="w-full px-3 py-2 text-left hover:bg-amber-50/70 flex items-start gap-2 cursor-pointer"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5 text-amber-600 mt-0.5 shrink-0" />
+                          <div>
+                            <div className="text-[12px] font-medium text-amber-900">
+                              回滚代码并分叉对话
+                            </div>
+                            <div className="text-[10.5px] text-amber-700/80">
+                              自动备份当前状态后还原到此轮前
+                            </div>
+                          </div>
+                        </button>
+                      </div>
+                    )}
+                  </div>
                 )}
 
                 <div className="bg-[#F4F4F5] text-zinc-900 px-4 py-2.5 rounded-2xl rounded-tr-md max-w-[82%] text-[14px] leading-relaxed">
@@ -923,7 +791,7 @@ export const MessageList: React.FC<MessageListProps> = ({
                     }
                     if (block.type === 'text') {
                       return (
-                        <SimpleMarkdownText
+                        <MarkdownRenderer
                           key={bIdx}
                           text={(block as PiTextContent).text}
                           onOpenInBuiltInBrowser={onOpenInBuiltInBrowser}

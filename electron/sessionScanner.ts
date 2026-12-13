@@ -157,3 +157,126 @@ export function scanNativeSessions(
   results.sort((a, b) => b.updatedAt - a.updatedAt);
   return results;
 }
+
+export interface NativeSessionSearchHit {
+  session: NativeSessionSummary;
+  matchType: 'title' | 'content';
+  snippet: string;
+}
+
+/** 提取单条消息（user / assistant）的可搜索纯文本 */
+function extractSearchableMessageText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const block of content) {
+      if (
+        block &&
+        typeof block === 'object' &&
+        (block as { type?: string }).type === 'text' &&
+        typeof (block as { text?: string }).text === 'string'
+      ) {
+        parts.push((block as { text: string }).text);
+      }
+    }
+    return parts.join(' ');
+  }
+  return '';
+}
+
+/** 生成命中关键词前后约 80 字符的干净预览片段 */
+function buildSnippet(text: string, needleLower: string): string {
+  const flat = text
+    .replace(/^Attached files in workspace \(read as needed\):[\s\S]*?\n\n/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const idx = flat.toLowerCase().indexOf(needleLower);
+  if (idx === -1) return flat.slice(0, 96);
+  const start = Math.max(0, idx - 28);
+  const end = Math.min(flat.length, idx + needleLower.length + 58);
+  return `${start > 0 ? '…' : ''}${flat.slice(start, end)}${end < flat.length ? '…' : ''}`;
+}
+
+/**
+ * 直读原生 .jsonl 会话目录进行全局标题与正文全文检索（绝不建私有数据库）
+ */
+export function searchNativeSessions(
+  agentDir: string,
+  query: string,
+  archivedSessionIds?: Set<string>,
+  limit = 24
+): NativeSessionSearchHit[] {
+  const needle = (query || '').trim().toLowerCase();
+  const all = scanNativeSessions(agentDir, undefined, archivedSessionIds);
+  if (!needle) {
+    return all.slice(0, limit).map((session) => ({
+      session,
+      matchType: 'title',
+      snippet: session.cwd || '',
+    }));
+  }
+
+  const hits: NativeSessionSearchHit[] = [];
+
+  for (const session of all) {
+    if (hits.length >= limit) break;
+
+    // 1. 优先匹配标题或工作区路径
+    if (
+      session.title.toLowerCase().includes(needle) ||
+      session.cwd.toLowerCase().includes(needle)
+    ) {
+      hits.push({
+        session,
+        matchType: 'title',
+        snippet: session.cwd || '',
+      });
+      continue;
+    }
+
+    // 2. 检索原生 .jsonl 里的用户与助手文本正文（单文件超过 4MB 跳过防卡顿）
+    try {
+      const stat = fs.statSync(session.filePath);
+      if (stat.size > 4 * 1024 * 1024) continue;
+      const raw = fs.readFileSync(session.filePath, 'utf8');
+      if (!raw.toLowerCase().includes(needle)) continue;
+
+      const lines = raw.split('\n');
+      let matchedSnippet = '';
+      for (let i = 1; i < lines.length; i++) {
+        const line = lines[i];
+        if (!line || !line.toLowerCase().includes(needle)) continue;
+        try {
+          const entry = JSON.parse(line) as {
+            type?: string;
+            message?: { role?: string; content?: unknown };
+          };
+          if (
+            entry.type === 'message' &&
+            (entry.message?.role === 'user' || entry.message?.role === 'assistant')
+          ) {
+            const text = extractSearchableMessageText(entry.message.content);
+            if (text.toLowerCase().includes(needle)) {
+              matchedSnippet = buildSnippet(text, needle);
+              break;
+            }
+          }
+        } catch {
+          // 跳过半行或非 JSON 行
+        }
+      }
+
+      if (matchedSnippet) {
+        hits.push({
+          session,
+          matchType: 'content',
+          snippet: matchedSnippet,
+        });
+      }
+    } catch {
+      // 忽略单文件读取失败
+    }
+  }
+
+  return hits;
+}

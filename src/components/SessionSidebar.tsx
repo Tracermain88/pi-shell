@@ -16,13 +16,18 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Code2,
   CopyPlus,
   Folder,
+  FolderOpen,
   FolderPlus,
+  GitFork,
   MoreHorizontal,
   Pencil,
   Plus,
+  Search,
   Settings,
+  Terminal,
   Trash2,
   X,
 } from 'lucide-react';
@@ -60,6 +65,14 @@ export interface SessionSidebarProps {
   /** 删除会话（移入回收站） */
   onDeleteSession: (session: NativeSessionSummary) => void;
   onOpenSettings: (tab?: 'providers' | 'extensions' | 'updater' | 'about') => void;
+  /** 当前工作区是否为 Git 仓库（用于显示独立 Worktree 并发新建按钮） */
+  isGitRepo?: boolean;
+  /** 在 D 盘独立 Git Worktree 中新建隔离并发任务 */
+  onNewWorktreeSession?: () => void;
+  /** 打开 Ctrl+K 全局快捷搜索面板 */
+  onOpenCommandPalette?: () => void;
+  /** 在外部开发工具打开当前工作区 */
+  onOpenExternalTool?: (tool: 'vscode' | 'terminal' | 'explorer') => void;
 }
 
 /** 将工作区路径格式化为简短清爽的显示文本（如 D:\aiwork 或末尾两级目录） */
@@ -92,6 +105,10 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
   onArchiveSession,
   onDeleteSession,
   onOpenSettings,
+  isGitRepo = false,
+  onNewWorktreeSession,
+  onOpenCommandPalette,
+  onOpenExternalTool,
 }) => {
   // 行内重命名状态
   const [renamingId, setRenamingId] = useState<string | null>(null);
@@ -372,16 +389,29 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
         </div>
       </div>
 
-      {/* 2. 主操作区：新建对话 + 多工作区下拉切换器 */}
+      {/* 2. 主操作区：新建对话（+ Git Worktree 隔离并发） + 多工作区下拉切换器 */}
       <div className="px-3 pt-1 pb-2 space-y-1.5">
-        <button
-          type="button"
-          onClick={onNewSession}
-          className="w-full h-8 px-2.5 rounded-lg bg-white border border-zinc-200/80 shadow-2xs hover:bg-zinc-50 text-zinc-800 text-[12.5px] font-medium flex items-center gap-2 transition-all cursor-pointer"
-        >
-          <Plus className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
-          <span>新建对话</span>
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={onNewSession}
+            className="flex-1 h-8 px-2.5 rounded-lg bg-white border border-zinc-200/80 shadow-2xs hover:bg-zinc-50 text-zinc-800 text-[12.5px] font-medium flex items-center gap-2 transition-all cursor-pointer min-w-0"
+          >
+            <Plus className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+            <span className="truncate">新建对话</span>
+          </button>
+
+          {isGitRepo && onNewWorktreeSession && (
+            <button
+              type="button"
+              onClick={onNewWorktreeSession}
+              className="h-8 w-8 rounded-lg bg-white border border-zinc-200/80 shadow-2xs hover:bg-zinc-50 text-zinc-600 hover:text-zinc-900 flex items-center justify-center transition-all cursor-pointer shrink-0"
+              title="在独立 Git Worktree 中新建隔离并发任务（D 盘独立分支，不与当前目录冲突）"
+            >
+              <GitFork className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
 
         {/* 多工作区选择器与下拉浮层 */}
         <div ref={workspaceMenuRef} className="relative">
@@ -457,6 +487,47 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
                 })}
               </div>
 
+              {onOpenExternalTool && (
+                <div className="mt-1 pt-1 border-t border-zinc-100 px-1.5 pb-0.5 flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsWorkspaceMenuOpen(false);
+                      onOpenExternalTool('vscode');
+                    }}
+                    className="flex-1 h-7 rounded-md text-[11px] text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 flex items-center justify-center gap-1 transition-colors cursor-pointer"
+                    title="在 VS Code 中打开当前工作区"
+                  >
+                    <Code2 className="w-3 h-3 text-zinc-400" />
+                    <span>VS Code</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsWorkspaceMenuOpen(false);
+                      onOpenExternalTool('terminal');
+                    }}
+                    className="flex-1 h-7 rounded-md text-[11px] text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 flex items-center justify-center gap-1 transition-colors cursor-pointer"
+                    title="在 Windows Terminal / PowerShell 中打开当前工作区"
+                  >
+                    <Terminal className="w-3 h-3 text-zinc-400" />
+                    <span>终端</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsWorkspaceMenuOpen(false);
+                      onOpenExternalTool('explorer');
+                    }}
+                    className="flex-1 h-7 rounded-md text-[11px] text-zinc-600 hover:text-zinc-900 hover:bg-zinc-100 flex items-center justify-center gap-1 transition-colors cursor-pointer"
+                    title="在资源管理器中打开当前工作区"
+                  >
+                    <FolderOpen className="w-3 h-3 text-zinc-400" />
+                    <span>目录</span>
+                  </button>
+                </div>
+              )}
+
               <div className="mt-1 pt-1 border-t border-zinc-100 px-1">
                 <button
                   type="button"
@@ -478,7 +549,19 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
       {/* 3. 会话列表区：活跃会话 + 按需折叠的已归档区 */}
       <div className="flex-1 min-h-0 flex flex-col pt-2">
         <div className="px-3.5 pb-1.5 flex items-center justify-between">
-          <span className="text-[11px] font-medium text-zinc-400">会话</span>
+          <div className="flex items-center gap-1.5">
+            <span className="text-[11px] font-medium text-zinc-400">会话</span>
+            {onOpenCommandPalette && (
+              <button
+                type="button"
+                onClick={onOpenCommandPalette}
+                className="p-0.5 rounded text-zinc-400 hover:text-zinc-800 hover:bg-zinc-200/60 transition-colors cursor-pointer"
+                title="搜索历史会话与快捷指令 (Ctrl+K)"
+              >
+                <Search className="w-3 h-3" />
+              </button>
+            )}
+          </div>
           <div className="flex items-center gap-1 text-[11px]">
             <button
               type="button"

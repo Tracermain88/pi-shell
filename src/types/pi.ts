@@ -953,6 +953,104 @@ export interface PiShellApi {
     message: string,
     cwd?: string
   ) => Promise<{ success: boolean; commitHash?: string; error?: string }>;
+
+  // --- 新增：Ctrl+K 全文会话检索、Git 检查点、Worktree 隔离、Prompt 模板与外部工具接力 ---
+  searchNativeSessions?: (query: string) => Promise<NativeSessionSearchHit[]>;
+  createGitCheckpoint?: (opts: {
+    cwd?: string;
+    sessionId: string;
+    promptPreview: string;
+    turnIndex: number;
+  }) => Promise<GitCheckpointRecord | null>;
+  listGitCheckpoints?: (sessionId: string) => Promise<GitCheckpointRecord[]>;
+  restoreGitCheckpoint?: (opts: {
+    cwd?: string;
+    treeHash: string;
+    sessionId?: string;
+  }) => Promise<{
+    success: boolean;
+    restoredFiles?: number;
+    trashedNewFiles?: number;
+    error?: string;
+  }>;
+  inspectGitWorktree?: (cwd?: string) => Promise<GitWorktreeInfo>;
+  createGitWorktree?: (cwd?: string) => Promise<{
+    success: boolean;
+    worktreePath?: string;
+    branch?: string;
+    mainRepoRoot?: string;
+    error?: string;
+  }>;
+  mergeGitWorktreeToMain?: (worktreePath?: string) => Promise<{
+    success: boolean;
+    mainRepoRoot?: string;
+    summary?: string;
+    error?: string;
+  }>;
+  removeGitWorktree?: (worktreePath?: string) => Promise<{
+    success: boolean;
+    mainRepoRoot?: string;
+    error?: string;
+  }>;
+  listPromptTemplates?: () => Promise<NativePromptTemplate[]>;
+  savePromptTemplate?: (
+    name: string,
+    content: string,
+    previousFileName?: string
+  ) => Promise<{ success: boolean; template?: NativePromptTemplate; error?: string }>;
+  deletePromptTemplate?: (fileName: string) => Promise<{ success: boolean; error?: string }>;
+  openInExternalTool?: (
+    targetPath: string,
+    tool: 'vscode' | 'terminal' | 'explorer'
+  ) => Promise<{ success: boolean; error?: string }>;
+}
+
+/** 原生 .jsonl 全文检索命中条目 */
+export interface NativeSessionSearchHit {
+  session: NativeSessionSummary;
+  matchType: 'title' | 'content';
+  snippet: string;
+}
+
+/** 轮次 Git 代码检查点快照 */
+export interface GitCheckpointRecord {
+  id: string;
+  sessionId: string;
+  repoRoot: string;
+  cwd: string;
+  treeHash: string;
+  promptPreview: string;
+  turnIndex: number;
+  createdAt: number;
+}
+
+/** Git Worktree 隔离信息 */
+export interface GitWorktreeEntry {
+  path: string;
+  branch: string;
+  head: string;
+  isMain: boolean;
+  isManaged: boolean;
+}
+
+export interface GitWorktreeInfo {
+  isGitRepo: boolean;
+  repoRoot: string;
+  mainRepoRoot: string;
+  isManagedWorktree: boolean;
+  branch: string;
+  mainBranch: string;
+  worktrees: GitWorktreeEntry[];
+}
+
+/** Pi 原生 Prompt 模板（<agent-dir>/prompts/*.md） */
+export interface NativePromptTemplate {
+  name: string;
+  fileName: string;
+  filePath: string;
+  description: string;
+  content: string;
+  updatedAt: number;
 }
 
 /** 后台多会话 Worker 运行状态徽章 */

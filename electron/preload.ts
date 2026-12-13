@@ -268,4 +268,33 @@ contextBridge.exposeInMainWorld('piShell', {
     ipcRenderer.invoke('pi:git-discard', relPath, status, cwd),
   commitGitChanges: (message: string, cwd?: string) =>
     ipcRenderer.invoke('pi:git-commit', message, cwd),
+
+  // --- 新增：Ctrl+K 全文会话检索、Git 检查点回滚、Worktree 隔离、Prompt 模板与外部接力 ---
+  searchNativeSessions: (query: string) => ipcRenderer.invoke('pi:search-sessions', query),
+
+  createGitCheckpoint: (opts: {
+    cwd?: string;
+    sessionId: string;
+    promptPreview: string;
+    turnIndex: number;
+  }) => ipcRenderer.invoke('pi:create-checkpoint', opts),
+  listGitCheckpoints: (sessionId: string) => ipcRenderer.invoke('pi:list-checkpoints', sessionId),
+  restoreGitCheckpoint: (opts: { cwd?: string; treeHash: string; sessionId?: string }) =>
+    ipcRenderer.invoke('pi:restore-checkpoint', opts),
+
+  inspectGitWorktree: (cwd?: string) => ipcRenderer.invoke('pi:git-worktree-inspect', cwd),
+  createGitWorktree: (cwd?: string) => ipcRenderer.invoke('pi:git-worktree-create', cwd),
+  mergeGitWorktreeToMain: (worktreePath?: string) =>
+    ipcRenderer.invoke('pi:git-worktree-merge', worktreePath),
+  removeGitWorktree: (worktreePath?: string) =>
+    ipcRenderer.invoke('pi:git-worktree-remove', worktreePath),
+
+  listPromptTemplates: () => ipcRenderer.invoke('pi:list-prompt-templates'),
+  savePromptTemplate: (name: string, content: string, previousFileName?: string) =>
+    ipcRenderer.invoke('pi:save-prompt-template', name, content, previousFileName),
+  deletePromptTemplate: (fileName: string) =>
+    ipcRenderer.invoke('pi:delete-prompt-template', fileName),
+
+  openInExternalTool: (targetPath: string, tool: 'vscode' | 'terminal' | 'explorer') =>
+    ipcRenderer.invoke('pi:open-external-tool', targetPath, tool),
 });

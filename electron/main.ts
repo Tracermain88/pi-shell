@@ -32,7 +32,24 @@ import {
   refreshPiModelCatalog,
   updateProviderCustomModels,
 } from './modelCatalogSync';
-import { scanNativeSessions } from './sessionScanner';
+import { scanNativeSessions, searchNativeSessions } from './sessionScanner';
+import {
+  createGitCheckpoint,
+  listGitCheckpoints,
+  restoreGitCheckpoint,
+} from './gitCheckpoints';
+import {
+  createGitWorktree,
+  inspectGitWorktree,
+  mergeGitWorktreeToMain,
+  removeGitWorktree,
+} from './gitWorktrees';
+import {
+  deletePromptTemplate,
+  listPromptTemplates,
+  openInExternalTool,
+  savePromptTemplate,
+} from './promptTemplatesAndApps';
 import {
   addWorkspace,
   checkPiUpdate,
@@ -678,6 +695,97 @@ function registerIpcHandlers(): void {
     const targetCwd = cwd || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
     return commitGitChanges(targetCwd, message);
   });
+
+  // --- 11. 原生 .jsonl 全局会话全文检索（供 Ctrl+K 命令面板） ---
+  ipcMain.handle('pi:search-sessions', async (_e, query: string) => {
+    return searchNativeSessions(resolvePiAgentDir(), query || '', getArchivedSessionIdSet(), 24);
+  });
+
+  // --- 12. 零污染纯 Git 轮次代码检查点（Checkpoint / Rewind） ---
+  ipcMain.handle(
+    'pi:create-checkpoint',
+    async (
+      _e,
+      opts: { cwd?: string; sessionId: string; promptPreview: string; turnIndex: number }
+    ) => {
+      const targetCwd = opts?.cwd || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+      return createGitCheckpoint({
+        cwd: targetCwd,
+        sessionId: opts.sessionId,
+        promptPreview: opts.promptPreview,
+        turnIndex: opts.turnIndex,
+      });
+    }
+  );
+
+  ipcMain.handle('pi:list-checkpoints', async (_e, sessionId: string) => {
+    return listGitCheckpoints(sessionId || '');
+  });
+
+  ipcMain.handle(
+    'pi:restore-checkpoint',
+    async (_e, opts: { cwd?: string; treeHash: string; sessionId?: string }) => {
+      const targetCwd = opts?.cwd || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+      return restoreGitCheckpoint({
+        cwd: targetCwd,
+        treeHash: opts.treeHash,
+        sessionId: opts.sessionId,
+      });
+    }
+  );
+
+  // --- 13. D 盘 Git Worktree 并发隔离工作区 ---
+  ipcMain.handle('pi:git-worktree-inspect', async (_e, cwd?: string) => {
+    const targetCwd = cwd || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    return inspectGitWorktree(targetCwd);
+  });
+
+  ipcMain.handle('pi:git-worktree-create', async (_e, cwd?: string) => {
+    const targetCwd = cwd || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    return createGitWorktree(targetCwd);
+  });
+
+  ipcMain.handle('pi:git-worktree-merge', async (_e, worktreePath?: string) => {
+    const targetCwd = worktreePath || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    return mergeGitWorktreeToMain(targetCwd);
+  });
+
+  ipcMain.handle('pi:git-worktree-remove', async (_e, worktreePath?: string) => {
+    const targetCwd = worktreePath || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    return removeGitWorktree(targetCwd);
+  });
+
+  // --- 14. Pi 原生 Prompt 模板库（prompts/*.md）与外部工具一键接力 ---
+  ipcMain.handle('pi:list-prompt-templates', async () => {
+    return listPromptTemplates();
+  });
+
+  ipcMain.handle(
+    'pi:save-prompt-template',
+    async (_e, name: string, content: string, previousFileName?: string) => {
+      const res = savePromptTemplate(name, content, previousFileName);
+      if (res.success) {
+        await hotReloadBridgeIfIdle();
+      }
+      return res;
+    }
+  );
+
+  ipcMain.handle('pi:delete-prompt-template', async (_e, fileName: string) => {
+    const res = await deletePromptTemplate(fileName);
+    if (res.success) {
+      await hotReloadBridgeIfIdle();
+    }
+    return res;
+  });
+
+  ipcMain.handle(
+    'pi:open-external-tool',
+    async (_e, targetPath: string, tool: 'vscode' | 'terminal' | 'explorer') => {
+      const resolved = targetPath || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+      return openInExternalTool(resolved, tool);
+    }
+  );
 }
 
 // ============================================================================

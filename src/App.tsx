@@ -24,6 +24,7 @@ import { TracePanoramaView } from './components/trace/TracePanoramaView';
 import { BrowserDrawer } from './components/BrowserDrawer';
 import { FilePreviewDrawer } from './components/FilePreviewDrawer';
 import { GitChangesDrawer } from './components/GitChangesDrawer';
+import { CommandPaletteModal } from './components/CommandPaletteModal';
 import { ContextMenu } from './components/ContextMenu';
 import { ResizeHandle } from './components/ResizeHandle';
 import { SettingsModal } from './components/SettingsModal';
@@ -37,7 +38,9 @@ import {
 import type { PiSessionEntry, TraceJumpAnchor } from './types/trace';
 import type {
   BridgeRuntimeInfo,
+  GitCheckpointRecord,
   GitWorkspaceStatus,
+  GitWorktreeInfo,
   LiveToolExecution,
   LiveUserBashState,
   NativeSessionSummary,
@@ -154,6 +157,9 @@ export function App() {
   const [rightPanel, setRightPanel] = useState<'none' | 'tree' | 'browser' | 'file' | 'git'>('none');
   const [workerBadges, setWorkerBadges] = useState<WorkerSessionBadge[]>([]);
   const [gitStatus, setGitStatus] = useState<GitWorkspaceStatus | null>(null);
+  const [worktreeInfo, setWorktreeInfo] = useState<GitWorktreeInfo | null>(null);
+  const [checkpoints, setCheckpoints] = useState<GitCheckpointRecord[]>([]);
+  const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState<boolean>(false);
   const [isLoadingGitStatus, setIsLoadingGitStatus] = useState<boolean>(false);
   const [liveUserBash, setLiveUserBash] = useState<LiveUserBashState | null>(null);
   const [browserNavRequest, setBrowserNavRequest] = useState<{
@@ -268,15 +274,19 @@ export function App() {
     []
   );
 
-  /** 刷新当前工作区 Git 改动文件数与分支状态 */
+  /** 刷新当前工作区 Git 改动文件数、分支与 Worktree 隔离状态 */
   const refreshGitStatus = useCallback(
     async (cwdOverride?: string) => {
       if (!api?.getGitStatus) return;
       const targetCwd = cwdOverride || runtime.cwd;
       setIsLoadingGitStatus(true);
       try {
-        const res = await api.getGitStatus(targetCwd);
+        const [res, wt] = await Promise.all([
+          api.getGitStatus(targetCwd),
+          api.inspectGitWorktree ? api.inspectGitWorktree(targetCwd).catch(() => null) : Promise.resolve(null),
+        ]);
         setGitStatus(res);
+        setWorktreeInfo(wt);
       } catch {
         // 忽略非 Git 目录或偶发异常
       } finally {
@@ -506,6 +516,12 @@ export function App() {
         if (st?.sessionId) {
           activeSessionIdRef.current = st.sessionId;
           setTelemetrySessionId(st.sessionId);
+          if (api.listGitCheckpoints) {
+            void api
+              .listGitCheckpoints(st.sessionId)
+              .then((cps) => setCheckpoints(Array.isArray(cps) ? cps : []))
+              .catch(() => {});
+          }
         }
 
         setSessionState(st);
@@ -559,17 +575,29 @@ export function App() {
     refreshGitStatusRef.current = refreshGitStatus;
   }, [syncFullSessionFromPi, refreshNativeSessions, fetchEntriesIncremental, refreshGitStatus]);
 
-  // 支持桌面端快捷键：Ctrl+, 呼出设置中心；全景态 Esc 按严格优先级分层回退
-  // 优先级：弹窗/灯箱/右键菜单 → 输入框失焦 → 收起右侧附属抽屉（文件预览/分支树） → 退出全景返回对话
+  // 支持桌面端快捷键：Ctrl+K 呼出全局搜索命令面板；Ctrl+, 呼出设置中心；全景态 Esc 按严格优先级分层回退
+  // 优先级：弹窗/灯箱/右键菜单 → 输入框失焦 → 收起右侧附属抽屉（文件预览/分支树/改动） → 退出全景返回对话
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setIsCommandPaletteOpen((v) => !v);
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key === ',') {
         e.preventDefault();
         handleOpenSettings('providers');
         return;
       }
       if (e.key === 'Escape' && mainCanvasMode === 'trace_panorama') {
-        if (settingsModal.isOpen || pendingDeleteSession || dialogQueue.length > 0) return;
+        if (
+          isCommandPaletteOpen ||
+          settingsModal.isOpen ||
+          pendingDeleteSession ||
+          dialogQueue.length > 0
+        ) {
+          return;
+        }
         if (document.querySelector('[data-trace-lightbox="true"]')) return;
         if (document.querySelector('[role="menu"]')) return;
 
@@ -600,6 +628,7 @@ export function App() {
     handleOpenSettings,
     mainCanvasMode,
     rightPanel,
+    isCommandPaletteOpen,
     settingsModal.isOpen,
     pendingDeleteSession,
     dialogQueue.length,
@@ -1053,6 +1082,7 @@ export function App() {
     setStreamingMessage(null);
     setLiveTools({});
     setLiveUserBash(null);
+    setCheckpoints([]);
     setPerfMetrics({ tokensPerSecond: null, ttftMs: null, elapsedMs: null, cacheHitRate: null });
     resetSessionTraceCache();
     const updatedList = await api.addWorkspace(targetDir);
@@ -1208,6 +1238,7 @@ export function App() {
       setMessages([]);
       setLiveTools({});
       setLiveUserBash(null);
+      setCheckpoints([]);
       setStreamingMessage(null);
       streamingBlocksRef.current = [];
       toolArgBuffersRef.current = {};
@@ -1243,6 +1274,7 @@ export function App() {
       setMessages([]);
       setLiveTools({});
       setLiveUserBash(null);
+      setCheckpoints([]);
       setStreamingMessage(null);
       streamingBlocksRef.current = [];
       toolArgBuffersRef.current = {};
@@ -1330,11 +1362,130 @@ export function App() {
   const handleSendPrompt = async (message: string, images: PiImageContent[]) => {
     if (!api) return;
     try {
+      // 在 Git 仓库内发送对话前自动记录一份零污染代码快照，供后续一键“回滚代码并分叉”使用
+      if (gitStatus?.isGitRepo && sessionState?.sessionId && api.createGitCheckpoint) {
+        const turnIndex = messages.filter((m) => m.role === 'user').length;
+        const cleanPreview = message
+          .replace(/^Attached files in workspace \(read as needed\):[\s\S]*?\n\n/, '')
+          .trim()
+          .slice(0, 60);
+        void api
+          .createGitCheckpoint({
+            cwd: runtime.cwd,
+            sessionId: sessionState.sessionId,
+            promptPreview: cleanPreview,
+            turnIndex,
+          })
+          .then((cp) => {
+            if (cp) {
+              setCheckpoints((prev) => [...prev, cp]);
+            }
+          })
+          .catch(() => {});
+      }
+
       const payload: Record<string, unknown> = { type: 'prompt', message };
       if (images.length > 0) payload.images = images;
       await api.sendCommand(payload);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '发送失败', 'error');
+    }
+  };
+
+  /** 将硬盘工作区代码回滚到指定轮次检查点，并同步从该消息原生分叉对话 */
+  const handleRewindToCheckpoint = async (opts: {
+    entryId: string;
+    treeHash: string;
+    promptPreview: string;
+  }) => {
+    if (!api?.restoreGitCheckpoint) {
+      await handleForkEntry(opts.entryId);
+      return;
+    }
+    try {
+      const res = await api.restoreGitCheckpoint({
+        cwd: runtime.cwd,
+        treeHash: opts.treeHash,
+        sessionId: sessionState?.sessionId,
+      });
+      if (!res.success) {
+        pushToast(res.error || '回滚代码检查点失败', 'error');
+        return;
+      }
+      await handleForkEntry(opts.entryId);
+      void refreshGitStatus();
+      const trashHint =
+        res.trashedNewFiles && res.trashedNewFiles > 0
+          ? `（已将 ${res.trashedNewFiles} 个新增文件安全移入回收站）`
+          : '';
+      pushToast(`已将代码与对话同步回滚至该轮之前${trashHint}`, 'info');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '回滚检查点异常', 'error');
+    }
+  };
+
+  /** 在 D 盘独立 Git Worktree 中开辟隔离分支并启动新的并发会话（避免同仓多任务互覆盖） */
+  const handleCreateWorktreeSession = async () => {
+    if (!api?.createGitWorktree) return;
+    try {
+      const res = await api.createGitWorktree(runtime.cwd);
+      if (!res.success || !res.worktreePath) {
+        pushToast(res.error || '创建隔离 Git Worktree 失败', 'error');
+        return;
+      }
+      await handleSelectWorkspace(res.worktreePath);
+      pushToast(`已创建 D 盘隔离分支 ${res.branch}，可与主目录安全并发运行`, 'info');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '创建 Git Worktree 异常', 'error');
+    }
+  };
+
+  /** 将当前隔离 Worktree 的本地提交合并回主分支（纯本地合并，绝不 push） */
+  const handleMergeWorktree = async () => {
+    if (!api?.mergeGitWorktreeToMain) return;
+    try {
+      const res = await api.mergeGitWorktreeToMain(runtime.cwd);
+      if (!res.success) {
+        pushToast(res.error || '合并回主分支失败', 'warning');
+        return;
+      }
+      pushToast(res.summary || '已本地合并回主分支', 'info');
+      void refreshGitStatus();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '合并回主分支异常', 'error');
+    }
+  };
+
+  /** 清理当前隔离 Worktree 并平滑切回主仓库目录 */
+  const handleRemoveWorktree = async () => {
+    if (!api?.removeGitWorktree) return;
+    const wtDir = runtime.cwd;
+    const mainDir = worktreeInfo?.mainRepoRoot;
+    try {
+      if (mainDir && mainDir.toLowerCase() !== wtDir.toLowerCase()) {
+        await handleSelectWorkspace(mainDir);
+      }
+      const res = await api.removeGitWorktree(wtDir);
+      if (!res.success) {
+        pushToast(res.error || '清理 Worktree 失败', 'error');
+        return;
+      }
+      await handleRemoveWorkspace(wtDir);
+      pushToast('已清理隔离 Worktree 并返回主工作区', 'info');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : '清理 Worktree 异常', 'error');
+    }
+  };
+
+  /** 在外部工具（VS Code / Windows Terminal / 资源管理器）中打开当前工作区 */
+  const handleOpenExternalTool = async (tool: 'vscode' | 'terminal' | 'explorer') => {
+    if (!api?.openInExternalTool) {
+      pushToast(`桌面端将通过 ${tool} 打开 ${runtime.cwd}`, 'info');
+      return;
+    }
+    const res = await api.openInExternalTool(runtime.cwd, tool);
+    if (!res.success) {
+      pushToast(res.error || '调用外部工具失败', 'warning');
     }
   };
 
@@ -1773,6 +1924,10 @@ export function App() {
         onArchiveSession={(s, archived) => void handleArchiveSession(s, archived)}
         onDeleteSession={(s) => void handleDeleteSession(s)}
         onOpenSettings={handleOpenSettings}
+        isGitRepo={Boolean(gitStatus?.isGitRepo)}
+        onNewWorktreeSession={() => void handleCreateWorktreeSession()}
+        onOpenCommandPalette={() => setIsCommandPaletteOpen(true)}
+        onOpenExternalTool={(tool) => void handleOpenExternalTool(tool)}
       />
 
       {/* 左侧栏右边界拖拽调宽把手 */}
@@ -1878,9 +2033,11 @@ export function App() {
                 liveTools={liveTools}
                 liveUserBash={liveUserBash}
                 forkableMessages={forkableMessages}
+                checkpoints={checkpoints}
                 chatMaxWidth={layoutWidths.chatWidth}
                 jumpTarget={jumpTarget}
                 onForkEntry={(entryId) => void handleForkEntry(entryId)}
+                onRewindToCheckpoint={(opts) => void handleRewindToCheckpoint(opts)}
                 onOpenInBuiltInBrowser={handleOpenInBuiltInBrowser}
                 onOpenExternalUrl={(url) => void handleOpenExternalUrl(url)}
                 onPreviewFile={handlePreviewFile}
@@ -2046,6 +2203,10 @@ export function App() {
             onClose={() => setRightPanel('none')}
             onPreviewFile={handlePreviewFile}
             onNotify={pushToast}
+            worktreeInfo={worktreeInfo}
+            onMergeWorktree={() => void handleMergeWorktree()}
+            onRemoveWorktree={() => void handleRemoveWorktree()}
+            onOpenExternalTool={(tool) => void handleOpenExternalTool(tool)}
           />
 
           {/* 右侧按需展开的原生树状会话分支抽屉 */}
@@ -2060,6 +2221,36 @@ export function App() {
           />
         </div>
       </div>
+
+      {/* 全局快捷命令与原生 .jsonl 全文检索面板 (Ctrl+K) */}
+      <CommandPaletteModal
+        isOpen={isCommandPaletteOpen}
+        onClose={() => setIsCommandPaletteOpen(false)}
+        currentCwd={runtime.cwd}
+        isGitRepo={Boolean(gitStatus?.isGitRepo)}
+        workspaces={workspaces}
+        sessions={sessions}
+        models={models}
+        currentModelKey={
+          sessionState?.model ? `${sessionState.model.provider}/${sessionState.model.id}` : undefined
+        }
+        onNewSession={() => void handleNewSession()}
+        onNewWorktreeSession={() => void handleCreateWorktreeSession()}
+        onSelectSession={(s) => void handleSelectSession(s)}
+        onSelectWorkspace={(dir) => void handleSelectWorkspace(dir)}
+        onSelectModel={(p, m) => void handleSelectModel(p, m)}
+        onSwitchView={(mode) => setMainCanvasMode(mode)}
+        onToggleRightPanel={(panel) => {
+          setRightPanel((cur) => {
+            const next = cur === panel ? 'none' : panel;
+            if (next === 'git') void refreshGitStatus();
+            if (next === 'tree') void syncFullSessionFromPi();
+            return next;
+          });
+        }}
+        onOpenSettings={() => handleOpenSettings('providers')}
+        onOpenExternalTool={(tool) => void handleOpenExternalTool(tool)}
+      />
 
       {/* 全局自定义右键菜单：支持选中文本复制、链接本客户端/外部浏览器打开、文件卡片预览 */}
       <ContextMenu
