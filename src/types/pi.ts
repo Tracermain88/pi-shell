@@ -137,6 +137,8 @@ export interface PiTextContent {
   type: 'text';
   /** 文本正文内容 */
   text: string;
+  /** 厂商透传的文本签名元数据（不透明字段） */
+  textSignature?: string;
 }
 
 /** 思考过程内容块 */
@@ -145,6 +147,8 @@ export interface PiThinkingContent {
   type: 'thinking';
   /** 思考过程文本 */
   thinking: string;
+  /** 厂商透传的思考签名/加密载荷（部分模型隐藏明文思考时仅保留此字段） */
+  thinkingSignature?: string;
   /** 是否被模型厂商安全折叠脱敏 */
   redacted?: boolean;
 }
@@ -159,9 +163,127 @@ export interface PiToolCallContent {
   name: string;
   /** 模型传入的工具参数字典 */
   arguments: Record<string, unknown>;
+  /** 厂商透传的思考签名元数据 */
+  thoughtSignature?: string;
+  /** 工具所属命名空间（如动态加载工具的 OpenAI Responses namespace） */
+  namespace?: string;
 }
 
-/** 单条对话消息的联合类型（精简保留界面展示所需的标准字段） */
+/** 单次模型调用或嵌套工具调用的费用明细（美元） */
+export interface PiUsageCost {
+  /** 输入 Token 费用 */
+  input: number;
+  /** 输出 Token 费用 */
+  output: number;
+  /** 缓存命中读取费用 */
+  cacheRead: number;
+  /** 缓存写入费用 */
+  cacheWrite: number;
+  /** 本次总费用 */
+  total: number;
+  /** 总费用是否由厂商接口直接上报 */
+  totalFromProvider?: boolean;
+}
+
+/**
+ * Pi 原生 Token 用量与计费对象（严格对齐 docs/message-types.md）
+ * 【红线提醒】当 `reasoning` 存在时，它已经包含在 `output` 中，严禁再次执行 `output + reasoning` 重复相加！
+ */
+export interface PiUsage {
+  /** 非缓存常规输入 Token 数 */
+  input: number;
+  /** 输出 Token 数（注意：若含推理思考，reasoning 已计入此值内） */
+  output: number;
+  /** 命中 Prompt 缓存读取的 Token 数 */
+  cacheRead: number;
+  /** 写入 Prompt 缓存的 Token 数 */
+  cacheWrite: number;
+  /** 写入 1 小时保留期缓存的 Token 数（属于 cacheWrite 的子集） */
+  cacheWrite1h?: number;
+  /** 思考推理消耗的 Token 数（已包含在 output 中，不可再与 output 相加） */
+  reasoning?: number;
+  /** 本次请求总 Token 数 */
+  totalTokens: number;
+  /** 按模型目录或厂商上报的费用明细 */
+  cost: PiUsageCost;
+}
+
+/** 工具内部发起的单条嵌套子工具调用记录（如 codemode 脚本内部连招） */
+export interface PiNestedToolCallRecord {
+  /** 子调用唯一 ID */
+  id: string;
+  /** 被调用的子工具名称 */
+  name: string;
+  /** 传入子工具的参数对象（可选） */
+  arguments?: Record<string, unknown>;
+  /** 参数序列化字节数（当参数被裁剪时用于展示体积） */
+  argumentsBytes?: number;
+  /** 子调用最终状态 */
+  status: 'ok' | 'error' | 'unfinished';
+  /** 子调用精确耗时（毫秒） */
+  durationMs?: number;
+  /** 子调用失败时的错误信息 */
+  error?: string;
+}
+
+/** 工具结果附带的嵌套子调用集合 */
+export interface PiNestedToolCalls {
+  /** 按顺序记录的子调用列表 */
+  calls: PiNestedToolCallRecord[];
+  /** 是否完整收录全部子调用（false 表示超出上限被截断） */
+  complete: boolean;
+}
+
+/** SystemMessage 中声明的单个工具定义（toolsAdded 项） */
+export interface PiToolDeclaration {
+  /** 工具名称 */
+  name: string;
+  /** 工具用途说明 */
+  description?: string;
+  /** 工具参数 JSON Schema */
+  parameters?: Record<string, unknown>;
+  /** 可选命名空间 */
+  namespace?: string;
+  /** 可选受限采样配置 */
+  constrainedSampling?: Record<string, unknown>;
+  /** 兼容未来扩展字段 */
+  [key: string]: unknown;
+}
+
+/** SystemMessage 中移除工具的引用标识（toolsRemoved 项） */
+export interface PiToolReference {
+  /** 被移除的工具名称 */
+  name: string;
+  /** 可选命名空间 */
+  namespace?: string;
+}
+
+/** 助手消息附带的运行时或提供商诊断条目 */
+export interface PiAssistantDiagnostic {
+  /** 诊断类型或分类 */
+  type?: string;
+  /** 诊断代码 */
+  code?: string;
+  /** 诊断可读描述 */
+  message?: string;
+  /** 诊断严重级别 */
+  severity?: string;
+  /** 保留原始扩展字段 */
+  [key: string]: unknown;
+}
+
+/** 异步挂起响应句柄（当 stopReason === 'deferred' 时存在） */
+export interface PiDeferredHandle {
+  provider: string;
+  modelId: string;
+  api: string;
+  id: string;
+  expiresAt?: number;
+  pollAfterMs?: number;
+  data?: unknown;
+}
+
+/** 单条对话消息的联合类型（兼容 Pi v1.9.1 原生全量字段） */
 export interface PiAgentMessage {
   /** 消息角色类型 */
   role:
@@ -188,18 +310,62 @@ export interface PiAgentMessage {
   output?: string;
   /** bashExecution 消息对应的进程退出码 */
   exitCode?: number;
+  /** bashExecution 是否被用户中止 */
+  cancelled?: boolean;
+  /** bashExecution 输出是否被截断 */
+  truncated?: boolean;
+  /** bashExecution 输出截断后完整日志保存路径 */
+  fullOutputPath?: string;
+  /** bashExecution 完整日志保存失败时的原因 */
+  fullOutputError?: string;
+  /** bashExecution 是否排除在后续模型上下文之外 */
+  excludeFromContext?: boolean;
   /** 压缩摘要或分支摘要文本 */
   summary?: string;
   /** 压缩前的上下文 Token 数 */
   tokensBefore?: number;
+  /** 分支摘要来源的旧叶子节点 ID */
+  fromId?: string | null;
+  /** 底层协议类型（如 anthropic-messages / google-interactions / openai-responses） */
+  api?: string;
   /** 生成该回复的提供商 ID */
   provider?: string;
   /** 生成该回复的模型 ID */
   model?: string;
-  /** 停止生成原因（stop / length / toolUse / error / aborted 等） */
+  /** 厂商接口实际响应的物理模型 ID（虚拟模型路由时可能与 model 不同） */
+  responseModel?: string;
+  /** 厂商响应唯一 ID */
+  responseId?: string;
+  /** 本次响应请求时使用的 Pi 思考档位 */
+  thinkingLevel?: PiThinkingLevel | string;
+  /** 映射发往底层厂商协议的思考参数值 */
+  providerThinkingLevel?: string;
+  /** 本次模型调用或嵌套工具调用的 Token 与费用统计 */
+  usage?: PiUsage;
+  /** Pi 内核记录的本次助手生成耗时（毫秒） */
+  durationMs?: number;
+  /** 停止生成原因（pending / stop / length / toolUse / error / aborted / deferred） */
   stopReason?: string;
+  /** 厂商原始停止原因字符串 */
+  rawStopReason?: string;
+  /** 是否结束当前回合 */
+  endTurn?: boolean;
+  /** 异步挂起句柄（stopReason === 'deferred' 时） */
+  deferred?: PiDeferredHandle;
   /** 错误详情提示文本 */
   errorMessage?: string;
+  /** 厂商或运行时附带的诊断信息列表 */
+  diagnostics?: PiAssistantDiagnostic[];
+  /** 工具执行内部发起的嵌套子工具调用记录（role === 'toolResult' 时） */
+  nestedCalls?: PiNestedToolCalls;
+  /** 工具结果或自定义消息附带的扩展结构化详情（不进模型上下文） */
+  details?: unknown;
+  /** SystemMessage 按命名段存储的提示词补丁（null 表示移除该段） */
+  sections?: Record<string, string | null>;
+  /** SystemMessage 新增的工具声明清单 */
+  toolsAdded?: PiToolDeclaration[];
+  /** SystemMessage 移除的工具引用清单 */
+  toolsRemoved?: Array<PiToolReference | string>;
   /** 扩展自定义消息子类型 */
   customType?: string;
   /** 是否在主界面显示该自定义消息 */

@@ -20,14 +20,24 @@ import { MessageList } from './components/MessageList';
 import { Composer } from './components/Composer';
 import { TaskStepsTracker } from './components/TaskStepsTracker';
 import { TreeDrawer } from './components/TreeDrawer';
-import { ExecutionTraceDrawer } from './components/ExecutionTraceDrawer';
+import {
+  ExecutionTraceDrawer,
+  type TraceDrawerFilter,
+} from './components/ExecutionTraceDrawer';
+import { TracePanoramaView } from './components/trace/TracePanoramaView';
 import { BrowserDrawer } from './components/BrowserDrawer';
 import { FilePreviewDrawer } from './components/FilePreviewDrawer';
 import { ContextMenu } from './components/ContextMenu';
 import { ResizeHandle } from './components/ResizeHandle';
 import { SettingsModal } from './components/SettingsModal';
 import { ExtensionUiHost, type NotifyToast } from './components/ExtensionUiHost';
-import { buildExecutionTrace } from './utils/traceAnalyzer';
+import { liveTelemetryStore } from './utils/liveTelemetryStore';
+import {
+  buildPersistedSessionTrace,
+  overlayLiveStreamingTrace,
+  toSimpleDrawerReport,
+} from './utils/sessionTraceBuilder';
+import type { PiSessionEntry, TraceJumpAnchor } from './types/trace';
 import type {
   BridgeRuntimeInfo,
   LiveToolExecution,
@@ -138,8 +148,9 @@ export function App() {
   const [updateStatus, setUpdateStatus] = useState<PiUpdateStatus | null>(null);
   const [hasShellUpdate, setHasShellUpdate] = useState<boolean>(false);
 
-  // 界面工作台面板、3 区域拖拽宽度与设置弹窗状态
+  // 界面工作台面板、主画布模式（对话 / 全景轨迹）、3 区域拖拽宽度与设置弹窗状态
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(false);
+  const [mainCanvasMode, setMainCanvasMode] = useState<'chat' | 'trace_panorama'>('chat');
   const [rightPanel, setRightPanel] = useState<'none' | 'trace' | 'tree' | 'browser' | 'file'>(
     'none'
   );
@@ -158,13 +169,33 @@ export function App() {
   );
   const mainCanvasRef = useRef<HTMLElement | null>(null);
 
-  // 第 0 步：开局环境快照（规则、Skills、MCP）与主聊天跳转定位请求
+  // 第 0 步：开局环境快照（规则、Skills、MCP）、权威持久化条目流与跨视图共享轨迹控制态
   const [envSnapshot, setEnvSnapshot] = useState<PiEnvironmentSnapshot | null>(null);
-  const [jumpTarget, setJumpTarget] = useState<{
-    messageIndex?: number;
-    toolCallId?: string;
+  const [sessionEntries, setSessionEntries] = useState<PiSessionEntry[]>([]);
+  /** undefined 表示尚未拉取原生 entries（走 fallback_messages）；null 表示 resetLeaf 空活跃树 */
+  const [entriesLeafId, setEntriesLeafId] = useState<string | null | undefined>(undefined);
+  const [persistedTelemetryTick, setPersistedTelemetryTick] = useState<number>(0);
+  const [liveTelemetryTick, setLiveTelemetryTick] = useState<number>(0);
+  /** 与 activeSessionIdRef 严格同步的遥测桶 ID，确保事件写入与快照读取 100% 指向同一会话桶 */
+  const [telemetrySessionId, setTelemetrySessionId] = useState<string>('__default__');
+  const [traceScope, setTraceScope] = useState<'current_turn' | 'full_session'>('current_turn');
+  const [traceDrawerFilter, setTraceDrawerFilter] = useState<TraceDrawerFilter>('all');
+  const [traceSelectedNodeId, setTraceSelectedNodeId] = useState<string | null>(null);
+  const [traceInspectorTab, setTraceInspectorTab] = useState<'plain' | 'json'>('plain');
+  const [traceScrollRequest, setTraceScrollRequest] = useState<{
+    nodeId: string;
     nonce: number;
   } | null>(null);
+
+  const entriesRef = useRef<PiSessionEntry[]>([]);
+  const entriesLeafIdRef = useRef<string | null | undefined>(undefined);
+  const activeSessionIdRef = useRef<string>('__default__');
+  const sessionGenRef = useRef<number>(0);
+  const entriesReqSeqRef = useRef<number>(0);
+
+  const [jumpTarget, setJumpTarget] = useState<
+    (TraceJumpAnchor & { nonce: number }) | null
+  >(null);
 
   const [settingsModal, setSettingsModal] = useState<{
     isOpen: boolean;
@@ -348,12 +379,89 @@ export function App() {
     [api, showAllWorkspaces, runtime.cwd]
   );
 
-  /** 向 Pi 拉取全套最新会话状态、消息、模型、命令、统计与分支树 */
+  /** 重置当前会话的持久化轨迹条目缓存（切换会话/新建/分叉/切工作区时调用，防止跨会话串味） */
+  const resetSessionTraceCache = useCallback((nextSessionId?: string) => {
+    sessionGenRef.current += 1;
+    entriesRef.current = [];
+    entriesLeafIdRef.current = undefined;
+    const resolvedId = nextSessionId || '__default__';
+    activeSessionIdRef.current = resolvedId;
+    setTelemetrySessionId(resolvedId);
+    setSessionEntries([]);
+    setEntriesLeafId(undefined);
+    setTraceSelectedNodeId(null);
+    setTraceScrollRequest(null);
+  }, []);
+
+  /** 向 Pi 全量拉取权威树条目（get_entries） */
+  const fetchEntriesFull = useCallback(async () => {
+    if (!api) return;
+    const gen = sessionGenRef.current;
+    const reqSeq = ++entriesReqSeqRef.current;
+    try {
+      const res = await api.sendCommand<{ entries?: PiSessionEntry[]; leafId?: string | null }>({
+        type: 'get_entries',
+      });
+      if (gen !== sessionGenRef.current || reqSeq < entriesReqSeqRef.current) return;
+      const list = Array.isArray(res?.entries) ? res.entries : [];
+      const nextLeaf = res?.leafId ?? null;
+      entriesRef.current = list;
+      entriesLeafIdRef.current = nextLeaf;
+      setSessionEntries(list);
+      setEntriesLeafId(nextLeaf);
+    } catch {
+      // 容错：旧版或静态环境不支持 get_entries 时维持 fallback_messages 降级态
+    }
+  }, [api]);
+
+  /** 运行期按 since 游标增量拉取新增持久化条目，若游标失效自动无感回退全量拉取 */
+  const fetchEntriesIncremental = useCallback(async () => {
+    if (!api) return;
+    const current = entriesRef.current;
+    if (current.length === 0) {
+      await fetchEntriesFull();
+      return;
+    }
+    const gen = sessionGenRef.current;
+    const reqSeq = ++entriesReqSeqRef.current;
+    const lastId = current[current.length - 1]?.id;
+    if (!lastId) {
+      await fetchEntriesFull();
+      return;
+    }
+    try {
+      const res = await api.sendCommand<{ entries?: PiSessionEntry[]; leafId?: string | null }>({
+        type: 'get_entries',
+        since: lastId,
+      });
+      if (gen !== sessionGenRef.current || reqSeq < entriesReqSeqRef.current) return;
+      const delta = Array.isArray(res?.entries) ? res.entries : [];
+      const nextLeaf = res?.leafId ?? null;
+      if (delta.length > 0) {
+        const existingIds = new Set(entriesRef.current.map((e) => e.id));
+        const appended = delta.filter((e) => e && e.id && !existingIds.has(e.id));
+        if (appended.length > 0) {
+          const merged = [...entriesRef.current, ...appended];
+          entriesRef.current = merged;
+          setSessionEntries(merged);
+        }
+      }
+      entriesLeafIdRef.current = nextLeaf;
+      setEntriesLeafId(nextLeaf);
+    } catch {
+      // since 游标因分支重置/压缩等原因失效时，无感自动回退一次全量拉取
+      await fetchEntriesFull();
+    }
+  }, [api, fetchEntriesFull]);
+
+  /** 向 Pi 拉取全套最新会话状态、消息、权威条目、模型、命令、统计与分支树 */
   const syncFullSessionFromPi = useCallback(
     async (cwdForScan?: string) => {
       if (!api) return;
+      const gen = sessionGenRef.current;
+      const reqSeq = ++entriesReqSeqRef.current;
       try {
-        const [st, msgRes, modelRes, thinkRes, cmdRes, statsRes, forkRes, treeRes] =
+        const [st, msgRes, modelRes, thinkRes, cmdRes, statsRes, forkRes, treeRes, entriesRes] =
           await Promise.all([
             api.sendCommand<PiSessionState>({ type: 'get_state' }),
             api.sendCommand<{ messages: PiAgentMessage[] }>({ type: 'get_messages' }),
@@ -365,7 +473,20 @@ export function App() {
             api.sendCommand<PiSessionStats>({ type: 'get_session_stats' }),
             api.sendCommand<{ messages: PiForkMessageItem[] }>({ type: 'get_fork_messages' }),
             api.sendCommand<{ tree: PiTreeNode[]; leafId: string | null }>({ type: 'get_tree' }),
+            api
+              .sendCommand<{ entries?: PiSessionEntry[]; leafId?: string | null }>({
+                type: 'get_entries',
+              })
+              .catch(() => null),
           ]);
+
+        if (gen !== sessionGenRef.current) return;
+
+        // 优先锁定当前活跃 sessionId，保障后续实时遥测桶读写 100% 隔离不串味
+        if (st?.sessionId) {
+          activeSessionIdRef.current = st.sessionId;
+          setTelemetrySessionId(st.sessionId);
+        }
 
         setSessionState(st);
         setMessages(msgRes?.messages || []);
@@ -375,6 +496,16 @@ export function App() {
         setSessionStats(statsRes || null);
         setForkableMessages(forkRes?.messages || []);
         setTreeData(treeRes || { tree: [], leafId: null });
+
+        if (entriesRes && reqSeq >= entriesReqSeqRef.current) {
+          const list = Array.isArray(entriesRes.entries) ? entriesRes.entries : [];
+          const nextLeaf = entriesRes.leafId ?? null;
+          entriesRef.current = list;
+          entriesLeafIdRef.current = nextLeaf;
+          setSessionEntries(list);
+          setEntriesLeafId(nextLeaf);
+        }
+
         // 当整场会话已有缓存读取记录且本轮尚未覆写缓存命中率时，同步会话级缓存命中率
         if (statsRes?.tokens) {
           const { input, cacheRead } = statsRes.tokens;
@@ -398,22 +529,58 @@ export function App() {
   // 持有最新同步函数引用，避免长驻 api.onEvent 闭包读到切换工作区之前的过时 cwd / showAllWorkspaces
   const syncFullSessionRef = useRef(syncFullSessionFromPi);
   const refreshNativeSessionsRef = useRef(refreshNativeSessions);
+  const fetchEntriesIncrementalRef = useRef(fetchEntriesIncremental);
   useEffect(() => {
     syncFullSessionRef.current = syncFullSessionFromPi;
     refreshNativeSessionsRef.current = refreshNativeSessions;
-  }, [syncFullSessionFromPi, refreshNativeSessions]);
+    fetchEntriesIncrementalRef.current = fetchEntriesIncremental;
+  }, [syncFullSessionFromPi, refreshNativeSessions, fetchEntriesIncremental]);
 
-  // 支持桌面端常用快捷键 Ctrl+, 快速呼出设置中心
+  // 支持桌面端快捷键：Ctrl+, 呼出设置中心；全景态 Esc 按严格优先级分层回退
+  // 优先级：弹窗/灯箱/右键菜单 → 输入框失焦 → 收起右侧附属抽屉（文件预览/分支树） → 退出全景返回对话
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === ',') {
         e.preventDefault();
         handleOpenSettings('providers');
+        return;
+      }
+      if (e.key === 'Escape' && mainCanvasMode === 'trace_panorama') {
+        if (settingsModal.isOpen || pendingDeleteSession || dialogQueue.length > 0) return;
+        if (document.querySelector('[data-trace-lightbox="true"]')) return;
+        if (document.querySelector('[role="menu"]')) return;
+
+        const activeEl = document.activeElement;
+        if (
+          activeEl instanceof HTMLInputElement ||
+          activeEl instanceof HTMLTextAreaElement ||
+          activeEl instanceof HTMLSelectElement
+        ) {
+          activeEl.blur();
+          e.preventDefault();
+          return;
+        }
+
+        if (rightPanel === 'file' || rightPanel === 'tree') {
+          e.preventDefault();
+          setRightPanel('none');
+          return;
+        }
+
+        e.preventDefault();
+        setMainCanvasMode('chat');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleOpenSettings]);
+  }, [
+    handleOpenSettings,
+    mainCanvasMode,
+    rightPanel,
+    settingsModal.isOpen,
+    pendingDeleteSession,
+    dialogQueue.length,
+  ]);
 
   // ========== 2. 启动桥接并订阅 Pi 实时流式事件 ==========
   useEffect(() => {
@@ -435,6 +602,39 @@ export function App() {
 
     const unsubEvent = api.onEvent((event) => {
       const type = String(event.type || '');
+
+      // 全量实时 RPC 事件同步喂入按 sessionId 隔离的实时遥测状态机（精准记录 TTFT、工具耗时与瞬态重试）
+      liveTelemetryStore.ingestRpcEvent(activeSessionIdRef.current, event, {
+        leafId: entriesLeafIdRef.current ?? null,
+      });
+      if (
+        type === 'message_end' ||
+        type === 'tool_execution_end' ||
+        type === 'auto_retry_start' ||
+        type === 'auto_retry_end' ||
+        type === 'summarization_retry_scheduled' ||
+        type === 'summarization_retry_attempt_start' ||
+        type === 'summarization_retry_finished' ||
+        type === 'compaction_start' ||
+        type === 'compaction_end' ||
+        type === 'extension_error' ||
+        type === 'bash_execution_update'
+      ) {
+        setPersistedTelemetryTick((v) => v + 1);
+        setLiveTelemetryTick((v) => v + 1);
+      } else if (
+        type === 'message_start' ||
+        type === 'tool_execution_start' ||
+        type === 'tool_execution_update'
+      ) {
+        setLiveTelemetryTick((v) => v + 1);
+      }
+
+      // 运行期在 turn_end / entry_appended 时使用 since 游标增量拉取新落盘条目
+      if (type === 'turn_end' || type === 'entry_appended') {
+        void fetchEntriesIncrementalRef.current();
+        return;
+      }
 
       // ---------- A. 扩展 UI 子协议 ----------
       if (type === 'extension_ui_request') {
@@ -491,6 +691,7 @@ export function App() {
         streamingBlocksRef.current = [];
         toolArgBuffersRef.current = {};
         setSessionState((prev) => (prev ? { ...prev, isStreaming: false } : prev));
+        void fetchEntriesIncrementalRef.current();
         void syncFullSessionRef.current();
         return;
       }
@@ -524,6 +725,7 @@ export function App() {
       if (type === 'compaction_end') {
         setSessionState((prev) => (prev ? { ...prev, isCompacting: false } : prev));
         pushToast('上下文压缩完成', 'info');
+        void fetchEntriesIncrementalRef.current();
         void syncFullSessionRef.current();
         return;
       }
@@ -773,6 +975,7 @@ export function App() {
     setStreamingMessage(null);
     setLiveTools({});
     setPerfMetrics({ tokensPerSecond: null, ttftMs: null, elapsedMs: null, cacheHitRate: null });
+    resetSessionTraceCache();
     const updatedList = await api.addWorkspace(targetDir);
     if (Array.isArray(updatedList) && updatedList.length > 0) {
       setWorkspaces(updatedList);
@@ -925,6 +1128,7 @@ export function App() {
         pushToast('新建会话被扩展取消', 'warning');
         return;
       }
+      setMessages([]);
       setLiveTools({});
       setStreamingMessage(null);
       streamingBlocksRef.current = [];
@@ -932,6 +1136,7 @@ export function App() {
       setSteeringQueue([]);
       setFollowUpQueue([]);
       setPerfMetrics({ tokensPerSecond: null, ttftMs: null, elapsedMs: null, cacheHitRate: null });
+      resetSessionTraceCache();
       await syncFullSessionFromPi();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '新建会话失败', 'error');
@@ -941,6 +1146,7 @@ export function App() {
   const handleSelectSession = async (session: NativeSessionSummary) => {
     if (!api) return;
     try {
+      setMessages([]);
       setLiveTools({});
       setStreamingMessage(null);
       streamingBlocksRef.current = [];
@@ -948,6 +1154,7 @@ export function App() {
       setSteeringQueue([]);
       setFollowUpQueue([]);
       setPerfMetrics({ tokensPerSecond: null, ttftMs: null, elapsedMs: null, cacheHitRate: null });
+      resetSessionTraceCache(session.sessionId);
       if (session.cwd && session.cwd.toLowerCase() !== runtime.cwd.toLowerCase()) {
         const info = await api.startBridge(session.cwd, session.filePath);
         setRuntime(info);
@@ -967,6 +1174,8 @@ export function App() {
         await handleSelectSession(targetSession);
       }
       await api.sendCommand({ type: 'clone' });
+      setMessages([]);
+      resetSessionTraceCache();
       await syncFullSessionFromPi();
       pushToast('已克隆会话分支');
     } catch (err) {
@@ -982,6 +1191,7 @@ export function App() {
       }
       await api.sendCommand({ type: 'set_session_name', name });
       setSessionState((prev) => (prev ? { ...prev, sessionName: name } : prev));
+      void fetchEntriesIncremental();
       await refreshNativeSessions();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '重命名失败', 'error');
@@ -1003,6 +1213,7 @@ export function App() {
         setEditorText(res.text);
       }
       setLiveTools({});
+      resetSessionTraceCache();
       await syncFullSessionFromPi();
       pushToast('已从该节点创建分叉，原消息已填入输入框');
     } catch (err) {
@@ -1085,6 +1296,7 @@ export function App() {
     try {
       await api.sendCommand({ type: 'set_thinking_level', level });
       setSessionState((prev) => (prev ? { ...prev, thinkingLevel: level } : prev));
+      void fetchEntriesIncremental();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '设置思考强度失败', 'error');
     }
@@ -1207,27 +1419,102 @@ export function App() {
   const aboveWidgets = allWidgets.filter((w) => w.placement === 'aboveEditor');
   const belowWidgets = allWidgets.filter((w) => w.placement === 'belowEditor');
 
-  // 实时计算执行轨迹步数（供右上角「轨迹」按钮轻量角标展示）
+  // ========== 双层 useMemo 构建单源 4 层会话轨迹模型（严格隔离高频流式 delta 与落盘树回溯） ==========
+  const activeTelemetrySessionId = telemetrySessionId;
+
+  const persistedLiveTelemetry = useMemo(
+    () => liveTelemetryStore.getSnapshot(activeTelemetrySessionId),
+    // 仅在会话切换、落盘完成或瞬态重试/异常事件时刷新，绝不随每秒 30 次的 message_update 抖动
+    [activeTelemetrySessionId, persistedTelemetryTick]
+  );
+
+  // 第一层 Memo：权威持久化 entries 树回溯、压缩归档分组与 System Prompt Replay
+  const persistedTraceModel = useMemo(
+    () =>
+      buildPersistedSessionTrace({
+        sessionId: activeTelemetrySessionId,
+        entries: sessionEntries,
+        leafId: entriesLeafId,
+        envSnapshot,
+        sessionStats,
+        sessionState,
+        fallbackMessages: messages,
+        liveTelemetry: persistedLiveTelemetry,
+      }),
+    [
+      activeTelemetrySessionId,
+      sessionEntries,
+      entriesLeafId,
+      envSnapshot,
+      sessionStats,
+      sessionState,
+      messages,
+      persistedLiveTelemetry,
+    ]
+  );
+
+  // 第二层轻量 Memo：仅增量叠加末尾流式吐字与运行中工具，流式吐字零卡顿
+  const sessionTraceModel = useMemo(() => {
+    const liveSnap = liveTelemetryStore.getSnapshot(activeTelemetrySessionId);
+    return overlayLiveStreamingTrace(persistedTraceModel, {
+      streamingMessage,
+      liveTools,
+      liveTelemetry: liveSnap,
+      envSnapshot,
+      latestMessages: messages,
+    });
+  }, [
+    persistedTraceModel,
+    activeTelemetrySessionId,
+    streamingMessage,
+    liveTools,
+    liveTelemetryTick,
+    envSnapshot,
+    messages,
+  ]);
+
+  // 实时计算执行轨迹步数（供右上角「轨迹」按钮轻量角标展示，100% 源自统一单源模型）
   const liveTraceStepCount = useMemo(() => {
-    const turnReport = buildExecutionTrace({
-      messages,
-      streamingMessage,
-      liveTools,
-      tree: treeData.tree,
-      envSnapshot,
-      scope: 'current_turn',
-    });
+    const turnReport = toSimpleDrawerReport(sessionTraceModel, 'current_turn');
     if (turnReport.steps.length > 0) return turnReport.steps.length;
-    const fullReport = buildExecutionTrace({
-      messages,
-      streamingMessage,
-      liveTools,
-      tree: treeData.tree,
-      envSnapshot,
-      scope: 'full_session',
-    });
+    const fullReport = toSimpleDrawerReport(sessionTraceModel, 'full_session');
     return fullReport.steps.length;
-  }, [messages, streamingMessage, liveTools, treeData.tree, envSnapshot]);
+  }, [sessionTraceModel]);
+
+  /** 切入主画布「全景轨迹」工作台（可选指定节点自动选中并滚入视口中央） */
+  const handleOpenTracePanorama = useCallback(
+    (nodeId?: string) => {
+      if (nodeId) {
+        setTraceSelectedNodeId(nodeId);
+        setTraceScrollRequest({ nodeId, nonce: Date.now() });
+      }
+      // 简版抽屉自动退让隐藏，避免同屏出现双份轨迹
+      setRightPanel((cur) => (cur === 'trace' ? 'none' : cur));
+      setMainCanvasMode('trace_panorama');
+      void refreshEnvironmentSnapshot();
+      if (api) {
+        void fetchEntriesIncremental();
+      }
+    },
+    [api, fetchEntriesIncremental, refreshEnvironmentSnapshot]
+  );
+
+  /** 退出「全景轨迹」工作台返回聊天（原聊天区通过 hidden 保活，附件草稿与滚动位零丢失） */
+  const handleExitTracePanorama = useCallback(() => {
+    setMainCanvasMode('chat');
+  }, []);
+
+  /** 从简版抽屉或全景工作台点击「定位到对话」：立即切回聊天并定位高亮（跨压缩归档节点弹温和提示） */
+  const handleJumpToChatFromTrace = useCallback(
+    (anchor: TraceJumpAnchor) => {
+      setMainCanvasMode('chat');
+      setJumpTarget({ ...anchor, nonce: Date.now() });
+      if (anchor.compactedIntoEntryId) {
+        pushToast('该早期步骤已归档入此处的上下文压缩摘要', 'info');
+      }
+    },
+    [pushToast]
+  );
 
   // 3 区域左右拖拽调宽处理函数（支持边界夹紧与实时同步）
   const handleResizeSidebar = useCallback((dx: number) => {
@@ -1367,20 +1654,28 @@ export function App() {
           isSidebarCollapsed={isSidebarCollapsed}
           isBrowserOpen={rightPanel === 'browser'}
           isTreeOpen={rightPanel === 'tree'}
-          isTraceOpen={rightPanel === 'trace'}
+          isTraceOpen={rightPanel === 'trace' && mainCanvasMode === 'chat'}
+          isTracePanoramaOpen={mainCanvasMode === 'trace_panorama'}
           traceStepCount={liveTraceStepCount}
           isStreaming={Boolean(sessionState?.isStreaming)}
           hasMessages={hasConversation}
           hasUpdate={hasAnyUpdate}
           onToggleSidebar={() => setIsSidebarCollapsed((v) => !v)}
+          onExitTracePanorama={handleExitTracePanorama}
           onToggleBrowser={() =>
             setRightPanel((cur) => (cur === 'browser' ? 'none' : 'browser'))
           }
           onToggleTrace={() => {
+            // 全景模式下点「轨迹」直接退出全景回对话；关闭状态点「轨迹」严格默认进入简版窄抽屉
+            if (mainCanvasMode === 'trace_panorama') {
+              setMainCanvasMode('chat');
+              return;
+            }
             setRightPanel((cur) => {
               const next = cur === 'trace' ? 'none' : 'trace';
               if (next === 'trace') {
                 void refreshEnvironmentSnapshot();
+                if (api) void fetchEntriesIncremental();
               }
               return next;
             });
@@ -1397,9 +1692,12 @@ export function App() {
         />
 
         <div className="flex-1 min-h-0 flex overflow-hidden relative">
+          {/* 原聊天主画布：切入全景轨迹时严格采用 CSS hidden 原地保活（绝不 unmount MessageList 与 Composer！） */}
           <main
             ref={mainCanvasRef}
-            className="relative flex-1 min-w-0 h-full flex flex-col overflow-hidden bg-white"
+            className={`relative flex-1 min-w-0 h-full flex flex-col overflow-hidden bg-white ${
+              mainCanvasMode === 'trace_panorama' ? 'hidden' : ''
+            }`}
           >
             {/* 拖拽过程中仅在主画布顶部正中悬浮展示极简像素尺寸指示，松开立即消失，绝不遮挡右侧面板 */}
             {activeResizeBadgeText && (
@@ -1535,22 +1833,48 @@ export function App() {
             {!hasConversation && <div className="flex-[1.25] min-h-0" />}
           </main>
 
-          {/* 右侧抽屉左边界拖拽调宽把手 */}
-          {rightPanel !== 'none' && (
-            <ResizeHandle
-              className="-ml-[4px] -mr-[4px]"
-              title="左右拖动调整右侧面板宽度（双击恢复默认）"
-              onDelta={handleResizeRightDrawer}
-              onDragStateChange={(dragging) => setActiveResizeZone(dragging ? 'right' : null)}
-              onReset={() =>
-                setLayoutWidths((prev) =>
-                  isWideRightPanel
-                    ? { ...prev, wideDrawerWidth: DEFAULT_WIDE_DRAWER_WIDTH }
-                    : { ...prev, rightDrawerWidth: DEFAULT_RIGHT_DRAWER_WIDTH }
-                )
-              }
+          {/* 主画布宽屏「全量分层轨迹」全景工作台（与右侧 FilePreviewDrawer / BrowserDrawer / TreeDrawer 共存） */}
+          {mainCanvasMode === 'trace_panorama' && (
+            <TracePanoramaView
+              model={sessionTraceModel}
+              scope={traceScope}
+              onScopeChange={setTraceScope}
+              selectedNodeId={traceSelectedNodeId}
+              onSelectNode={setTraceSelectedNodeId}
+              inspectorTab={traceInspectorTab}
+              onInspectorTabChange={setTraceInspectorTab}
+              externalScrollRequest={traceScrollRequest}
+              onRefresh={() => {
+                void refreshEnvironmentSnapshot();
+                if (api) void syncFullSessionFromPi();
+              }}
+              onJumpToChat={handleJumpToChatFromTrace}
+              onPreviewFile={handlePreviewFile}
+              onOpenExtensionsSettings={() => handleOpenSettings('extensions')}
+              onOpenTreeDrawer={() => {
+                setRightPanel('tree');
+                if (api) void syncFullSessionFromPi();
+              }}
             />
           )}
+
+          {/* 右侧抽屉左边界拖拽调宽把手 */}
+          {rightPanel !== 'none' &&
+            !(rightPanel === 'trace' && mainCanvasMode === 'trace_panorama') && (
+              <ResizeHandle
+                className="-ml-[4px] -mr-[4px]"
+                title="左右拖动调整右侧面板宽度（双击恢复默认）"
+                onDelta={handleResizeRightDrawer}
+                onDragStateChange={(dragging) => setActiveResizeZone(dragging ? 'right' : null)}
+                onReset={() =>
+                  setLayoutWidths((prev) =>
+                    isWideRightPanel
+                      ? { ...prev, wideDrawerWidth: DEFAULT_WIDE_DRAWER_WIDTH }
+                      : { ...prev, rightDrawerWidth: DEFAULT_RIGHT_DRAWER_WIDTH }
+                  )
+                }
+              />
+            )}
 
           {/* 右侧可随时开关的内置浏览器面板（保活驻留，切换其他面板不丢页面进度） */}
           <BrowserDrawer
@@ -1572,14 +1896,15 @@ export function App() {
             onOpenInBuiltInBrowser={handleOpenInBuiltInBrowser}
           />
 
-          {/* 右侧按需展开的「执行轨迹摘要」面板 */}
+          {/* 右侧按需展开的「执行轨迹摘要」简版窄抽屉（与全景共享统一单源模型与控制态） */}
           <ExecutionTraceDrawer
-            isOpen={rightPanel === 'trace'}
+            isOpen={rightPanel === 'trace' && mainCanvasMode === 'chat'}
             width={layoutWidths.rightDrawerWidth}
-            messages={messages}
-            streamingMessage={streamingMessage}
-            liveTools={liveTools}
-            tree={treeData.tree}
+            traceModel={sessionTraceModel}
+            scope={traceScope}
+            onScopeChange={setTraceScope}
+            filter={traceDrawerFilter}
+            onFilterChange={setTraceDrawerFilter}
             sessionState={sessionState}
             envSnapshot={envSnapshot}
             onClose={() => setRightPanel('none')}
@@ -1587,9 +1912,8 @@ export function App() {
               void refreshEnvironmentSnapshot();
               if (api) void syncFullSessionFromPi();
             }}
-            onJumpToStep={(target) => {
-              setJumpTarget({ ...target, nonce: Date.now() });
-            }}
+            onOpenPanorama={handleOpenTracePanorama}
+            onJumpToStep={handleJumpToChatFromTrace}
             onPreviewFile={handlePreviewFile}
             onOpenExtensionsSettings={() => handleOpenSettings('extensions')}
           />

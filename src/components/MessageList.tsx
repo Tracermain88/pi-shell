@@ -49,8 +49,15 @@ export interface MessageListProps {
   onForkEntry: (entryId: string) => void;
   /** 中央对话阅读区最大宽度（像素，支持左右拖拽同步调宽） */
   chatMaxWidth?: number;
-  /** 来自执行轨迹面板的定位跳转请求（滚动并短暂高亮目标消息或工具卡片） */
-  jumpTarget?: { messageIndex?: number; toolCallId?: string; nonce: number } | null;
+  /** 来自执行轨迹面板或全景复盘的定位跳转请求（滚动并短暂高亮目标消息、工具卡或压缩摘要卡） */
+  jumpTarget?: {
+    messageIndex?: number;
+    toolCallId?: string;
+    entryId?: string;
+    compactedIntoEntryId?: string;
+    compactionMessageIndex?: number;
+    nonce: number;
+  } | null;
   /** 在右侧内置浏览器中打开网页链接 */
   onOpenInBuiltInBrowser?: (url: string) => void;
   /** 在系统外部浏览器中打开网页链接 */
@@ -659,30 +666,55 @@ export const MessageList: React.FC<MessageListProps> = ({
     }
   }, [visibleItems.length, streamingMessage]);
 
-  // 响应右上角执行轨迹面板的点击定位请求：滚动到指定工具卡片或消息并柔和闪烁提示
+  // 响应执行轨迹抽屉或全景复盘的点击定位请求：滚动到指定工具卡片、消息或压缩摘要卡并柔和闪烁提示
   useEffect(() => {
     if (!jumpTarget || !scrollContainerRef.current) return;
-    const root = scrollContainerRef.current;
-    let targetEl: HTMLElement | null = null;
-    let key: string | null = null;
+    let highlightTimer: number | null = null;
+    // 使用双 rAF 确保从全景 hidden 切回聊天可见后浏览器已完成布局计算
+    const raf = window.requestAnimationFrame(() => {
+      const root = scrollContainerRef.current;
+      if (!root) return;
+      let targetEl: HTMLElement | null = null;
+      let key: string | null = null;
 
-    if (jumpTarget.toolCallId) {
-      const escaped = jumpTarget.toolCallId.replace(/"/g, '\\"');
-      targetEl = root.querySelector(`[data-trace-tool-id="${escaped}"]`);
-      key = `tool:${jumpTarget.toolCallId}`;
-    }
-    if (!targetEl && typeof jumpTarget.messageIndex === 'number') {
-      targetEl = root.querySelector(`[data-trace-msg-index="${jumpTarget.messageIndex}"]`);
-      key = `msg:${jumpTarget.messageIndex}`;
-    }
-    if (targetEl) {
-      targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      setHighlightedKey(key);
-      const timer = window.setTimeout(() => {
-        setHighlightedKey((cur) => (cur === key ? null : cur));
-      }, 1500);
-      return () => window.clearTimeout(timer);
-    }
+      if (jumpTarget.toolCallId) {
+        const escaped = jumpTarget.toolCallId.replace(/"/g, '\\"');
+        targetEl = root.querySelector(`[data-trace-tool-id="${escaped}"]`);
+        key = `tool:${jumpTarget.toolCallId}`;
+      }
+      if (!targetEl && typeof jumpTarget.messageIndex === 'number') {
+        targetEl = root.querySelector(`[data-trace-msg-index="${jumpTarget.messageIndex}"]`);
+        key = `msg:${jumpTarget.messageIndex}`;
+      }
+      if (!targetEl && typeof jumpTarget.compactionMessageIndex === 'number') {
+        targetEl = root.querySelector(
+          `[data-trace-msg-index="${jumpTarget.compactionMessageIndex}"]`
+        );
+        key = `msg:${jumpTarget.compactionMessageIndex}`;
+      }
+      if (!targetEl && jumpTarget.compactedIntoEntryId) {
+        const compactNodes = root.querySelectorAll('[data-trace-compaction="true"]');
+        if (compactNodes.length > 0) {
+          const lastCompact = compactNodes[compactNodes.length - 1] as HTMLElement;
+          targetEl = lastCompact;
+          const idxAttr = lastCompact.getAttribute('data-trace-msg-index');
+          key = idxAttr ? `msg:${idxAttr}` : 'compaction-fallback';
+        }
+      }
+
+      if (targetEl) {
+        targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        setHighlightedKey(key);
+        highlightTimer = window.setTimeout(() => {
+          setHighlightedKey((cur) => (cur === key ? null : cur));
+        }, 1600);
+      }
+    });
+
+    return () => {
+      window.cancelAnimationFrame(raf);
+      if (highlightTimer !== null) window.clearTimeout(highlightTimer);
+    };
   }, [jumpTarget]);
 
   const findForkId = (userText: string): string | null => {
@@ -955,8 +987,9 @@ export const MessageList: React.FC<MessageListProps> = ({
               <div
                 key={index}
                 data-trace-msg-index={origIndex}
+                data-trace-compaction="true"
                 className={`p-3 rounded-lg border border-zinc-200/80 bg-zinc-50/70 text-xs text-zinc-600 space-y-1 transition-all duration-300 ${
-                  isMsgHighlighted ? 'ring-2 ring-blue-400/60' : ''
+                  isMsgHighlighted ? 'ring-2 ring-blue-400/60 bg-blue-50/30' : ''
                 }`}
               >
                 <div className="flex items-center gap-1.5 font-medium text-zinc-800">
@@ -973,7 +1006,10 @@ export const MessageList: React.FC<MessageListProps> = ({
             return (
               <div
                 key={index}
-                className="p-3 rounded-lg border border-zinc-200/80 bg-zinc-50/70 text-xs text-zinc-600 space-y-1"
+                data-trace-msg-index={origIndex}
+                className={`p-3 rounded-lg border border-zinc-200/80 bg-zinc-50/70 text-xs text-zinc-600 space-y-1 transition-all duration-300 ${
+                  isMsgHighlighted ? 'ring-2 ring-blue-400/60 bg-blue-50/30' : ''
+                }`}
               >
                 <div className="font-medium text-zinc-800">分支摘要</div>
                 <p className="whitespace-pre-wrap leading-relaxed">{msg.summary}</p>
@@ -1014,7 +1050,10 @@ export const MessageList: React.FC<MessageListProps> = ({
             return (
               <div
                 key={index}
-                className="px-3 py-2 rounded-lg border border-dashed border-zinc-200 bg-zinc-50/50 text-xs text-zinc-600"
+                data-trace-msg-index={origIndex}
+                className={`px-3 py-2 rounded-lg border border-dashed border-zinc-200 bg-zinc-50/50 text-xs text-zinc-600 transition-all duration-300 ${
+                  isMsgHighlighted ? 'ring-2 ring-blue-400/60 bg-blue-50/30' : ''
+                }`}
               >
                 <span className="text-[10px] font-mono text-zinc-400 block mb-0.5">
                   {msg.customType || 'extension'}

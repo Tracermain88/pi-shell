@@ -3,8 +3,8 @@
 > 新开对话时只需发：`先读 @README.md 和 @PROGRESS.md，接着往下开发` 即可无感续接。
 
 ## 📍 当前所处阶段
-- **当前版本**：`v1.1.0`
-- **阶段状态**：✅ **第九阶段（全应用 10 项体检修复 + 全厂商动态模型拉取 + 受控思考滚动框）** 已全部完成并发布 `v1.1.0`！
+- **当前版本**：`v1.1.0`（本地开发主线已含第十阶段：Pi 原生全量 4 层轨迹与简版↔全景双态工作台，待统一发版推送）
+- **阶段状态**：✅ **第十阶段（Pi 原生 `get_entries` 全量 4 层分层轨迹 + 简版抽屉↔主画布全景复盘）** 已通过 Carbon 与主控双重审计及 9/9 Playwright 实景验收！
 
 ---
 
@@ -124,6 +124,17 @@
 - [x] **超长思考过程独立可控滚动框与历史阅读防打断（`MessageList.tsx`）**：
   - 思考过程展开后置于独立边框滚动容器内（默认 `max-h-[260px]`，超长思考提供「拉高 460px / 紧凑 260px」一键切换与「复制」按钮，内置 `overscroll-contain` 防滚动穿透），流式思考仅当用户位于思考框底部附近时自动跟随；
   - 主聊天流流式输出期间同步判断用户是否正在向上翻看历史消息，避免强行拉回底部打断阅读。
+
+### 第十阶段：Pi 原生全量 4 层分层轨迹（「简版抽屉 ↔ 主画布全景复盘」）
+- [x] **Pi 原生单源全量轨迹引擎（`src/types/trace.ts` / `src/utils/liveTelemetryStore.ts` / `src/utils/sessionTraceBuilder.ts`）**：
+  - 全面对接 Pi v1.9.1 原生 `get_entries`（含 `since` 游标增量拉取与防乱序保护）及全部 11 种持久化条目，沿 `leafId -> parentId` 精准回溯活跃分支（彻底隔绝废弃分支串味并标记分叉点 `branchFork`）；
+  - 完整还原 `message: system` 分段提示词（自动剥离 XML 外壳 + 中文标题 + Token 估算）与中途热更新 Diff、工具装载/增删清单、压缩前历史无损归档（`archivedTurns`）、`ContextEditEntry` / `LabelEntry` / `BranchSummaryEntry` / `UsageEntry (cache_warm)` / `nestedCalls` 嵌套子调用；
+  - 新建按 `sessionId` LRU 5 桶隔离的 `LiveTelemetryStore` 捕获实时精确 TTFT、思考耗时、官方工具 `durationMs` 及瞬态重试/异常，并在历史重载时诚实标注 `~` 推算标识；严守 `Usage.reasoning` 不二次叠加及按轮次剔除用户空闲的有效耗时核算；
+  - 采用双层 `useMemo`（`buildPersistedSessionTrace` + `overlayLiveStreamingTrace`）保证高频流式吐字零全量重算。
+- [x] **4 层渐进披露全景复盘与双态无缝切换（`src/components/trace/*` / `ExecutionTraceDrawer.tsx` / `TopHeader.tsx` / `MessageList.tsx` / `App.tsx`）**：
+  - **每次打开默认进右侧「简版」窄抽屉**，支持 `[⤢ 全景]` 与单步 `[详情 ↗]` 无缝切入主画布「全景复盘」（原聊天区通过 CSS `hidden` 原地保活，零丢失未发附件与滚动位）；顶栏提供 `[← 返回对话]` 与分层 `Esc` 快捷返回；
+  - 全景工作台完整呈现 **第 0 层开局装备与系统提示词底座**、**第 1 层 5 项总账与可点击定位的彩色耗时占比条**、**第 2 层按轮次「你问 → AI 想 → AI 做 → AI 答」故事线 + 压缩归档夹 + 里程碑横幅**、**第 3 层右侧 `[白话详情 | 原始数据 (JSON)]` 双页签检查器**（7 类定制视图、红绿 Diff、内联图片预览与 Base64/大字段折叠保护）；
+  - 通过 Carbon (`gemini-4-carbon-high`) 与主控两轮严格代码审计 + 1280×820 9/9 Playwright 全链路实景验收（`ConsoleErrors: 0`）。
 
 ---
 

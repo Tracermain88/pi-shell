@@ -10,7 +10,15 @@
  * ============================================================
  */
 import React from 'react';
-import { Activity, Download, GitBranch, Globe, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
+import {
+  Activity,
+  ArrowLeft,
+  Download,
+  GitBranch,
+  Globe,
+  PanelLeftClose,
+  PanelLeftOpen,
+} from 'lucide-react';
 
 export interface TopHeaderProps {
   /** 当前活跃会话显示标题 */
@@ -23,6 +31,8 @@ export interface TopHeaderProps {
   isTreeOpen: boolean;
   /** 右侧执行轨迹摘要面板是否展开 */
   isTraceOpen: boolean;
+  /** 主画布是否正处于「全量全景轨迹」模式 */
+  isTracePanoramaOpen?: boolean;
   /** 当前执行轨迹步数（用于在右上角微弱展示实时步数） */
   traceStepCount: number;
   /** 模型当前是否处于运行流式状态 */
@@ -33,6 +43,8 @@ export interface TopHeaderProps {
   hasUpdate: boolean;
   /** 切换左侧栏展开/收起 */
   onToggleSidebar: () => void;
+  /** 退出全景轨迹模式一键返回对话 */
+  onExitTracePanorama?: () => void;
   /** 切换右侧内置浏览器面板 */
   onToggleBrowser: () => void;
   /** 切换右侧执行轨迹摘要抽屉 */
@@ -51,17 +63,20 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   isBrowserOpen,
   isTreeOpen,
   isTraceOpen,
+  isTracePanoramaOpen = false,
   traceStepCount,
   isStreaming,
   hasMessages,
   hasUpdate,
   onToggleSidebar,
+  onExitTracePanorama,
   onToggleBrowser,
   onToggleTrace,
   onToggleTree,
   onExportHtml,
   onOpenSettings,
 }) => {
+  const isAnyTraceActive = isTraceOpen || isTracePanoramaOpen;
   return (
     <header className="app-drag h-10 shrink-0 pl-3 pr-[144px] bg-white flex items-center justify-between gap-3 select-none z-20">
       {/* 左侧：极简侧栏开关 + 纯净无框当前会话标题 */}
@@ -79,12 +94,30 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
           )}
         </button>
 
+        {isTracePanoramaOpen && onExitTracePanorama && (
+          <button
+            type="button"
+            onClick={onExitTracePanorama}
+            className="app-no-drag inline-flex items-center gap-1 h-7 px-2.5 rounded-lg bg-[#F4F4F5] hover:bg-zinc-200/80 text-zinc-800 text-[12px] font-medium transition-colors cursor-pointer shrink-0"
+            title="退出全景复盘并返回对话（也可按 Esc 返回）"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" />
+            <span>返回对话</span>
+          </button>
+        )}
+
         <span
           className="text-[13px] font-medium text-zinc-700 truncate max-w-[260px] sm:max-w-[380px]"
           title={sessionTitle || '新对话'}
         >
           {sessionTitle || '新对话'}
         </span>
+
+        {isTracePanoramaOpen && (
+          <span className="hidden md:inline-flex items-center px-2 py-0.5 rounded-full bg-zinc-100 text-[10.5px] font-medium text-zinc-500 shrink-0">
+            全景轨迹
+          </span>
+        )}
       </div>
 
       {/* 右侧（位于 Windows 系统窗口控制按钮左侧）：无框幽灵动作区 */}
@@ -117,16 +150,22 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
           <span>浏览器</span>
         </button>
 
-        {/* 3. 执行轨迹摘要面板开关（随时展开或折叠，运行中实时呼吸提示） */}
+        {/* 3. 执行轨迹面板开关（全景态点此直接退出回对话；关闭态点击始终默认进简版抽屉） */}
         <button
           type="button"
           onClick={onToggleTrace}
           className={`app-no-drag inline-flex items-center gap-1 h-7 px-2 rounded-md text-[12px] transition-colors cursor-pointer ${
-            isTraceOpen
+            isAnyTraceActive
               ? 'bg-zinc-100 text-zinc-900 font-medium'
               : 'text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900'
           }`}
-          title={isTraceOpen ? '收起执行轨迹摘要' : '展开执行轨迹摘要（查看调用了哪些工具、MCP 与 Skill）'}
+          title={
+            isTracePanoramaOpen
+              ? '退出全景轨迹返回对话'
+              : isTraceOpen
+                ? '收起执行轨迹摘要'
+                : '展开执行轨迹摘要（默认简版，支持切入全景复盘）'
+          }
         >
           <span className="relative inline-flex items-center">
             <Activity className="w-3.5 h-3.5" />

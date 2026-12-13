@@ -18,6 +18,7 @@ import type {
   PiToolCallContent,
   PiTreeNode,
 } from '../types/pi';
+import type { TraceJumpAnchor } from '../types/trace';
 
 /** 轨迹步骤来源大类 */
 export type TraceSourceCategory = 'pi_core' | 'mcp' | 'skill' | 'rule' | 'extension' | 'system';
@@ -52,6 +53,12 @@ export interface TraceStepItem {
   messageIndex?: number;
   /** 关联的工具调用 ID（用于精准定位到 ToolCallCard） */
   toolCallId?: string;
+  /** 关联的全量分层轨迹节点 ID（供简版抽屉「详情 ↗」直达全景检查器） */
+  nodeId?: string;
+  /** 耗时是否来源于历史时间戳推算（UI 可加 ~ 前缀） */
+  isDurationEstimated?: boolean;
+  /** 完整跳转锚点（支持已压缩归档步骤跳转至主聊天流的压缩摘要卡） */
+  jumpAnchor?: TraceJumpAnchor;
   /** 时间戳（毫秒） */
   timestamp?: number;
 }
@@ -119,7 +126,7 @@ export interface ExecutionTraceReport {
   turnPromptPreview?: string;
 }
 
-const PI_CORE_TOOLS = new Set([
+export const PI_CORE_TOOLS = new Set([
   'read',
   'write',
   'edit',
@@ -134,15 +141,15 @@ const PI_CORE_TOOLS = new Set([
   'read_mcp_resource',
 ]);
 
-const PLAN_TOOLS = new Set(['update_steps', 'update_plan', 'todo_write']);
+export const PLAN_TOOLS = new Set(['update_steps', 'update_plan', 'todo_write']);
 
-function getBaseName(rawPath: string): string {
+export function getBaseName(rawPath: string): string {
   const cleaned = rawPath.replace(/\\/g, '/').replace(/\/+$/, '');
   const parts = cleaned.split('/').filter(Boolean);
   return parts[parts.length - 1] || rawPath;
 }
 
-function extractSkillNameFromPath(
+export function extractSkillNameFromPath(
   rawPath: string,
   envSnapshot: PiEnvironmentSnapshot | null
 ): string {
@@ -162,7 +169,7 @@ function extractSkillNameFromPath(
 }
 
 /** 从思考文本中提取一句极简阶段意图标题 */
-function extractBriefThinkingIntent(thinking: string): string {
+export function extractBriefThinkingIntent(thinking: string): string {
   const cleaned = (thinking || '').trim();
   if (!cleaned) return '';
   const boldMatches = Array.from(cleaned.matchAll(/\*\*([^*\n]{2,40})\*\*/g));
@@ -179,7 +186,7 @@ function extractBriefThinkingIntent(thinking: string): string {
 }
 
 /** 翻译常见 MCP 工具名为简洁人话动作 */
-function describeMcpAction(
+export function describeMcpAction(
   server: string,
   subTool: string,
   args: Record<string, unknown>
@@ -248,7 +255,7 @@ function describeMcpAction(
   }
 }
 
-function extractResultText(msg?: PiAgentMessage): string {
+export function extractResultText(msg?: PiAgentMessage): string {
   if (!msg) return '';
   if (typeof msg.content === 'string') return msg.content;
   if (Array.isArray(msg.content)) {
@@ -260,7 +267,7 @@ function extractResultText(msg?: PiAgentMessage): string {
   return '';
 }
 
-function extractUserMessageText(msg: PiAgentMessage): string {
+export function extractUserMessageText(msg: PiAgentMessage): string {
   const raw =
     typeof msg.content === 'string'
       ? msg.content
