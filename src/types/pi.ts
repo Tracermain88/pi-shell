@@ -918,6 +918,104 @@ export interface PiShellApi {
     status: ShellEnvironmentStatus;
     error?: string;
   }>;
+
+  // -------------------- 多会话并发 Worker 池与桌面通知 --------------------
+  activateSession?: (opts: {
+    cwd: string;
+    sessionPath?: string;
+    sessionId?: string;
+    title?: string;
+    isNew?: boolean;
+  }) => Promise<BridgeRuntimeInfo>;
+  getPoolStatus?: () => Promise<{ activeSessionId: string | null; workers: WorkerSessionBadge[] }>;
+  onPoolStatusChange?: (
+    listener: (payload: { activeSessionId: string | null; workers: WorkerSessionBadge[] }) => void
+  ) => () => void;
+  onFocusSessionRequest?: (
+    listener: (payload: { sessionId?: string; sessionFile?: string; cwd?: string }) => void
+  ) => () => void;
+  getDesktopNotifyEnabled?: () => Promise<boolean>;
+  setDesktopNotifyEnabled?: (enabled: boolean) => Promise<boolean>;
+
+  // -------------------- 工作区 Git 改动总览、Diff、安全撤销与本地提交 --------------------
+  getGitStatus?: (cwd?: string) => Promise<GitWorkspaceStatus>;
+  getGitFileDiff?: (
+    relPath: string,
+    status: GitFileChangeKind,
+    cwd?: string
+  ) => Promise<GitFileDiffResult>;
+  discardGitFile?: (
+    relPath: string,
+    status: GitFileChangeKind,
+    cwd?: string
+  ) => Promise<{ success: boolean; error?: string }>;
+  commitGitChanges?: (
+    message: string,
+    cwd?: string
+  ) => Promise<{ success: boolean; commitHash?: string; error?: string }>;
+}
+
+/** 后台多会话 Worker 运行状态徽章 */
+export interface WorkerSessionBadge {
+  sessionId: string;
+  sessionFile?: string;
+  cwd: string;
+  title: string;
+  status: 'running' | 'completed' | 'attention';
+  updatedAt: number;
+}
+
+/** 工作区 Git 变更文件状态 */
+export type GitFileChangeKind = 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked';
+
+export interface GitChangedFile {
+  relPath: string;
+  absPath: string;
+  basename: string;
+  dirLabel: string;
+  status: GitFileChangeKind;
+  staged: boolean;
+  added: number;
+  removed: number;
+  isBinary?: boolean;
+}
+
+export interface GitWorkspaceStatus {
+  isGitRepo: boolean;
+  repoRoot: string;
+  branch: string;
+  files: GitChangedFile[];
+  totalAdded: number;
+  totalRemoved: number;
+  error?: string;
+}
+
+export interface GitDiffLine {
+  type: 'hunk' | 'add' | 'del' | 'ctx';
+  text: string;
+  oldLine?: number;
+  newLine?: number;
+}
+
+export interface GitFileDiffResult {
+  ok: boolean;
+  relPath: string;
+  absPath: string;
+  status: GitFileChangeKind;
+  isBinary?: boolean;
+  truncated?: boolean;
+  added: number;
+  removed: number;
+  lines: GitDiffLine[];
+  error?: string;
+}
+
+/** 前端正在流式执行的 `!` / `!!` 原生用户命令行实时状态 */
+export interface LiveUserBashState {
+  command: string;
+  excludeFromContext: boolean;
+  output: string;
+  startedAt: number;
 }
 
 /** Windows 命令行环境探测与原生 settings.json 绑定状态 */

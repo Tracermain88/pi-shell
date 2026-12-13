@@ -16,8 +16,16 @@ import { app, BrowserWindow, dialog, ipcMain } from 'electron';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { PiRpcBridge, resolvePiAgentDir } from './piRpcBridge';
+import { resolvePiAgentDir } from './piRpcBridge';
+import { getPoolIconPath, PiWorkerPool, type ActivateSessionOptions } from './piWorkerPool';
 import { BuiltinBrowserBridge } from './builtinBrowserBridge';
+import {
+  commitGitChanges,
+  discardGitFileChanges,
+  getGitFileDiff,
+  getGitWorkspaceStatus,
+  type GitFileChangeKind,
+} from './gitChanges';
 import {
   fetchProviderLiveModels,
   getProviderCatalogPreviews,
@@ -32,6 +40,7 @@ import {
   createDesktopShortcut,
   deleteNativeSession,
   getArchivedSessionIdSet,
+  getDesktopNotifyEnabled,
   getEnvironmentSnapshot,
   getGlobalAgentsMd,
   getProviderStatuses,
@@ -55,6 +64,7 @@ import {
   saveProviderApiKey,
   saveShellPathConfig,
   saveShellRepoConfig,
+  setDesktopNotifyEnabled,
   setSessionArchived,
   setShellToolModeConfig,
   updateMcpServer,
@@ -97,7 +107,8 @@ if (!gotSingleInstanceLock) {
 }
 
 let mainWindow: BrowserWindow | null = null;
-const bridge = new PiRpcBridge();
+const bridge = new PiWorkerPool(() => mainWindow, getPoolIconPath());
+bridge.setNotificationsEnabled(getDesktopNotifyEnabled());
 const builtinBrowserBridge = new BuiltinBrowserBridge(
   () => mainWindow,
   () => bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir()
@@ -142,17 +153,18 @@ function ensureBundledExtensions(): void {
  */
 async function hotReloadBridgeIfIdle(): Promise<void> {
   const runtime = bridge.getRuntimeInfo();
-  if (!runtime.connected) return;
+  if (!runtime.connected || bridge.hasAnyRunningWorker()) return;
 
   try {
     const state = await bridge
       .sendCommand<{ isStreaming?: boolean; sessionFile?: string }>({ type: 'get_state' }, 2000)
       .catch(() => null);
-    if (state?.isStreaming) {
-      // 正在流式生成时不打断任务
+    if (state?.isStreaming || bridge.hasAnyRunningWorker()) {
+      // 前台或后台有任务在流式执行时不打断
       return;
     }
     const activeSessionFile = state?.sessionFile || bridge.getLastSessionPath();
+    await bridge.stop();
     await bridge.start(runtime.cwd, activeSessionFile);
   } catch {
     // 忽略热重载非致命异常
@@ -257,6 +269,14 @@ bridge.on('runtime', (info) => {
   mainWindow?.webContents.send('pi:runtime', info);
 });
 
+bridge.on('pool-status', (payload) => {
+  mainWindow?.webContents.send('pi:pool-status', payload);
+});
+
+bridge.on('focus-session', (payload) => {
+  mainWindow?.webContents.send('pi:focus-session', payload);
+});
+
 // ============================================================================
 // 注册全量 IPC 接口供前端界面（window.piShell）调用
 // ============================================================================
@@ -266,6 +286,29 @@ function registerIpcHandlers(): void {
     const dir = cwd || getDefaultWorkspaceDir();
     addWorkspace(dir, dir);
     return bridge.start(dir, sessionPath);
+  });
+
+  ipcMain.handle('pi:activate-session', async (_e, opts: ActivateSessionOptions) => {
+    const dir = opts?.cwd || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    addWorkspace(dir, dir);
+    return bridge.activateSession({ ...opts, cwd: dir });
+  });
+
+  ipcMain.handle('pi:get-pool-status', async () => {
+    return {
+      activeSessionId: bridge.getActiveSessionId(),
+      workers: bridge.getPoolBadges(),
+    };
+  });
+
+  ipcMain.handle('pi:get-desktop-notify', () => {
+    return getDesktopNotifyEnabled();
+  });
+
+  ipcMain.handle('pi:set-desktop-notify', (_e, enabled: boolean) => {
+    const next = setDesktopNotifyEnabled(Boolean(enabled));
+    bridge.setNotificationsEnabled(next);
+    return next;
   });
 
   ipcMain.handle('pi:get-runtime-info', async () => {
@@ -607,6 +650,33 @@ function registerIpcHandlers(): void {
       await hotReloadBridgeIfIdle();
     }
     return res;
+  });
+
+  // --- 10. 工作区 Git 改动总览、单文件 Diff、安全撤销与本地提交 ---
+  ipcMain.handle('pi:git-status', async (_e, cwd?: string) => {
+    const targetCwd = cwd || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    return getGitWorkspaceStatus(targetCwd);
+  });
+
+  ipcMain.handle(
+    'pi:git-diff',
+    async (_e, relPath: string, status: GitFileChangeKind, cwd?: string) => {
+      const targetCwd = cwd || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+      return getGitFileDiff(targetCwd, relPath, status);
+    }
+  );
+
+  ipcMain.handle(
+    'pi:git-discard',
+    async (_e, relPath: string, status: GitFileChangeKind, cwd?: string) => {
+      const targetCwd = cwd || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+      return discardGitFileChanges(targetCwd, relPath, status);
+    }
+  );
+
+  ipcMain.handle('pi:git-commit', async (_e, message: string, cwd?: string) => {
+    const targetCwd = cwd || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    return commitGitChanges(targetCwd, message);
   });
 }
 

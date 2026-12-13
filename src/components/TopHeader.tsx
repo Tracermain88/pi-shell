@@ -12,6 +12,7 @@ import React from 'react';
 import {
   Activity,
   Download,
+  FileDiff,
   GitBranch,
   Globe,
   MessageSquare,
@@ -32,6 +33,10 @@ export interface TopHeaderProps {
   isSidebarCollapsed: boolean;
   /** 右侧内置浏览器面板是否展开 */
   isBrowserOpen: boolean;
+  /** 右侧工作区 Git 改动复核面板是否展开 */
+  isGitOpen?: boolean;
+  /** 当前工作区 Git 改动文件数（>0 时在按钮旁轻量展示） */
+  gitChangedCount?: number;
   /** 右侧原生分支树抽屉是否展开 */
   isTreeOpen: boolean;
   /** 当前执行轨迹步数（用于在「轨迹」标签旁轻量展示实时步数） */
@@ -46,6 +51,8 @@ export interface TopHeaderProps {
   onToggleSidebar: () => void;
   /** 切换右侧内置浏览器面板 */
   onToggleBrowser: () => void;
+  /** 切换右侧工作区 Git 改动复核面板 */
+  onToggleGit?: () => void;
   /** 切换右侧原生分支树抽屉 */
   onToggleTree: () => void;
   /** 导出当前会话为原生 HTML 档案 */
@@ -60,6 +67,8 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   onChangeView,
   isSidebarCollapsed,
   isBrowserOpen,
+  isGitOpen = false,
+  gitChangedCount = 0,
   isTreeOpen,
   traceStepCount,
   isStreaming,
@@ -67,6 +76,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   hasUpdate,
   onToggleSidebar,
   onToggleBrowser,
+  onToggleGit,
   onToggleTree,
   onExportHtml,
   onOpenSettings,
@@ -164,6 +174,31 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
           >
             <span className="w-1.5 h-1.5 rounded-full bg-blue-500 shrink-0" />
             <span>有更新</span>
+          </button>
+        )}
+
+        {onToggleGit && (
+          <button
+            type="button"
+            onClick={onToggleGit}
+            className={`app-no-drag inline-flex items-center gap-1 h-7 px-2 rounded-md text-[12px] transition-colors cursor-pointer ${
+              isGitOpen
+                ? 'bg-zinc-100 text-zinc-900 font-medium'
+                : 'text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900'
+            }`}
+            title={
+              gitChangedCount > 0
+                ? `查看工作区 ${gitChangedCount} 个未提交改动与红绿 Diff`
+                : '查看工作区 Git 改动与 Diff'
+            }
+          >
+            <FileDiff className="w-3.5 h-3.5" />
+            <span>改动</span>
+            {gitChangedCount > 0 && (
+              <span className="text-[10.5px] font-mono tabular-nums text-amber-700 font-medium">
+                {gitChangedCount}
+              </span>
+            )}
           </button>
         )}
 

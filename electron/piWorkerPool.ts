@@ -1,0 +1,687 @@
+/**
+ * ============================================================
+ * 【模块说明】Pi 多会话并发 Worker 进程池与桌面通知中心（electron/piWorkerPool.ts）
+ * 【核心架构】
+ *   1. 纯原生多会话并发：每个正在运行的后台会话独占一个原生 `pi --mode rpc` 子进程（PiRpcBridge），
+ *      零私自篡改协议、零共享状态污染；切换会话或新建对话时，正在运行的会话自动转入后台继续执行，
+ *      再次点回该会话直接 0ms 热接管，不中断推理与工具链！
+ *   2. 内存自律与防泄漏：最多同时保留 5 个并发 Worker；后台任务完成后自动置为「已完成未读」绿点，
+ *      若 30 秒内未被切回则优雅关闭后台子进程释放内存（结果已 100% 落盘至原生 .jsonl，随时无损回看）。
+ *   3. Windows 原生桌面通知：当后台任务完成、前台长任务在窗口失焦时完成、或扩展等待用户确认时，
+ *      发送系统原生通知，点击通知直接拉起窗口并精准跳入对应会话。
+ * ============================================================
+ */
+import { EventEmitter } from 'events';
+import fs from 'fs';
+import path from 'path';
+import { BrowserWindow, Notification } from 'electron';
+import { BridgeRuntimeInfo, PiRpcBridge } from './piRpcBridge';
+
+export type WorkerBadgeStatus = 'running' | 'completed' | 'attention';
+
+export interface WorkerSessionBadge {
+  sessionId: string;
+  sessionFile?: string;
+  cwd: string;
+  title: string;
+  status: WorkerBadgeStatus;
+  updatedAt: number;
+}
+
+export interface ActivateSessionOptions {
+  cwd: string;
+  sessionPath?: string;
+  sessionId?: string;
+  title?: string;
+  isNew?: boolean;
+}
+
+interface WorkerSlot {
+  slotId: string;
+  bridge: PiRpcBridge;
+  cwd: string;
+  sessionId: string;
+  sessionFile?: string;
+  title: string;
+  isStreaming: boolean;
+  isRunningBash: boolean;
+  needsAttention: boolean;
+  runStartedAt: number | null;
+  lastActiveAt: number;
+  idleGcTimer: NodeJS.Timeout | null;
+  pendingDialogs: Map<string, Record<string, unknown>>;
+}
+
+const MAX_CONCURRENT_WORKERS = 5;
+const IDLE_BACKGROUND_GC_MS = 30_000;
+
+function normPathKey(p?: string): string {
+  return (p || '').trim().replace(/\//g, '\\').toLowerCase();
+}
+
+export class PiWorkerPool extends EventEmitter {
+  private activeSlot: WorkerSlot | null = null;
+  private backgroundSlots = new Map<string, WorkerSlot>();
+  /** 后台子进程 GC 回收后仍保留“已完成未读”绿点，直到用户点进该会话查看 */
+  private unreadCompleted = new Map<string, WorkerSessionBadge>();
+  private slotSeq = 0;
+  private notificationsEnabled = true;
+  private getWindow: () => BrowserWindow | null;
+  private iconPath: string;
+
+  constructor(getWindow: () => BrowserWindow | null, iconPath: string) {
+    super();
+    this.getWindow = getWindow;
+    this.iconPath = iconPath;
+  }
+
+  public setNotificationsEnabled(enabled: boolean): void {
+    this.notificationsEnabled = Boolean(enabled);
+  }
+
+  public getNotificationsEnabled(): boolean {
+    return this.notificationsEnabled;
+  }
+
+  /** 获取当前前台活跃 Worker 的运行态快照 */
+  public getRuntimeInfo(): BridgeRuntimeInfo {
+    if (this.activeSlot) {
+      return this.activeSlot.bridge.getRuntimeInfo();
+    }
+    return {
+      connected: false,
+      cwd: process.cwd(),
+      agentDir: '',
+      piVersion: '检测中...',
+    };
+  }
+
+  /** 获取当前前台活跃会话文件（供内核更新或配置热重载后无感恢复） */
+  public getLastSessionPath(): string | undefined {
+    return this.activeSlot?.sessionFile || this.activeSlot?.bridge.getLastSessionPath();
+  }
+
+  /** 获取当前前台活跃会话 ID */
+  public getActiveSessionId(): string | null {
+    return this.activeSlot?.sessionId || null;
+  }
+
+  /** 当前前台或任意后台 Worker 是否正在运行（用于判断是否可静默热重载） */
+  public hasAnyRunningWorker(): boolean {
+    if (this.activeSlot && (this.activeSlot.isStreaming || this.activeSlot.isRunningBash)) {
+      return true;
+    }
+    for (const slot of this.backgroundSlots.values()) {
+      if (slot.isStreaming || slot.isRunningBash) return true;
+    }
+    return false;
+  }
+
+  /** 当前活跃前台 Worker 是否正在运行 */
+  public isActiveStreaming(): boolean {
+    return Boolean(this.activeSlot && (this.activeSlot.isStreaming || this.activeSlot.isRunningBash));
+  }
+
+  /** 返回所有后台运行中、等待确认或已完成未读的会话状态徽章（供侧边栏展示呼吸点） */
+  public getPoolBadges(): WorkerSessionBadge[] {
+    const map = new Map<string, WorkerSessionBadge>();
+
+    for (const [k, badge] of this.unreadCompleted.entries()) {
+      map.set(k, badge);
+    }
+
+    const inspectSlot = (slot: WorkerSlot, isActive: boolean) => {
+      if (!slot.sessionId && !slot.sessionFile) return;
+      const key = slot.sessionId || normPathKey(slot.sessionFile);
+      if (slot.needsAttention) {
+        map.set(key, {
+          sessionId: slot.sessionId,
+          sessionFile: slot.sessionFile,
+          cwd: slot.cwd,
+          title: slot.title || '会话等待确认',
+          status: 'attention',
+          updatedAt: slot.lastActiveAt,
+        });
+      } else if (slot.isStreaming || slot.isRunningBash) {
+        map.set(key, {
+          sessionId: slot.sessionId,
+          sessionFile: slot.sessionFile,
+          cwd: slot.cwd,
+          title: slot.title || '后台任务运行中',
+          status: 'running',
+          updatedAt: slot.lastActiveAt,
+        });
+      } else if (isActive) {
+        map.delete(key);
+      }
+    };
+
+    for (const slot of this.backgroundSlots.values()) {
+      inspectSlot(slot, false);
+    }
+    if (this.activeSlot) {
+      inspectSlot(this.activeSlot, true);
+    }
+
+    return Array.from(map.values()).sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  /** 主动标记某会话已读（用户切入该会话时清除绿点） */
+  public clearUnreadForSession(sessionId?: string, sessionFile?: string): void {
+    let changed = false;
+    if (sessionId && this.unreadCompleted.delete(sessionId)) {
+      changed = true;
+    }
+    const fpKey = normPathKey(sessionFile);
+    if (fpKey) {
+      for (const [k, v] of this.unreadCompleted.entries()) {
+        if (normPathKey(v.sessionFile) === fpKey) {
+          this.unreadCompleted.delete(k);
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      this.emitPoolStatus();
+    }
+  }
+
+  /** 启动或直接绑定前台 Worker（兼容首次启动与重连） */
+  public async start(cwd?: string, sessionPath?: string): Promise<BridgeRuntimeInfo> {
+    const targetCwd = cwd || this.activeSlot?.cwd || process.cwd();
+    return this.activateSession({
+      cwd: targetCwd,
+      sessionPath,
+      isNew: !sessionPath,
+    });
+  }
+
+  /**
+   * 统一会话切换与新建入口：
+   * - 若当前前台会话正在流式执行，将其无损转入后台并发池继续执行，绝不强杀！
+   * - 若目标会话已在后台运行/驻留，0ms 提拔回前台无缝接管！
+   * - 若当前前台会话空闲且同工作区，直接复用进程发送原生 switch_session / new_session（毫秒级切换）！
+   */
+  public async activateSession(opts: ActivateSessionOptions): Promise<BridgeRuntimeInfo> {
+    const targetCwd = opts.cwd && fs.existsSync(opts.cwd) ? opts.cwd : this.activeSlot?.cwd || process.cwd();
+    const targetFileKey = normPathKey(opts.sessionPath);
+    const targetSessionId = opts.sessionId || '';
+
+    // 清除目标会话的未读完成绿点
+    this.clearUnreadForSession(targetSessionId, opts.sessionPath);
+
+    // 1. 若目标会话就是当前前台会话，直接返回现有运行态
+    if (
+      !opts.isNew &&
+      this.activeSlot &&
+      ((targetSessionId && this.activeSlot.sessionId === targetSessionId) ||
+        (targetFileKey && normPathKey(this.activeSlot.sessionFile) === targetFileKey))
+    ) {
+      this.activeSlot.needsAttention = false;
+      this.emitPoolStatus();
+      return this.activeSlot.bridge.getRuntimeInfo();
+    }
+
+    // 2. 先检查目标会话是否已在后台并发池中存活
+    let promotedSlot: WorkerSlot | null = null;
+    if (!opts.isNew) {
+      for (const [key, slot] of this.backgroundSlots.entries()) {
+        const hitId = Boolean(targetSessionId && slot.sessionId === targetSessionId);
+        const hitFile = Boolean(targetFileKey && normPathKey(slot.sessionFile) === targetFileKey);
+        if (hitId || hitFile) {
+          promotedSlot = slot;
+          this.backgroundSlots.delete(key);
+          this.cancelIdleGc(slot);
+          break;
+        }
+      }
+    }
+
+    // 3. 妥善安置原前台 Worker：在跑的转入后台池，空闲的可复用或释放
+    const prevActive = this.activeSlot;
+    if (promotedSlot) {
+      if (prevActive) {
+        if (prevActive.isStreaming || prevActive.isRunningBash) {
+          this.parkSlotInBackground(prevActive);
+        } else {
+          this.activeSlot = null;
+          void prevActive.bridge.stop();
+        }
+      }
+      this.activeSlot = promotedSlot;
+      promotedSlot.needsAttention = false;
+      promotedSlot.lastActiveAt = Date.now();
+      const rt = promotedSlot.bridge.getRuntimeInfo();
+      this.emit('runtime', rt);
+      // 若该后台会话在后台挂起了待确认弹窗，提拔回前台后立即重放给 UI 让用户确认
+      for (const dlg of promotedSlot.pendingDialogs.values()) {
+        this.emit('event', dlg);
+      }
+      this.emitPoolStatus();
+      return rt;
+    }
+
+    // 4. 目标不在后台池：若原前台正在运行，转入后台并新开一个 Worker 给目标会话
+    if (prevActive && (prevActive.isStreaming || prevActive.isRunningBash)) {
+      this.parkSlotInBackground(prevActive);
+      const freshSlot = await this.createAndStartSlot(targetCwd, opts.isNew ? undefined : opts.sessionPath, opts.title);
+      this.activeSlot = freshSlot;
+      this.emit('runtime', freshSlot.bridge.getRuntimeInfo());
+      this.emitPoolStatus();
+      return freshSlot.bridge.getRuntimeInfo();
+    }
+
+    // 5. 原前台空闲且同工作区：复用当前 Pi 进程走原生 switch_session / new_session，零冷启动延迟
+    if (
+      prevActive &&
+      prevActive.bridge.getRuntimeInfo().connected &&
+      normPathKey(prevActive.cwd) === normPathKey(targetCwd)
+    ) {
+      try {
+        if (opts.isNew) {
+          await prevActive.bridge.sendCommand({ type: 'new_session' });
+        } else if (opts.sessionPath && fs.existsSync(opts.sessionPath)) {
+          await prevActive.bridge.sendCommand({
+            type: 'switch_session',
+            sessionPath: opts.sessionPath,
+          });
+        }
+        prevActive.sessionId = targetSessionId;
+        prevActive.sessionFile = opts.isNew ? undefined : opts.sessionPath;
+        prevActive.title = opts.title || (opts.isNew ? '新对话' : prevActive.title);
+        prevActive.isStreaming = false;
+        prevActive.isRunningBash = false;
+        prevActive.needsAttention = false;
+        prevActive.lastActiveAt = Date.now();
+        await this.refreshSlotIdentity(prevActive);
+        this.emitPoolStatus();
+        return prevActive.bridge.getRuntimeInfo();
+      } catch {
+        // 复用切换失败时无感回退为新起子进程
+      }
+    }
+
+    // 6. 跨工作区或首次冷启动：安全停掉旧空闲 Worker，启动新 Worker
+    if (prevActive) {
+      this.activeSlot = null;
+      await prevActive.bridge.stop();
+    }
+    const freshSlot = await this.createAndStartSlot(targetCwd, opts.isNew ? undefined : opts.sessionPath, opts.title);
+    this.activeSlot = freshSlot;
+    this.emit('runtime', freshSlot.bridge.getRuntimeInfo());
+    this.emitPoolStatus();
+    return freshSlot.bridge.getRuntimeInfo();
+  }
+
+  /** 向当前前台活跃 Worker 发送 Pi 原生 RPC 指令 */
+  public async sendCommand<T = unknown>(
+    command: Record<string, unknown>,
+    timeoutMs?: number
+  ): Promise<T> {
+    if (!this.activeSlot) {
+      throw new Error('Pi 进程未连接，请点击重连或检查本机 pi 安装状态');
+    }
+    const slot = this.activeSlot;
+    const cmdType = String(command.type || '');
+
+    if (cmdType === 'bash') {
+      slot.isRunningBash = true;
+      slot.runStartedAt = Date.now();
+      slot.lastActiveAt = Date.now();
+      this.emitPoolStatus();
+    } else if (cmdType === 'prompt') {
+      slot.isStreaming = true;
+      slot.runStartedAt = Date.now();
+      slot.lastActiveAt = Date.now();
+      if (typeof command.message === 'string' && (!slot.title || slot.title === '新对话')) {
+        const clean = command.message
+          .replace(/^Attached files in workspace \(read as needed\):[\s\S]*?\n\n/, '')
+          .trim();
+        if (clean) slot.title = clean.slice(0, 36);
+      }
+      this.emitPoolStatus();
+    }
+
+    try {
+      const result = await slot.bridge.sendCommand<T>(command, timeoutMs);
+
+      // 捕获 get_state / new_session / switch_session / fork 后的真实 sessionId 与 sessionFile
+      if (cmdType === 'get_state' && result && typeof result === 'object') {
+        const st = result as {
+          sessionId?: string;
+          sessionFile?: string;
+          sessionName?: string;
+          isStreaming?: boolean;
+        };
+        if (st.sessionId) slot.sessionId = st.sessionId;
+        if (st.sessionFile) slot.sessionFile = st.sessionFile;
+        if (st.sessionName && st.sessionName.trim()) slot.title = st.sessionName.trim();
+        if (typeof st.isStreaming === 'boolean') slot.isStreaming = st.isStreaming;
+      } else if (cmdType === 'set_session_name' && typeof command.name === 'string') {
+        slot.title = command.name.trim() || slot.title;
+      } else if (cmdType === 'bash') {
+        slot.isRunningBash = false;
+        slot.lastActiveAt = Date.now();
+        if (this.activeSlot !== slot) {
+          const badgeKey = slot.sessionId || normPathKey(slot.sessionFile) || slot.slotId;
+          this.unreadCompleted.set(badgeKey, {
+            sessionId: slot.sessionId,
+            sessionFile: slot.sessionFile,
+            cwd: slot.cwd,
+            title: slot.title || '后台会话',
+            status: 'completed',
+            updatedAt: Date.now(),
+          });
+          this.scheduleIdleGc(badgeKey, slot);
+          this.maybeShowDesktopNotification({
+            title: 'Pi Shell · 终端命令已完成',
+            body: `「${slot.title || '后台会话'}」中的命令已执行完毕，点击查看`,
+            slot,
+          });
+        }
+        this.emitPoolStatus();
+      }
+
+      return result;
+    } catch (err) {
+      if (cmdType === 'bash') {
+        slot.isRunningBash = false;
+        if (this.activeSlot !== slot) {
+          const badgeKey = slot.sessionId || normPathKey(slot.sessionFile) || slot.slotId;
+          this.scheduleIdleGc(badgeKey, slot);
+        }
+        this.emitPoolStatus();
+      }
+      throw err;
+    }
+  }
+
+  /** 将扩展交互弹窗回复精准路由给发起该弹窗的 Worker */
+  public sendExtensionUiResponse(payload: {
+    id: string;
+    value?: string;
+    confirmed?: boolean;
+    cancelled?: boolean;
+  }): void {
+    const allSlots: WorkerSlot[] = [];
+    if (this.activeSlot) allSlots.push(this.activeSlot);
+    allSlots.push(...this.backgroundSlots.values());
+
+    for (const slot of allSlots) {
+      if (slot.pendingDialogs.has(payload.id)) {
+        slot.pendingDialogs.delete(payload.id);
+        if (slot.pendingDialogs.size === 0) {
+          slot.needsAttention = false;
+        }
+        slot.bridge.sendExtensionUiResponse(payload);
+        this.emitPoolStatus();
+        return;
+      }
+    }
+
+    // 兜底直接交由当前前台 Worker
+    this.activeSlot?.bridge.sendExtensionUiResponse(payload);
+  }
+
+  /** 优雅停止全部前后台 Worker（用于退出应用或内核热更新） */
+  public async stop(): Promise<void> {
+    const toStop: WorkerSlot[] = [];
+    if (this.activeSlot) {
+      toStop.push(this.activeSlot);
+      this.activeSlot = null;
+    }
+    for (const slot of this.backgroundSlots.values()) {
+      toStop.push(slot);
+    }
+    this.backgroundSlots.clear();
+
+    for (const slot of toStop) {
+      this.cancelIdleGc(slot);
+    }
+    await Promise.all(toStop.map((s) => s.bridge.stop().catch(() => {})));
+    this.emitPoolStatus();
+  }
+
+  // ==================== 内部调度与通知逻辑 ====================
+
+  private async createAndStartSlot(
+    cwd: string,
+    sessionPath?: string,
+    title?: string
+  ): Promise<WorkerSlot> {
+    this.enforceMaxWorkers();
+
+    const bridge = new PiRpcBridge();
+    const slot: WorkerSlot = {
+      slotId: `worker-${++this.slotSeq}`,
+      bridge,
+      cwd,
+      sessionId: '',
+      sessionFile: sessionPath,
+      title: title || '新对话',
+      isStreaming: false,
+      isRunningBash: false,
+      needsAttention: false,
+      runStartedAt: null,
+      lastActiveAt: Date.now(),
+      idleGcTimer: null,
+      pendingDialogs: new Map<string, Record<string, unknown>>(),
+    };
+
+    bridge.on('event', (record: Record<string, unknown>) => {
+      this.handleWorkerEvent(slot, record);
+    });
+
+    bridge.on('runtime', (info: BridgeRuntimeInfo) => {
+      if (this.activeSlot === slot) {
+        if (!info.connected) {
+          slot.isStreaming = false;
+          slot.isRunningBash = false;
+          slot.needsAttention = false;
+          this.emitPoolStatus();
+        }
+        this.emit('runtime', info);
+      } else if (!info.connected) {
+        // 后台 Worker 若意外退出，立刻清理避免侧边栏留下僵尸运行态蓝点
+        slot.isStreaming = false;
+        slot.isRunningBash = false;
+        slot.needsAttention = false;
+        this.cancelIdleGc(slot);
+        for (const [k, s] of this.backgroundSlots.entries()) {
+          if (s === slot) {
+            this.backgroundSlots.delete(k);
+            break;
+          }
+        }
+        this.emitPoolStatus();
+      }
+    });
+
+    await bridge.start(cwd, sessionPath);
+    await this.refreshSlotIdentity(slot);
+    return slot;
+  }
+
+  private async refreshSlotIdentity(slot: WorkerSlot): Promise<void> {
+    try {
+      const st = await slot.bridge.sendCommand<{
+        sessionId?: string;
+        sessionFile?: string;
+        sessionName?: string;
+        isStreaming?: boolean;
+      }>({ type: 'get_state' }, 4000);
+      if (st?.sessionId) slot.sessionId = st.sessionId;
+      if (st?.sessionFile) slot.sessionFile = st.sessionFile;
+      if (st?.sessionName?.trim()) slot.title = st.sessionName.trim();
+      if (typeof st?.isStreaming === 'boolean') slot.isStreaming = st.isStreaming;
+    } catch {
+      // 忽略探查超时
+    }
+  }
+
+  private parkSlotInBackground(slot: WorkerSlot): void {
+    const key = slot.sessionId || normPathKey(slot.sessionFile) || slot.slotId;
+    this.backgroundSlots.set(key, slot);
+    if (!slot.isStreaming && !slot.isRunningBash) {
+      this.scheduleIdleGc(key, slot);
+    }
+    this.enforceMaxWorkers();
+  }
+
+  private scheduleIdleGc(key: string, slot: WorkerSlot): void {
+    this.cancelIdleGc(slot);
+    slot.idleGcTimer = setTimeout(() => {
+      if (this.activeSlot === slot) return;
+      if (slot.isStreaming || slot.isRunningBash || slot.needsAttention) return;
+      this.backgroundSlots.delete(key);
+      void slot.bridge.stop();
+      this.emitPoolStatus();
+    }, IDLE_BACKGROUND_GC_MS);
+  }
+
+  private cancelIdleGc(slot: WorkerSlot): void {
+    if (slot.idleGcTimer) {
+      clearTimeout(slot.idleGcTimer);
+      slot.idleGcTimer = null;
+    }
+  }
+
+  /** 超过并发上限时，优先回收最久未活跃的空闲后台 Worker */
+  private enforceMaxWorkers(): void {
+    const total = (this.activeSlot ? 1 : 0) + this.backgroundSlots.size;
+    if (total < MAX_CONCURRENT_WORKERS) return;
+
+    const idleCandidates = Array.from(this.backgroundSlots.entries())
+      .filter(([, s]) => !s.isStreaming && !s.isRunningBash)
+      .sort((a, b) => a[1].lastActiveAt - b[1].lastActiveAt);
+
+    for (const [key, slot] of idleCandidates) {
+      this.cancelIdleGc(slot);
+      this.backgroundSlots.delete(key);
+      void slot.bridge.stop();
+      if ((this.activeSlot ? 1 : 0) + this.backgroundSlots.size < MAX_CONCURRENT_WORKERS) {
+        break;
+      }
+    }
+  }
+
+  private handleWorkerEvent(slot: WorkerSlot, record: Record<string, unknown>): void {
+    const type = String(record.type || '');
+    const isForeground = this.activeSlot === slot;
+    slot.lastActiveAt = Date.now();
+
+    if (type === 'agent_start') {
+      slot.isStreaming = true;
+      slot.runStartedAt = Date.now();
+      this.cancelIdleGc(slot);
+      this.emitPoolStatus();
+    } else if (type === 'agent_settled') {
+      const elapsedMs = slot.runStartedAt ? Date.now() - slot.runStartedAt : 0;
+      slot.isStreaming = false;
+      slot.runStartedAt = null;
+
+      if (!isForeground) {
+        // 后台任务完成：标亮未读绿点、发系统通知并预约空闲回收
+        const badgeKey = slot.sessionId || normPathKey(slot.sessionFile) || slot.slotId;
+        this.unreadCompleted.set(badgeKey, {
+          sessionId: slot.sessionId,
+          sessionFile: slot.sessionFile,
+          cwd: slot.cwd,
+          title: slot.title || '后台会话',
+          status: 'completed',
+          updatedAt: Date.now(),
+        });
+        this.scheduleIdleGc(badgeKey, slot);
+        this.maybeShowDesktopNotification({
+          title: 'Pi Shell · 后台任务已完成',
+          body: `「${slot.title || '后台会话'}」已完成响应，点击立即查看`,
+          slot,
+        });
+      } else {
+        // 前台长任务（>3s）完成且窗口不在焦点时，也礼貌提醒用户回来查看
+        const win = this.getWindow();
+        const isWinFocused = Boolean(win && !win.isDestroyed() && win.isFocused());
+        if (!isWinFocused && elapsedMs >= 3000) {
+          this.maybeShowDesktopNotification({
+            title: 'Pi Shell · 任务已完成',
+            body: `「${slot.title || '当前会话'}」已完成响应`,
+            slot,
+          });
+        }
+      }
+      this.emitPoolStatus();
+    } else if (type === 'session_info_changed' && typeof record.name === 'string') {
+      slot.title = record.name.trim() || slot.title;
+    } else if (type === 'extension_ui_request') {
+      const method = String(record.method || '');
+      const reqId = typeof record.id === 'string' ? record.id : '';
+      if (['select', 'confirm', 'input', 'editor'].includes(method) && reqId) {
+        slot.pendingDialogs.set(reqId, record);
+        const win = this.getWindow();
+        const isWinFocused = Boolean(win && !win.isDestroyed() && win.isFocused());
+        if (!isForeground) {
+          slot.needsAttention = true;
+          this.emitPoolStatus();
+        }
+        if (!isForeground || !isWinFocused) {
+          this.maybeShowDesktopNotification({
+            title: 'Pi Shell · 等待你的确认',
+            body: `「${slot.title || '会话'}」需要你确认一项操作`,
+            slot,
+          });
+        }
+      }
+    }
+
+    // 严格隔离：仅前台活跃 Worker 将原始流事件转发给主界面渲染层
+    if (isForeground) {
+      this.emit('event', record);
+    }
+  }
+
+  private maybeShowDesktopNotification(opts: {
+    title: string;
+    body: string;
+    slot: WorkerSlot;
+  }): void {
+    if (!this.notificationsEnabled) return;
+    if (!Notification.isSupported()) return;
+    try {
+      const notif = new Notification({
+        title: opts.title,
+        body: opts.body,
+        icon: fs.existsSync(this.iconPath) ? this.iconPath : undefined,
+        silent: false,
+      });
+      notif.on('click', () => {
+        const win = this.getWindow();
+        if (win && !win.isDestroyed()) {
+          if (win.isMinimized()) win.restore();
+          win.show();
+          win.focus();
+        }
+        if (opts.slot.sessionId || opts.slot.sessionFile) {
+          this.emit('focus-session', {
+            sessionId: opts.slot.sessionId,
+            sessionFile: opts.slot.sessionFile,
+            cwd: opts.slot.cwd,
+          });
+        }
+      });
+      notif.show();
+    } catch {
+      // 忽略系统通知权限关闭或平台差异
+    }
+  }
+
+  private emitPoolStatus(): void {
+    this.emit('pool-status', {
+      activeSessionId: this.activeSlot?.sessionId || null,
+      workers: this.getPoolBadges(),
+    });
+  }
+}
+
+export function getPoolIconPath(): string {
+  return path.join(__dirname, '..', 'build', 'icon.png');
+}

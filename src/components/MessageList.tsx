@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import type {
   LiveToolExecution,
+  LiveUserBashState,
   PiAgentMessage,
   PiForkMessageItem,
   PiTextContent,
@@ -43,6 +44,8 @@ export interface MessageListProps {
   streamingMessage: PiAgentMessage | null;
   /** 正在执行或刚结束的工具实时追踪表（按 toolCallId 索引） */
   liveTools: Record<string, LiveToolExecution>;
+  /** 当前正在运行的 `!` / `!!` 原生快捷终端命令实时输出 */
+  liveUserBash?: LiveUserBashState | null;
   /** 可用于 Fork 的历史用户消息映射 */
   forkableMessages: PiForkMessageItem[];
   /** 从指定历史节点执行原生 fork 分叉 */
@@ -595,6 +598,7 @@ export const MessageList: React.FC<MessageListProps> = ({
   messages,
   streamingMessage,
   liveTools,
+  liveUserBash = null,
   forkableMessages,
   onForkEntry,
   chatMaxWidth = 760,
@@ -1028,9 +1032,18 @@ export const MessageList: React.FC<MessageListProps> = ({
                 }`}
               >
                 <div className="px-3 py-1.5 border-b border-zinc-200/60 flex items-center gap-2 font-mono text-zinc-800">
-                  <Terminal className="w-3.5 h-3.5 text-zinc-500" />
-                  <span>$ {msg.command}</span>
-                  <span className="ml-auto text-[10.5px] text-zinc-400">
+                  <Terminal className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                  <span className="truncate">$ {msg.command}</span>
+                  {msg.excludeFromContext && (
+                    <span className="px-1.5 py-[0.5px] rounded bg-zinc-200/70 font-sans text-[10px] text-zinc-600 shrink-0">
+                      仅本地
+                    </span>
+                  )}
+                  <span
+                    className={`ml-auto text-[10.5px] shrink-0 ${
+                      msg.exitCode === 0 ? 'text-emerald-600' : 'text-rose-600'
+                    }`}
+                  >
                     exit {msg.exitCode ?? '?'}
                   </span>
                 </div>
@@ -1065,6 +1078,27 @@ export const MessageList: React.FC<MessageListProps> = ({
 
           return null;
         })}
+
+        {/* 正在流式执行中的 `!` / `!!` 原生终端命令实时卡片 */}
+        {liveUserBash && (
+          <div className="rounded-lg border border-amber-200/90 bg-zinc-50/80 overflow-hidden text-xs">
+            <div className="px-3 py-1.5 border-b border-zinc-200/60 flex items-center gap-2 font-mono text-zinc-800">
+              <Loader2 className="w-3.5 h-3.5 text-amber-600 animate-spin shrink-0" />
+              <span className="truncate">$ {liveUserBash.command}</span>
+              {liveUserBash.excludeFromContext && (
+                <span className="px-1.5 py-[0.5px] rounded bg-zinc-200/70 font-sans text-[10px] text-zinc-600 shrink-0">
+                  仅本地
+                </span>
+              )}
+              <span className="ml-auto font-sans text-[10.5px] text-amber-700 shrink-0">
+                执行中…
+              </span>
+            </div>
+            <pre className="p-3 font-mono text-[11.5px] text-zinc-700 overflow-x-auto max-h-48 whitespace-pre-wrap">
+              {liveUserBash.output || '正在等待命令输出…'}
+            </pre>
+          </div>
+        )}
 
         <div ref={bottomRef} />
       </div>

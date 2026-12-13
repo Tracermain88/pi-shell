@@ -148,6 +148,23 @@
   - **右列扁平检查器**：改用清爽下划线双页签（`白话详情` | `原始数据 (JSON)`），切换节点自动重置滚动位，保留全部红绿 Diff、内联图片预览、Token 账单与 Base64 折叠搜索能力；
   - 通过 `npm.cmd run build` 零报错构建与 `1280×820` 6/6 Playwright 交互与视觉截图复核（`ConsoleErrors: 0`、`Overflow: 0`）。
 
+### 第十二阶段：内置浏览器加固、D 盘官方 Git Bash 原生接入与四大纯原生高频特性
+- [x] **彻底消除外部 Chrome 误弹与内置浏览器自愈加固（`electron/builtinBrowserBridge.ts` / `BrowserDrawer.tsx` / `templates/extensions/builtin-browser.ts`）**：
+  - 为 `@playwright/mcp` 补齐 `--headless` 防静默拉起外部 Chrome，并加固主进程 `web-contents-created` 监听与原子 `wcId` 绑定，解决内置浏览器首次打开时序竞争与关闭后状态残留问题。
+- [x] **D 盘官方 PortableGit 与 Pi 原生 `shellPath` 环境配置（`electron/piRpcBridge.ts` / `electron/updaterAndAuth.ts` / `SettingsModal.tsx`）**：
+  - 在 `D:\aiwork\dev-env\PortableGit` 部署官方 PortableGit（零 C 盘占用），并写入 Pi 官方 `settings.json` 的 `shellPath`（激活原生 `env` 传输避免 Windows 8KB/多行截断）；在 `设置 → 常规` 新增「命令行环境」状态检测、一键选定 `bash.exe` 与切换 PowerShell 能力。
+- [x] **多会话后台并发 Worker 池（`electron/piWorkerPool.ts` / `electron/main.ts` / `SessionSidebar.tsx` / `App.tsx`）**：
+  - 升级单桥接器为最多 5 并发原生 `pi --mode rpc` Worker 池：正在流式推理或跑命令的会话在切换对话 / 新建对话时自动无损转入后台继续运行，切回时 0ms 热接管并自动重放挂起的 `extension_ui_request` 确认弹窗；空闲后台 Worker 完成后 30 秒自动优雅回收释放内存；
+  - 左侧会话列表实时显示极简状态圆点（蓝色呼吸=后台运行中、绿色=已完成未读、琥珀色呼吸=等待确认），点入后自动清除未读态。
+- [x] **当前工作区「改动总览 / Git Diff 复核抽屉」（`electron/gitChanges.ts` / `GitChangesDrawer.tsx` / `TopHeader.tsx` / `App.tsx`）**：
+  - 顶栏新增克制「改动 N」入口，打开扁平右侧抽屉查看当前分支、总计 `+新增/-删除`、全部改动文件（`M`/`A`/`U`/`D`/`R`，`-c core.quotepath=false` 与 `-z` 100% 兼容中文及空格路径）以及红绿行号 Diff；
+  - 支持一键预览完整文件、内联二次确认撤销单文件改动（未跟踪新文件安全移入 Windows 回收站 `shell.trashItem`）以及底部**严格仅限本地**的 `git commit` 提交条（绝不擅自 push）。
+- [x] **后台任务完成 Windows 原生桌面提醒（`electron/piWorkerPool.ts` / `electron/updaterAndAuth.ts` / `SettingsModal.tsx`）**：
+  - 后台并发任务完成、前台长任务（≥3s）在窗口失焦时完成、或会话等待扩展交互确认时弹出 Windows 原生桌面通知，点击通知直接聚焦窗口并切回对应会话；在 `设置 → 常规` 提供持久化开关。
+- [x] **输入框原生 `!` / `!!` 快捷终端命令（`Composer.tsx` / `MessageList.tsx` / `App.tsx`）**：
+  - 直连 Pi 官方 RPC `bash` / `abort_bash` 协议与 `bash_execution_update`（`delta`）实时流：输入 `!命令` 执行并纳入下一轮对话上下文，输入 `!!命令` 仅本地运行不占 AI 上下文；输入框展示清晰模式条与「停止命令」按钮，消息流渲染实时输出卡片与落盘结果（含 `仅本地` 徽标与彩色退出码）；
+  - 通过后端实测（`gitChanges.js`、`PiWorkerPool` 并发状态机、真实 Pi RPC `bash`/`abort_bash`）与 `1280×820` 全窗口 Playwright 交互视觉验收（`ConsoleErrors: 0`、`Overflow: 0`）。
+
 ---
 
 ## 🚧 后续可选演进方向

@@ -222,4 +222,50 @@ contextBridge.exposeInMainWorld('piShell', {
   pickBashExecutable: () => ipcRenderer.invoke('pi:pick-bash-exe'),
   setShellToolMode: (mode: 'bash' | 'powershell') =>
     ipcRenderer.invoke('pi:set-shell-mode', mode),
+
+  // --- 新增：多会话并发 Worker 池与桌面通知 ---
+  activateSession: (opts: {
+    cwd: string;
+    sessionPath?: string;
+    sessionId?: string;
+    title?: string;
+    isNew?: boolean;
+  }) => ipcRenderer.invoke('pi:activate-session', opts),
+
+  getPoolStatus: () => ipcRenderer.invoke('pi:get-pool-status'),
+
+  onPoolStatusChange: (
+    listener: (payload: { activeSessionId: string | null; workers: unknown[] }) => void
+  ) => {
+    const handler = (
+      _e: Electron.IpcRendererEvent,
+      payload: { activeSessionId: string | null; workers: unknown[] }
+    ) => listener(payload);
+    ipcRenderer.on('pi:pool-status', handler);
+    return () => ipcRenderer.removeListener('pi:pool-status', handler);
+  },
+
+  onFocusSessionRequest: (
+    listener: (payload: { sessionId?: string; sessionFile?: string; cwd?: string }) => void
+  ) => {
+    const handler = (
+      _e: Electron.IpcRendererEvent,
+      payload: { sessionId?: string; sessionFile?: string; cwd?: string }
+    ) => listener(payload);
+    ipcRenderer.on('pi:focus-session', handler);
+    return () => ipcRenderer.removeListener('pi:focus-session', handler);
+  },
+
+  getDesktopNotifyEnabled: () => ipcRenderer.invoke('pi:get-desktop-notify'),
+  setDesktopNotifyEnabled: (enabled: boolean) =>
+    ipcRenderer.invoke('pi:set-desktop-notify', enabled),
+
+  // --- 新增：工作区 Git 改动总览、Diff、安全撤销与本地提交 ---
+  getGitStatus: (cwd?: string) => ipcRenderer.invoke('pi:git-status', cwd),
+  getGitFileDiff: (relPath: string, status: string, cwd?: string) =>
+    ipcRenderer.invoke('pi:git-diff', relPath, status, cwd),
+  discardGitFile: (relPath: string, status: string, cwd?: string) =>
+    ipcRenderer.invoke('pi:git-discard', relPath, status, cwd),
+  commitGitChanges: (message: string, cwd?: string) =>
+    ipcRenderer.invoke('pi:git-commit', message, cwd),
 });

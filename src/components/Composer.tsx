@@ -52,6 +52,8 @@ export interface ComposerProps {
   onChange: (next: string) => void;
   /** 当前是否处于流式生成或工具执行中 */
   isStreaming: boolean;
+  /** 是否正在执行原生 `!` / `!!` 快捷终端命令 */
+  isRunningBash?: boolean;
   /** 是否正在执行 /compact 上下文压缩 */
   isCompacting?: boolean;
   /** 后台 Pi RPC 是否已连接 */
@@ -93,6 +95,10 @@ export interface ComposerProps {
   onRefreshModels?: () => Promise<void> | void;
   /** 执行桌面壳子映射到原生 RPC 的高频内置斜杠命令（/new /compact /name /tree /clone /export /copy /settings） */
   onRunBuiltinSlash?: (cmdName: string, argText: string) => void;
+  /** 执行 Pi 官方原生 `!` / `!!` 快捷终端命令（直连 RPC `bash` 指令） */
+  onRunUserBash?: (command: string, excludeFromContext: boolean) => void;
+  /** 中断正在运行的 `!` / `!!` 终端命令（直连 RPC `abort_bash` 指令） */
+  onAbortBash?: () => void;
   /** 点击已添加的文件附件直接在右侧预览 */
   onPreviewFile?: (filePath: string) => void;
 }
@@ -278,6 +284,7 @@ export const Composer: React.FC<ComposerProps> = ({
   value,
   onChange,
   isStreaming,
+  isRunningBash = false,
   isCompacting = false,
   connected,
   activeModel,
@@ -304,6 +311,8 @@ export const Composer: React.FC<ComposerProps> = ({
   onOpenModelSettings,
   onRefreshModels,
   onRunBuiltinSlash,
+  onRunUserBash,
+  onAbortBash,
   onPreviewFile,
 }) => {
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
@@ -652,10 +661,27 @@ export const Composer: React.FC<ComposerProps> = ({
 
   // ========== D. 原生无损发送逻辑 ==========
   const hasPayload = value.trim().length > 0 || attachments.length > 0;
+  const userBashDraft = useMemo(() => {
+    if (attachments.length > 0 || isStreaming || isRunningBash) return null;
+    const trimmed = value.trimStart();
+    if (!trimmed.startsWith('!')) return null;
+    const excludeFromContext = trimmed.startsWith('!!');
+    const command = (excludeFromContext ? trimmed.slice(2) : trimmed.slice(1)).trim();
+    return { excludeFromContext, command };
+  }, [value, attachments.length, isStreaming, isRunningBash]);
 
   const dispatchMessage = (mode: 'prompt' | 'steer' | 'followUp') => {
     const rawText = value.trim();
     if (!rawText && attachments.length === 0) return;
+
+    // 0. 拦截并执行 Pi 原生 `!` / `!!` 快捷终端命令（直连官方 RPC `bash` 指令）
+    if (mode === 'prompt' && userBashDraft && onRunUserBash) {
+      if (!userBashDraft.command) return;
+      onChange('');
+      setWorkspaceMatches([]);
+      onRunUserBash(userBashDraft.command, userBashDraft.excludeFromContext);
+      return;
+    }
 
     // 拦截并执行 8 个客户端内置快捷斜杠命令（映射到原生 Pi RPC 指令，绝不把 /new 当聊天发给模型）
     if (rawText.startsWith('/') && attachments.length === 0 && onRunBuiltinSlash) {
@@ -984,9 +1010,27 @@ export const Composer: React.FC<ComposerProps> = ({
         className={`relative rounded-2xl bg-[#F8F9FA] border transition-all ${
           isDragging
             ? 'bg-white border-zinc-400 shadow-[0_2px_14px_rgba(0,0,0,0.06)]'
-            : 'border-zinc-200/90 focus-within:bg-white focus-within:border-zinc-300 focus-within:shadow-[0_2px_12px_rgba(0,0,0,0.04)]'
+            : userBashDraft
+              ? 'bg-white border-amber-300/90 shadow-[0_2px_12px_rgba(245,158,11,0.06)]'
+              : 'border-zinc-200/90 focus-within:bg-white focus-within:border-zinc-300 focus-within:shadow-[0_2px_12px_rgba(0,0,0,0.04)]'
         }`}
       >
+        {/* 识别到 `!` / `!!` 快捷终端命令时的极简顶部模式提示 */}
+        {userBashDraft && (
+          <div className="px-3.5 pt-2.5 pb-0.5 flex items-center justify-between gap-2 text-[11px] select-none">
+            <span className="inline-flex items-center gap-1.5 font-medium text-amber-800">
+              <span className="px-1.5 py-[0.5px] rounded bg-amber-100/90 font-mono text-[10.5px]">
+                {userBashDraft.excludeFromContext ? '!!' : '!'}
+              </span>
+              <span>
+                {userBashDraft.excludeFromContext
+                  ? '仅本地执行终端命令（不占 AI 上下文）'
+                  : '执行终端命令（输出结果将附带给 AI）'}
+              </span>
+            </span>
+            <span className="text-[10.5px] text-zinc-400">Enter 运行</span>
+          </div>
+        )}
         {/* 拖入文件时的虚线高亮提示层 */}
         {isDragging && (
           <div className="pointer-events-none absolute inset-1.5 z-20 rounded-xl border border-dashed border-zinc-400 bg-white/95 flex items-center justify-center gap-2 text-xs font-medium text-zinc-800">
@@ -1142,14 +1186,14 @@ export const Composer: React.FC<ComposerProps> = ({
                 <span className="truncate">选择/配置模型 →</span>
               </button>
             ) : (
-              <div className="relative min-w-0">
+              <div className="relative min-w-0 max-w-[190px] sm:max-w-[240px]">
                 <button
                   type="button"
                   onClick={() => {
                     setModelSearch('');
                     setOpenDropdown((cur) => (cur === 'model' ? null : 'model'));
                   }}
-                  className={`inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[12px] font-medium transition-colors cursor-pointer max-w-[190px] sm:max-w-[240px] ${
+                  className={`inline-flex items-center gap-1 h-7 px-2 rounded-lg text-[12px] font-medium transition-colors cursor-pointer max-w-full overflow-hidden ${
                     openDropdown === 'model'
                       ? 'bg-zinc-200/70 text-zinc-900'
                       : 'text-zinc-600 hover:bg-zinc-200/60 hover:text-zinc-900'
@@ -1345,7 +1389,17 @@ export const Composer: React.FC<ComposerProps> = ({
             />
 
             {/* 2. 发送 / 运行中控制按钮 */}
-            {isStreaming ? (
+            {isRunningBash ? (
+              <button
+                type="button"
+                onClick={onAbortBash}
+                className="inline-flex items-center gap-1.5 h-8 px-3 rounded-full bg-[#18181B] hover:bg-red-600 text-white text-[11.5px] font-medium transition-colors cursor-pointer shadow-2xs"
+                title="停止当前终端命令 (abort_bash)"
+              >
+                <Square className="w-3 h-3 fill-current" />
+                <span>停止命令</span>
+              </button>
+            ) : isStreaming ? (
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"

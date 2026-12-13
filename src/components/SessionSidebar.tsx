@@ -26,7 +26,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { BridgeRuntimeInfo, NativeSessionSummary } from '../types/pi';
+import type { BridgeRuntimeInfo, NativeSessionSummary, WorkerSessionBadge } from '../types/pi';
 
 export interface SessionSidebarProps {
   runtime: BridgeRuntimeInfo;
@@ -34,6 +34,8 @@ export interface SessionSidebarProps {
   workspaces: string[];
   sessions: NativeSessionSummary[];
   activeSessionId?: string;
+  /** 后台多会话 Worker 实时运行/完成/等待确认状态徽章 */
+  workerBadges?: WorkerSessionBadge[];
   /** 是否在底部“设置”按钮右侧亮起提示小圆点 */
   showSettingsDot: boolean;
   /** 是否收起隐藏侧边栏 */
@@ -74,6 +76,7 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
   workspaces,
   sessions,
   activeSessionId,
+  workerBadges = [],
   showSettingsDot,
   collapsed,
   width = 248,
@@ -160,11 +163,27 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
     setRenamingId(null);
   };
 
+  /** 按 sessionId / 规范化文件路径索引后台并发 Worker 状态 */
+  const badgeLookup = useMemo(() => {
+    const byId = new Map<string, WorkerSessionBadge>();
+    const byFile = new Map<string, WorkerSessionBadge>();
+    for (const b of workerBadges) {
+      if (b.sessionId) byId.set(b.sessionId, b);
+      if (b.sessionFile) {
+        byFile.set(b.sessionFile.replace(/\//g, '\\').toLowerCase(), b);
+      }
+    }
+    return { byId, byFile };
+  }, [workerBadges]);
+
   /** 渲染单条无框极简会话项（供活跃区与归档区复用） */
   const renderSessionRow = (item: NativeSessionSummary) => {
     const isActive = item.sessionId === activeSessionId;
     const isEditingThis = renamingId === item.sessionId;
     const isMenuOpen = openMenuSessionId === item.sessionId;
+    const workerBadge =
+      badgeLookup.byId.get(item.sessionId) ||
+      badgeLookup.byFile.get(item.filePath.replace(/\//g, '\\').toLowerCase());
 
     if (isEditingThis) {
       return (
@@ -228,7 +247,27 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
                 : 'text-zinc-600 hover:bg-zinc-200/35 hover:text-zinc-900'
           }`}
         >
-          <span className="truncate flex-1 text-left">{item.title || '新对话'}</span>
+          <div className="flex items-center gap-1.5 min-w-0 flex-1">
+            {workerBadge && (
+              <span
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  workerBadge.status === 'running'
+                    ? 'bg-blue-500 animate-pulse'
+                    : workerBadge.status === 'attention'
+                      ? 'bg-amber-500 animate-pulse'
+                      : 'bg-emerald-500'
+                }`}
+                title={
+                  workerBadge.status === 'running'
+                    ? '后台运行中'
+                    : workerBadge.status === 'attention'
+                      ? '等待你的确认'
+                      : '后台已完成（未读）'
+                }
+              />
+            )}
+            <span className="truncate flex-1 text-left">{item.title || '新对话'}</span>
+          </div>
 
           {/* 悬停或菜单展开时显示的极简 ··· 触发图标 */}
           <button

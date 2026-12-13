@@ -23,6 +23,7 @@ import { TreeDrawer } from './components/TreeDrawer';
 import { TracePanoramaView } from './components/trace/TracePanoramaView';
 import { BrowserDrawer } from './components/BrowserDrawer';
 import { FilePreviewDrawer } from './components/FilePreviewDrawer';
+import { GitChangesDrawer } from './components/GitChangesDrawer';
 import { ContextMenu } from './components/ContextMenu';
 import { ResizeHandle } from './components/ResizeHandle';
 import { SettingsModal } from './components/SettingsModal';
@@ -36,7 +37,9 @@ import {
 import type { PiSessionEntry, TraceJumpAnchor } from './types/trace';
 import type {
   BridgeRuntimeInfo,
+  GitWorkspaceStatus,
   LiveToolExecution,
+  LiveUserBashState,
   NativeSessionSummary,
   PiAgentMessage,
   PiEnvironmentSnapshot,
@@ -54,6 +57,7 @@ import type {
   PiTreeNode,
   PiUpdateStatus,
   TurnPerformanceMetrics,
+  WorkerSessionBadge,
 } from './types/pi';
 
 /** 3 大可拖拽布局区域的本地持久化键与默认宽度边界 */
@@ -147,7 +151,11 @@ export function App() {
   // 界面工作台面板、主视图标签（对话 / 轨迹）、3 区域拖拽宽度与设置弹窗状态
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(false);
   const [mainCanvasMode, setMainCanvasMode] = useState<'chat' | 'trace_panorama'>('chat');
-  const [rightPanel, setRightPanel] = useState<'none' | 'tree' | 'browser' | 'file'>('none');
+  const [rightPanel, setRightPanel] = useState<'none' | 'tree' | 'browser' | 'file' | 'git'>('none');
+  const [workerBadges, setWorkerBadges] = useState<WorkerSessionBadge[]>([]);
+  const [gitStatus, setGitStatus] = useState<GitWorkspaceStatus | null>(null);
+  const [isLoadingGitStatus, setIsLoadingGitStatus] = useState<boolean>(false);
+  const [liveUserBash, setLiveUserBash] = useState<LiveUserBashState | null>(null);
   const [browserNavRequest, setBrowserNavRequest] = useState<{
     url: string;
     reqId?: string;
@@ -258,6 +266,24 @@ export function App() {
       setSettingsModal({ isOpen: true, tab });
     },
     []
+  );
+
+  /** 刷新当前工作区 Git 改动文件数与分支状态 */
+  const refreshGitStatus = useCallback(
+    async (cwdOverride?: string) => {
+      if (!api?.getGitStatus) return;
+      const targetCwd = cwdOverride || runtime.cwd;
+      setIsLoadingGitStatus(true);
+      try {
+        const res = await api.getGitStatus(targetCwd);
+        setGitStatus(res);
+      } catch {
+        // 忽略非 Git 目录或偶发异常
+      } finally {
+        setIsLoadingGitStatus(false);
+      }
+    },
+    [api, runtime.cwd]
   );
 
   /** 拉取第 0 步：开局环境快照（规则文件 / Skills / MCP 清单） */
@@ -513,22 +539,25 @@ export function App() {
         await refreshWorkspaces();
         await refreshNativeSessions(cwdForScan);
         await refreshEnvironmentSnapshot(cwdForScan);
+        void refreshGitStatus(cwdForScan);
       } catch (err) {
         pushToast(err instanceof Error ? err.message : '同步 Pi 状态失败', 'error');
       }
     },
-    [api, pushToast, refreshNativeSessions, refreshWorkspaces, refreshEnvironmentSnapshot]
+    [api, pushToast, refreshNativeSessions, refreshWorkspaces, refreshEnvironmentSnapshot, refreshGitStatus]
   );
 
   // 持有最新同步函数引用，避免长驻 api.onEvent 闭包读到切换工作区之前的过时 cwd / showAllWorkspaces
   const syncFullSessionRef = useRef(syncFullSessionFromPi);
   const refreshNativeSessionsRef = useRef(refreshNativeSessions);
   const fetchEntriesIncrementalRef = useRef(fetchEntriesIncremental);
+  const refreshGitStatusRef = useRef(refreshGitStatus);
   useEffect(() => {
     syncFullSessionRef.current = syncFullSessionFromPi;
     refreshNativeSessionsRef.current = refreshNativeSessions;
     fetchEntriesIncrementalRef.current = fetchEntriesIncremental;
-  }, [syncFullSessionFromPi, refreshNativeSessions, fetchEntriesIncremental]);
+    refreshGitStatusRef.current = refreshGitStatus;
+  }, [syncFullSessionFromPi, refreshNativeSessions, fetchEntriesIncremental, refreshGitStatus]);
 
   // 支持桌面端快捷键：Ctrl+, 呼出设置中心；全景态 Esc 按严格优先级分层回退
   // 优先级：弹窗/灯箱/右键菜单 → 输入框失焦 → 收起右侧附属抽屉（文件预览/分支树） → 退出全景返回对话
@@ -555,7 +584,7 @@ export function App() {
           return;
         }
 
-        if (rightPanel === 'file' || rightPanel === 'tree') {
+        if (rightPanel === 'file' || rightPanel === 'tree' || rightPanel === 'git') {
           e.preventDefault();
           setRightPanel('none');
           return;
@@ -594,6 +623,40 @@ export function App() {
       api.focusMainWindow?.();
     });
 
+    const unsubPoolStatus = api.onPoolStatusChange?.((payload) => {
+      if (Array.isArray(payload?.workers)) {
+        setWorkerBadges(payload.workers);
+      }
+    });
+
+    const unsubFocusSession = api.onFocusSessionRequest?.((payload) => {
+      if (!payload?.sessionFile && !payload?.sessionId) return;
+      void (async () => {
+        try {
+          setMessages([]);
+          setLiveTools({});
+          setLiveUserBash(null);
+          setStreamingMessage(null);
+          streamingBlocksRef.current = [];
+          toolArgBuffersRef.current = {};
+          setSteeringQueue([]);
+          setFollowUpQueue([]);
+          resetSessionTraceCache(payload.sessionId);
+          if (api.activateSession) {
+            const info = await api.activateSession({
+              cwd: payload.cwd || runtime.cwd,
+              sessionPath: payload.sessionFile,
+              sessionId: payload.sessionId,
+            });
+            setRuntime(info);
+            await syncFullSessionRef.current(info.cwd);
+          }
+        } catch {
+          // 忽略偶发跳转异常
+        }
+      })();
+    });
+
     const unsubEvent = api.onEvent((event) => {
       const type = String(event.type || '');
 
@@ -627,6 +690,20 @@ export function App() {
       // 运行期在 turn_end / entry_appended 时使用 since 游标增量拉取新落盘条目
       if (type === 'turn_end' || type === 'entry_appended') {
         void fetchEntriesIncrementalRef.current();
+        return;
+      }
+
+      // 原生 `!` / `!!` 快捷终端命令流式输出（官方 json.md: delta 字段）
+      if (type === 'bash_execution_update') {
+        const delta =
+          typeof event.delta === 'string'
+            ? event.delta
+            : typeof event.output === 'string'
+              ? event.output
+              : '';
+        if (delta) {
+          setLiveUserBash((prev) => (prev ? { ...prev, output: prev.output + delta } : prev));
+        }
         return;
       }
 
@@ -687,6 +764,7 @@ export function App() {
         setSessionState((prev) => (prev ? { ...prev, isStreaming: false } : prev));
         void fetchEntriesIncrementalRef.current();
         void syncFullSessionRef.current();
+        void refreshGitStatusRef.current();
         return;
       }
 
@@ -932,6 +1010,10 @@ export function App() {
             durationMs: computedDuration,
           },
         }));
+        const finishedToolName = String(event.toolName || '');
+        if (finishedToolName === 'edit' || finishedToolName === 'write' || finishedToolName === 'bash') {
+          void refreshGitStatusRef.current();
+        }
       }
     });
 
@@ -951,6 +1033,8 @@ export function App() {
       unsubRuntime();
       unsubBrowserNav?.();
       unsubBrowserClose?.();
+      unsubPoolStatus?.();
+      unsubFocusSession?.();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -968,13 +1052,16 @@ export function App() {
     setMessages([]);
     setStreamingMessage(null);
     setLiveTools({});
+    setLiveUserBash(null);
     setPerfMetrics({ tokensPerSecond: null, ttftMs: null, elapsedMs: null, cacheHitRate: null });
     resetSessionTraceCache();
     const updatedList = await api.addWorkspace(targetDir);
     if (Array.isArray(updatedList) && updatedList.length > 0) {
       setWorkspaces(updatedList);
     }
-    const info = await api.startBridge(targetDir);
+    const info = api.activateSession
+      ? await api.activateSession({ cwd: targetDir, isNew: true })
+      : await api.startBridge(targetDir);
     setRuntime(info);
     await syncFullSessionFromPi(info.cwd);
     pushToast(`已切换工作区至 ${targetDir}`);
@@ -1117,13 +1204,10 @@ export function App() {
   const handleNewSession = async () => {
     if (!api) return;
     try {
-      const res = await api.sendCommand<{ cancelled?: boolean }>({ type: 'new_session' });
-      if (res?.cancelled) {
-        pushToast('新建会话被扩展取消', 'warning');
-        return;
-      }
+      const wasStreaming = Boolean(sessionState?.isStreaming || liveUserBash);
       setMessages([]);
       setLiveTools({});
+      setLiveUserBash(null);
       setStreamingMessage(null);
       streamingBlocksRef.current = [];
       toolArgBuffersRef.current = {};
@@ -1131,7 +1215,20 @@ export function App() {
       setFollowUpQueue([]);
       setPerfMetrics({ tokensPerSecond: null, ttftMs: null, elapsedMs: null, cacheHitRate: null });
       resetSessionTraceCache();
+      if (api.activateSession) {
+        const info = await api.activateSession({ cwd: runtime.cwd, isNew: true });
+        setRuntime(info);
+      } else {
+        const res = await api.sendCommand<{ cancelled?: boolean }>({ type: 'new_session' });
+        if (res?.cancelled) {
+          pushToast('新建会话被扩展取消', 'warning');
+          return;
+        }
+      }
       await syncFullSessionFromPi();
+      if (wasStreaming) {
+        pushToast('原会话已自动转入后台继续运行', 'info');
+      }
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '新建会话失败', 'error');
     }
@@ -1140,8 +1237,12 @@ export function App() {
   const handleSelectSession = async (session: NativeSessionSummary) => {
     if (!api) return;
     try {
+      const wasStreaming =
+        Boolean(sessionState?.isStreaming || liveUserBash) &&
+        session.sessionId !== sessionState?.sessionId;
       setMessages([]);
       setLiveTools({});
+      setLiveUserBash(null);
       setStreamingMessage(null);
       streamingBlocksRef.current = [];
       toolArgBuffersRef.current = {};
@@ -1149,13 +1250,24 @@ export function App() {
       setFollowUpQueue([]);
       setPerfMetrics({ tokensPerSecond: null, ttftMs: null, elapsedMs: null, cacheHitRate: null });
       resetSessionTraceCache(session.sessionId);
-      if (session.cwd && session.cwd.toLowerCase() !== runtime.cwd.toLowerCase()) {
+      if (api.activateSession) {
+        const info = await api.activateSession({
+          cwd: session.cwd || runtime.cwd,
+          sessionPath: session.filePath,
+          sessionId: session.sessionId,
+          title: session.title,
+        });
+        setRuntime(info);
+      } else if (session.cwd && session.cwd.toLowerCase() !== runtime.cwd.toLowerCase()) {
         const info = await api.startBridge(session.cwd, session.filePath);
         setRuntime(info);
       } else {
         await api.sendCommand({ type: 'switch_session', sessionPath: session.filePath });
       }
       await syncFullSessionFromPi(session.cwd || runtime.cwd);
+      if (wasStreaming) {
+        pushToast('原会话已转入后台继续运行，可在左侧栏查看进度', 'info');
+      }
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '切换会话失败', 'error');
     }
@@ -1275,6 +1387,45 @@ export function App() {
     }
   };
 
+  /** 执行 Pi 官方原生 `!` / `!!` 快捷终端命令（直连 RPC `bash` 指令，流式输出并落盘） */
+  const handleRunUserBash = async (command: string, excludeFromContext: boolean) => {
+    if (!api || !command.trim()) return;
+    const gen = sessionGenRef.current;
+    setLiveUserBash({
+      command,
+      excludeFromContext,
+      output: '',
+      startedAt: Date.now(),
+    });
+    try {
+      const payload: Record<string, unknown> = { type: 'bash', command };
+      if (excludeFromContext) {
+        payload.excludeFromContext = true;
+      }
+      await api.sendCommand(payload);
+    } catch (err) {
+      if (sessionGenRef.current === gen) {
+        pushToast(err instanceof Error ? err.message : '终端命令执行失败', 'error');
+      }
+    } finally {
+      if (sessionGenRef.current === gen) {
+        setLiveUserBash(null);
+        await syncFullSessionFromPi();
+      }
+      void refreshGitStatus();
+    }
+  };
+
+  /** 中断正在运行的 `!` / `!!` 终端命令（直连 RPC `abort_bash` 指令） */
+  const handleAbortBash = async () => {
+    if (!api) return;
+    try {
+      await api.sendCommand({ type: 'abort_bash' });
+    } catch {
+      // 忽略
+    }
+  };
+
   const handleSelectModel = async (provider: string, modelId: string) => {
     if (!api) return;
     try {
@@ -1373,14 +1524,14 @@ export function App() {
 
   /** 判断当前是否已有可见对话消息（决定对话框是优雅居中还是自然沉底） */
   const hasConversation = useMemo(() => {
-    if (streamingMessage) return true;
+    if (streamingMessage || liveUserBash) return true;
     return messages.some((m) => {
       if (m.role === 'system') return false;
       if (m.role === 'toolResult') return false;
       if (m.role === 'custom' && m.display === false) return false;
       return true;
     });
-  }, [messages, streamingMessage]);
+  }, [messages, streamingMessage, liveUserBash]);
 
   /** 计算顶栏展示的当前会话标题 */
   const activeSessionTitle = useMemo(() => {
@@ -1554,7 +1705,7 @@ export function App() {
     setRightPanel('file');
   }, []);
 
-  const isWideRightPanel = rightPanel === 'browser' || rightPanel === 'file';
+  const isWideRightPanel = rightPanel === 'browser' || rightPanel === 'file' || rightPanel === 'git';
   const activeRightWidth = isWideRightPanel
     ? layoutWidths.wideDrawerWidth
     : layoutWidths.rightDrawerWidth;
@@ -1589,7 +1740,9 @@ export function App() {
                 ? '内置浏览器'
                 : rightPanel === 'file'
                   ? '文件预览'
-                  : '右侧面板'
+                  : rightPanel === 'git'
+                    ? '工作区改动'
+                    : '右侧面板'
             } ${activeRightWidth} px`
           : null;
 
@@ -1601,6 +1754,7 @@ export function App() {
         workspaces={workspaces}
         sessions={sessions}
         activeSessionId={sessionState?.sessionId}
+        workerBadges={workerBadges}
         showSettingsDot={models.length === 0 || hasAnyUpdate}
         collapsed={isSidebarCollapsed}
         width={layoutWidths.sidebarWidth}
@@ -1642,15 +1796,24 @@ export function App() {
           onChangeView={handleChangeMainView}
           isSidebarCollapsed={isSidebarCollapsed}
           isBrowserOpen={rightPanel === 'browser'}
+          isGitOpen={rightPanel === 'git'}
+          gitChangedCount={gitStatus?.isGitRepo ? gitStatus.files.length : 0}
           isTreeOpen={rightPanel === 'tree'}
           traceStepCount={liveTraceStepCount}
-          isStreaming={Boolean(sessionState?.isStreaming)}
+          isStreaming={Boolean(sessionState?.isStreaming || liveUserBash)}
           hasMessages={hasConversation}
           hasUpdate={hasAnyUpdate}
           onToggleSidebar={() => setIsSidebarCollapsed((v) => !v)}
           onToggleBrowser={() =>
             setRightPanel((cur) => (cur === 'browser' ? 'none' : 'browser'))
           }
+          onToggleGit={() => {
+            setRightPanel((cur) => {
+              const next = cur === 'git' ? 'none' : 'git';
+              if (next === 'git') void refreshGitStatus();
+              return next;
+            });
+          }}
           onToggleTree={() => {
             setRightPanel((cur) => {
               const next = cur === 'tree' ? 'none' : 'tree';
@@ -1713,6 +1876,7 @@ export function App() {
                 messages={messages}
                 streamingMessage={streamingMessage}
                 liveTools={liveTools}
+                liveUserBash={liveUserBash}
                 forkableMessages={forkableMessages}
                 chatMaxWidth={layoutWidths.chatWidth}
                 jumpTarget={jumpTarget}
@@ -1769,6 +1933,7 @@ export function App() {
                   value={editorText}
                   onChange={setEditorText}
                   isStreaming={Boolean(sessionState?.isStreaming)}
+                  isRunningBash={Boolean(liveUserBash)}
                   isCompacting={Boolean(sessionState?.isCompacting)}
                   connected={runtime.connected}
                   activeModel={sessionState?.model}
@@ -1795,6 +1960,8 @@ export function App() {
                   onOpenModelSettings={() => handleOpenSettings('providers')}
                   onRefreshModels={() => handleRefreshModelCatalog()}
                   onRunBuiltinSlash={(cmd, arg) => void handleRunBuiltinSlash(cmd, arg)}
+                  onRunUserBash={(cmd, ex) => void handleRunUserBash(cmd, ex)}
+                  onAbortBash={() => void handleAbortBash()}
                   onPreviewFile={handlePreviewFile}
                 />
               </div>
@@ -1866,6 +2033,19 @@ export function App() {
             cwd={runtime.cwd}
             onClose={() => setRightPanel('none')}
             onOpenInBuiltInBrowser={handleOpenInBuiltInBrowser}
+          />
+
+          {/* 右侧工作区 Git 改动总览与单文件红绿 Diff 复核抽屉 */}
+          <GitChangesDrawer
+            isOpen={rightPanel === 'git'}
+            width={layoutWidths.wideDrawerWidth}
+            cwd={runtime.cwd}
+            status={gitStatus}
+            isLoadingStatus={isLoadingGitStatus}
+            onRefresh={() => void refreshGitStatus()}
+            onClose={() => setRightPanel('none')}
+            onPreviewFile={handlePreviewFile}
+            onNotify={pushToast}
           />
 
           {/* 右侧按需展开的原生树状会话分支抽屉 */}

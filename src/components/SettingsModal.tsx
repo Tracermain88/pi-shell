@@ -264,6 +264,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     type: 'success' | 'error';
     text: string;
   } | null>(null);
+  const [desktopNotifyEnabled, setDesktopNotifyEnabled] = useState<boolean>(true);
   const [isWorkspaceActionOpen, setIsWorkspaceActionOpen] = useState(false);
   const workspaceActionRef = useRef<HTMLDivElement | null>(null);
 
@@ -760,14 +761,37 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   /** 刷新本机命令行环境（Git Bash / 原生 PowerShell）状态 */
   const refreshShellEnvStatus = useCallback(async () => {
     const bridge = getShellBridge();
-    if (!bridge?.getShellEnvironmentStatus) return;
-    try {
-      const status = await bridge.getShellEnvironmentStatus();
-      setShellEnvStatus(status);
-    } catch {
-      // 忽略探查异常
+    if (bridge?.getShellEnvironmentStatus) {
+      try {
+        const status = await bridge.getShellEnvironmentStatus();
+        setShellEnvStatus(status);
+      } catch {
+        // 忽略探查异常
+      }
+    }
+    if (bridge?.getDesktopNotifyEnabled) {
+      try {
+        const enabled = await bridge.getDesktopNotifyEnabled();
+        setDesktopNotifyEnabled(Boolean(enabled));
+      } catch {
+        // 忽略
+      }
     }
   }, []);
+
+  const handleToggleDesktopNotify = async () => {
+    const next = !desktopNotifyEnabled;
+    setDesktopNotifyEnabled(next);
+    const bridge = getShellBridge();
+    if (bridge?.setDesktopNotifyEnabled) {
+      try {
+        const saved = await bridge.setDesktopNotifyEnabled(next);
+        setDesktopNotifyEnabled(Boolean(saved));
+      } catch {
+        // 忽略
+      }
+    }
+  };
 
   /** 通过系统文件选择框绑定本机 bash.exe（写入原生 settings.json 的 shellPath） */
   const handlePickBashExecutable = async () => {
@@ -2719,6 +2743,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       {shellEnvStatus?.mode === 'powershell' ? '切回 Bash' : '切至 PowerShell'}
                     </button>
                   </div>
+                </div>
+
+                {/* 3.6 任务完成桌面提醒开关 */}
+                <div className="px-4 py-3.5 flex items-center justify-between gap-4">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="text-[13px] font-medium text-[#18181B]">任务完成桌面提醒</div>
+                    <div className="text-[12px] text-zinc-500">
+                      后台并发任务完成、长任务在窗口未聚焦时结束或等待确认时发送系统通知
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={desktopNotifyEnabled}
+                    onClick={() => void handleToggleDesktopNotify()}
+                    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                      desktopNotifyEnabled ? 'bg-[#18181B]' : 'bg-zinc-200'
+                    }`}
+                    title={desktopNotifyEnabled ? '关闭桌面提醒' : '开启桌面提醒'}
+                  >
+                    <span
+                      className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                        desktopNotifyEnabled ? 'translate-x-[18px]' : 'translate-x-[3px]'
+                      }`}
+                    />
+                  </button>
                 </div>
               </div>
               <div className="mt-4 rounded-xl border border-[#ECECEE] bg-white overflow-hidden">

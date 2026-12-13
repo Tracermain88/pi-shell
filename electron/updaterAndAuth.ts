@@ -1189,6 +1189,7 @@ interface ShellMetaDoc {
   repoSlug?: string;
   workspaces?: string[];
   archivedSessionIds?: string[];
+  desktopNotifyEnabled?: boolean;
 }
 
 /** 安全读取壳子元数据 */
@@ -1202,6 +1203,8 @@ function readShellMeta(): ShellMetaDoc {
     archivedSessionIds: Array.isArray(raw.archivedSessionIds)
       ? raw.archivedSessionIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
       : [],
+    desktopNotifyEnabled:
+      typeof raw.desktopNotifyEnabled === 'boolean' ? raw.desktopNotifyEnabled : true,
   };
 }
 
@@ -1215,8 +1218,24 @@ function updateShellMeta(patch: Partial<ShellMetaDoc>): ShellMetaDoc {
       patch.archivedSessionIds !== undefined
         ? patch.archivedSessionIds
         : current.archivedSessionIds || [],
+    desktopNotifyEnabled:
+      patch.desktopNotifyEnabled !== undefined
+        ? patch.desktopNotifyEnabled
+        : current.desktopNotifyEnabled ?? true,
   };
   writeJsonObjectAtomic(getShellMetaFilePath(), next as unknown as Record<string, unknown>);
+  return next;
+}
+
+/** 读取桌面任务完成提醒开关（默认开启） */
+export function getDesktopNotifyEnabled(): boolean {
+  return readShellMeta().desktopNotifyEnabled ?? true;
+}
+
+/** 更新桌面任务完成提醒开关 */
+export function setDesktopNotifyEnabled(enabled: boolean): boolean {
+  const next = Boolean(enabled);
+  updateShellMeta({ desktopNotifyEnabled: next });
   return next;
 }
 
