@@ -1,4 +1,4 @@
-# Pi Shell (`v1.2.0`)
+# Pi Shell (`v1.3.0`)
 
 > **一款极简高审美、100% 忠于 `Pi (@earendil-works/pi-coding-agent)` 原生协议的 Windows 桌面客户端。**
 >
@@ -36,8 +36,15 @@
 
 ### 6. 外壳 + 内核双轨更新中心与原生扩展管理
 - **软件更新中心**：独立检测并一键升级 **Pi Shell 客户端（GitHub）** 与 **Pi Coding Agent 内核（`pi update --all`）**；
-- **扩展与习惯页签**：可视化启停原生 MCP 服务、切换工具暴露模式（`deferred` / `direct` / `codemode` / `hidden`）、查看已发现 Skills、编辑全局 `AGENTS.md` 以及管理原生指令模板（`prompts/*.md`，保存即可 `/模板名` 唤出）；
+- **扩展与习惯页签**：可视化启停原生 MCP 服务、切换工具暴露模式（`deferred` / `direct` / `codemode` / `hidden`）、查看已发现 Skills、编辑全局 `AGENTS.md`、管理原生指令模板（`prompts/*.md`）以及配置联网搜索源（免费免配 / 博查 Bocha / Tavily / Brave Search）；
 - **Windows 命令行环境检测**：在 `设置 → 常规` 一键指定本机 Git Bash（写入原生 `settings.json` 的 `shellPath`）或切换 Pi 原生 PowerShell 模式。
+
+### 7. 五大纯原生协作扩展与 Mermaid 矢量图表
+- **交互选择题澄清卡片（`ask_question`）**：需求存在歧义时自动弹出支持单选/多选、`✨ 推荐` 标签与自定义补充的决策卡片，纯终端 `pi` 下自动降级为原生 `ctx.ui.select`；
+- **联网搜索与纯净网页抓取（`web_search` / `web_fetch`）**：`web_fetch` 永久免配抽取纯净 Markdown 正文；`web_search` 默认免配置开放源，支持在设置页按需升级博查 / Tavily / Brave API Key（严格脱敏）；
+- **独立只读子代理（`run_subagent`）**：大仓库排查与代码审查自动外包给独立只读原生子进程（`--mode json --no-session --tools read,grep,find,ls`），保护主会话上下文与 Prompt 缓存命中率；
+- **只读规划模式 (Plan) + 高危操作安全护栏（`/mode auto | guard | plan`）**：底部微下拉 0 Token 瞬时切换三档安全模式；`plan` 模式通过官方 `pi.setActiveTools()` 物理锁定只读并在调研完弹出 `submit_plan` 审批卡片，批准后自动解锁；`guard` 模式拦截 `rm -rf` / `git reset --hard` / 跨工作区写文件等高危动作弹窗确认；
+- **Mermaid 流程图 / 思维导图 / 时序图原生矢量渲染**：动态懒加载独立分包（首屏零膨胀），支持 `图表 | 源码` 切换、全屏缩放灯箱、一键复制与导出 SVG。
 
 ---
 
@@ -52,8 +59,8 @@
 
 ### 安装方式（二选一）
 前往本仓库 **Releases** 页面下载最新版本：
-- **`Pi Shell-Setup-1.2.0-x64.exe`（推荐安装版）**：支持自定义安装目录（可自由选择 D 盘等非系统盘），自动创建桌面快捷方式与开始菜单入口；
-- **`Pi Shell-Portable-1.2.0-x64.exe`（便携免安装版）**：单文件即下即用，无需安装。
+- **`Pi Shell-Setup-1.3.0-x64.exe`（推荐安装版）**：支持自定义安装目录（可自由选择 D 盘等非系统盘），自动创建桌面快捷方式与开始菜单入口；
+- **`Pi Shell-Portable-1.3.0-x64.exe`（便携免安装版）**：单文件即下即用，无需安装。
 
 首次启动后，点击左下角 **「设置」→「模型与账号」** 登录订阅账号或填入 API Key 即可开始对话。
 
@@ -101,7 +108,11 @@ pi-shell/
 ├── templates/
 │   ├── extensions/
 │   │   ├── task-steps.ts           # Pi 原生高层任务拆解扩展（update_steps）
-│   │   └── builtin-browser.ts      # Pi 原生右侧内置浏览器直连扩展
+│   │   ├── builtin-browser.ts      # Pi 原生右侧内置浏览器直连扩展
+│   │   ├── ask-question.ts         # Pi 原生交互选择题澄清卡片扩展（ask_question）
+│   │   ├── web-tools.ts            # Pi 原生联网搜索与纯净正文抓取扩展（web_search / web_fetch）
+│   │   ├── subagent.ts             # Pi 原生独立只读子代理外包扩展（run_subagent）
+│   │   └── safety-and-plan.ts      # Pi 原生只读规划 (Plan) 与高危操作安全护栏扩展（/mode / submit_plan）
 │   └── skills/
 │       └── ui-browser-verify/      # 前端界面浏览器验收原生 Skill 模板
 ├── src/

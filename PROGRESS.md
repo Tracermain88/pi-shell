@@ -207,7 +207,7 @@
   - `guard` 模式通过官方 `tool_call` 前置拦截高危终端命令（`rm -rf` / `git reset --hard` / `git push -f` / `DROP TABLE` 等）与跨工作区写入，弹出红盾「安全护栏拦截」确认框放行或拒绝。
 - [x] **Mermaid 流程图 / 思维导图 / 时序图原生矢量渲染（`src/components/MermaidBlock.tsx` / `MarkdownRenderer.tsx`）**：
   - 采用动态 `import('mermaid')` 独立分包（首屏体积零膨胀）+ `securityLevel: 'strict'`，对话内 ` ```mermaid ` 自动渲染为高清 SVG，内置「图表 | 源码」切换、全屏缩放灯箱、一键复制与导出 SVG；
-  - 同步优化 `ToolCallCard.tsx` 与 `TaskStepsTracker.tsx` 对五大新工具的中文摘要识别；通过真实 Pi RPC 6 扩展 0 报错加载验证（`VERIFY_5EXTENSIONS_ALL_PASS=true`）、`1280×820` 全套 Playwright 视觉交互验证（`QA_5AGENT_TOOLS_PASS=true`、`Overflow: 0`、`ConsoleErrors: 0`）及既有审计回归全绿（`AUDIT_FIXES_ALL_PASS=true`）。
+  - 同步优化 `ToolCallCard.tsx` 与 `TaskStepsTracker.tsx` 对五大新工具的中文摘要识别；通过真实 Pi RPC 6 扩展 0 报错加载验证（`VERIFY_5EXTENSIONS_ALL_PASS=true`）、`1280×820` 全套 Playwright 视觉交互验证（`QA_5AGENT_TOOLS_PASS=true`、`Overflow: 0`、`ConsoleErrors: 0`）及既有审计回归全绿（`AUDIT_FIXES_ALL_PASS=true`），升级至 **`v1.3.0`** 并发布至 GitHub。
 
 ---
 
