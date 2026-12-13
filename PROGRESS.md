@@ -225,7 +225,7 @@
   - **修复老用户升级扩展不更新（`main.ts`）与打包版更新检查报 `unconfigured`（`updaterAndAuth.ts`）**：引入 `bundledFileHashes` SHA-256 托管升级、同步 `ui-browser-verify/SKILL.md` 优先内置浏览器、为 `task-steps`/`builtin-browser` 补齐 `promptSnippet`；打包版默认回退解析 `package.json` 仓库地址；
   - **修复多模态图片静默丢失（`modelCatalogSync.ts`）**：为动态模型写入 `input: ["text", "image"]` 并加 `models.json` 串行写锁、重定向过滤 `x-goog-api-key`；
   - **修复 Git 重命名 Diff（`oldPath`）、Windows `git.exe` 探测、Worker 池 `taskkill` 等待与新会话通知补全、`sessionScanner` `>4MB` 含图会话检索、护栏「阻止执行」安全聚焦、`submit_plan` `Esc` 保留意见及流式 `/mode` 拦截**；
-  - 10/10 自动化套组全部全绿（5 套新真机破坏性复验 19/19 PASS + `VERIFY_5EXTENSIONS_ALL_PASS` + `AUDIT_FIXES_ALL_PASS` + `QA_5AGENT_TOOLS_PASS` + `POOL_TEST_ALL_PASS` + `BACKEND_6UPGRADES_PASS`）。
+  - 10/10 自动化套组全部全绿（5 套新真机破坏性复验 19/19 PASS + `VERIFY_5EXTENSIONS_ALL_PASS` + `AUDIT_FIXES_ALL_PASS` + `QA_5AGENT_TOOLS_PASS` + `POOL_TEST_ALL_PASS` + `BACKEND_6UPGRADES_PASS`），升级至 **`v1.3.1`** 并发布至 GitHub。
 
 ---
 
