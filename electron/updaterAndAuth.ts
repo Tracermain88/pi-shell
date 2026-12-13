@@ -13,9 +13,10 @@
  *      - BFS 广度优先异步扫描工作区文件，自动过滤构建产物目录，支撑 `@` 秒级模糊补全。
  * ============================================================
  */
-import { execFile, spawn } from 'child_process';
+import { execFile, execFileSync, spawn } from 'child_process';
 import fs from 'fs';
 import https from 'https';
+import os from 'os';
 import path from 'path';
 import {
   buildPiChildEnv,
@@ -2544,6 +2545,244 @@ export async function openFileExternal(
     return {
       success: false,
       error: err instanceof Error ? err.message : '无法用默认应用打开文件',
+    };
+  }
+}
+
+// ============================================================
+// 命令行环境探测与 Pi 官方原生 settings.json 读写（零魔改原生行为）
+// ============================================================
+
+export interface ShellEnvironmentStatus {
+  mode: 'bash' | 'powershell';
+  bashReady: boolean;
+  resolvedBashPath: string | null;
+  configuredShellPath: string | null;
+  minGitOnlyDetected: boolean;
+  settingsJsonPath: string;
+}
+
+function getPiSettingsJsonPath(): string {
+  return path.join(resolvePiAgentDir(), 'settings.json');
+}
+
+function readPiSettingsJson(): Record<string, unknown> {
+  const filePath = getPiSettingsJsonPath();
+  if (!fs.existsSync(filePath)) return {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function writePiSettingsJson(data: Record<string, unknown>): void {
+  const filePath = getPiSettingsJsonPath();
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+}
+
+function isValidBashPath(candidate: string): boolean {
+  if (!candidate || !fs.existsSync(candidate)) return false;
+  const base = path.basename(candidate).toLowerCase();
+  return base === 'bash.exe' || base === 'bash';
+}
+
+/** 严格按 Pi 官方 shell.js 优先级探测本机 Bash / PowerShell 原生命令行状态 */
+export function getShellEnvironmentStatus(): ShellEnvironmentStatus {
+  const settingsJsonPath = getPiSettingsJsonPath();
+  const settings = readPiSettingsJson();
+  const rawShellPath =
+    typeof settings.shellPath === 'string' && settings.shellPath.trim()
+      ? settings.shellPath.trim()
+      : null;
+
+  const defaultTools = Array.isArray(settings.defaultTools)
+    ? settings.defaultTools.filter((t): t is string => typeof t === 'string')
+    : [];
+  const isPowerShellMode =
+    (defaultTools.includes('+powershell') && defaultTools.includes('-bash')) ||
+    (defaultTools.includes('powershell') && !defaultTools.includes('bash'));
+
+  let resolvedBashPath: string | null = null;
+  let minGitOnlyDetected = false;
+
+  if (rawShellPath) {
+    const expanded = rawShellPath.startsWith('~')
+      ? path.join(os.homedir(), rawShellPath.slice(1))
+      : rawShellPath;
+    if (isValidBashPath(expanded)) {
+      resolvedBashPath = expanded.replace(/\\/g, '/');
+    }
+  }
+
+  if (!resolvedBashPath && process.platform === 'win32') {
+    const candidates = [
+      process.env.ProgramFiles ? path.join(process.env.ProgramFiles, 'Git', 'bin', 'bash.exe') : '',
+      process.env['ProgramFiles(x86)']
+        ? path.join(process.env['ProgramFiles(x86)'], 'Git', 'bin', 'bash.exe')
+        : '',
+      'D:\\aiwork\\dev-env\\PortableGit\\bin\\bash.exe',
+      path.join(os.homedir(), 'scoop', 'apps', 'git', 'current', 'bin', 'bash.exe'),
+    ].filter(Boolean);
+
+    for (const c of candidates) {
+      if (isValidBashPath(c)) {
+        resolvedBashPath = c.replace(/\\/g, '/');
+        break;
+      }
+    }
+
+    // 参照 Pi 官方 shell.js：通过 git var GIT_SHELL_PATH 探查随 git 安装的 Git Bash（同时识别 MinGit 缺 bash.exe 的场景）
+    if (!resolvedBashPath) {
+      try {
+        const gitOut = execFileSync('git', ['var', 'GIT_SHELL_PATH'], {
+          encoding: 'utf8',
+          windowsHide: true,
+          timeout: 3000,
+        }).trim();
+        if (gitOut) {
+          const norm = gitOut.replace(/\//g, '\\');
+          const suffix = '\\usr\\bin\\sh.exe';
+          if (norm.toLowerCase().endsWith(suffix)) {
+            const rootDir = norm.slice(0, -suffix.length);
+            const gitBash = path.join(rootDir, 'bin', 'bash.exe');
+            if (isValidBashPath(gitBash)) {
+              resolvedBashPath = gitBash.replace(/\\/g, '/');
+            } else if (fs.existsSync(norm)) {
+              minGitOnlyDetected = true;
+            }
+          }
+        }
+      } catch {
+        // 忽略未安装 git 的情况
+      }
+    }
+
+    if (!resolvedBashPath) {
+      try {
+        const whereOut = execFileSync('where', ['bash.exe'], {
+          encoding: 'utf8',
+          windowsHide: true,
+          timeout: 3000,
+        }).trim();
+        const matches = whereOut
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const nonStub = matches.find(
+          (m) =>
+            !m.toLowerCase().includes('\\windowsapps\\') &&
+            !m.toLowerCase().endsWith('\\system32\\bash.exe') &&
+            isValidBashPath(m)
+        );
+        if (nonStub) {
+          resolvedBashPath = nonStub.replace(/\\/g, '/');
+        }
+      } catch {
+        // 未在 PATH 中找到 bash.exe
+      }
+    }
+  } else if (!resolvedBashPath && process.platform !== 'win32') {
+    if (fs.existsSync('/bin/bash')) resolvedBashPath = '/bin/bash';
+  }
+
+  return {
+    mode: isPowerShellMode ? 'powershell' : 'bash',
+    bashReady: Boolean(resolvedBashPath),
+    resolvedBashPath,
+    configuredShellPath: rawShellPath,
+    minGitOnlyDetected,
+    settingsJsonPath,
+  };
+}
+
+/** 将用户指定的 bash.exe 路径写入 Pi 官方原生 settings.json 的 shellPath 字段 */
+export function saveShellPathConfig(rawBashPath: string): {
+  success: boolean;
+  status: ShellEnvironmentStatus;
+  error?: string;
+} {
+  const cleaned = rawBashPath.trim();
+  if (!cleaned || !fs.existsSync(cleaned)) {
+    return {
+      success: false,
+      status: getShellEnvironmentStatus(),
+      error: '所选文件不存在',
+    };
+  }
+  const base = path.basename(cleaned).toLowerCase();
+  if (base !== 'bash.exe' && base !== 'bash') {
+    return {
+      success: false,
+      status: getShellEnvironmentStatus(),
+      error: 'Pi 的 shellPath 仅支持 bash.exe（如需使用 PowerShell 请点击右侧“切至 PowerShell”）',
+    };
+  }
+  try {
+    const settings = readPiSettingsJson();
+    settings.shellPath = cleaned.replace(/\\/g, '/');
+    writePiSettingsJson(settings);
+    return { success: true, status: getShellEnvironmentStatus() };
+  } catch (err) {
+    return {
+      success: false,
+      status: getShellEnvironmentStatus(),
+      error: err instanceof Error ? err.message : '写入 settings.json 失败',
+    };
+  }
+}
+
+/** 通过 Pi 官方原生 defaultTools 切换默认命令行工具（bash / powershell） */
+export function setShellToolModeConfig(mode: 'bash' | 'powershell'): {
+  success: boolean;
+  status: ShellEnvironmentStatus;
+  error?: string;
+} {
+  try {
+    const settings = readPiSettingsJson();
+    const existing = Array.isArray(settings.defaultTools)
+      ? settings.defaultTools.filter((t): t is string => typeof t === 'string')
+      : [];
+
+    if (mode === 'powershell') {
+      const hasPlainNames = existing.some((t) => !t.startsWith('+') && !t.startsWith('-'));
+      if (hasPlainNames) {
+        const next = existing.filter((t) => t !== 'bash');
+        if (!next.includes('powershell')) next.push('powershell');
+        settings.defaultTools = next;
+      } else {
+        const next = existing.filter((t) => t !== '+bash' && t !== '-powershell');
+        if (!next.includes('-bash')) next.push('-bash');
+        if (!next.includes('+powershell')) next.push('+powershell');
+        settings.defaultTools = next;
+      }
+    } else {
+      const hasPlainNames = existing.some((t) => !t.startsWith('+') && !t.startsWith('-'));
+      if (hasPlainNames) {
+        const next = existing.filter((t) => t !== 'powershell');
+        if (!next.includes('bash')) next.push('bash');
+        settings.defaultTools = next;
+      } else {
+        const next = existing.filter((t) => t !== '-bash' && t !== '+powershell');
+        if (next.length === 0) {
+          delete settings.defaultTools;
+        } else {
+          settings.defaultTools = next;
+        }
+      }
+    }
+
+    writePiSettingsJson(settings);
+    return { success: true, status: getShellEnvironmentStatus() };
+  } catch (err) {
+    return {
+      success: false,
+      status: getShellEnvironmentStatus(),
+      error: err instanceof Error ? err.message : '更新 settings.json 失败',
     };
   }
 }

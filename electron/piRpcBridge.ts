@@ -103,9 +103,11 @@ export function buildPiChildEnv(agentDir?: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, PI_CODING_AGENT_DIR: targetAgentDir };
 
   if (process.platform === 'win32') {
-    const extraPaths = ['D:\\aiwork\\dev-env\\npm-global', 'C:\\Program Files\\nodejs'].filter((p) =>
-      fs.existsSync(p)
-    );
+    const extraPaths = [
+      'D:\\aiwork\\dev-env\\npm-global',
+      'D:\\aiwork\\dev-env\\PortableGit\\bin',
+      'C:\\Program Files\\nodejs',
+    ].filter((p) => fs.existsSync(p));
     const pathKey = Object.keys(env).find((k) => k.toLowerCase() === 'path') || 'Path';
     const currentEntries = (env[pathKey] || '').split(';').filter(Boolean);
     const lowerSet = new Set(currentEntries.map((p) => p.toLowerCase()));

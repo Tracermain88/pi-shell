@@ -59,6 +59,7 @@ import type {
   ProviderCatalogItem,
   ProviderCatalogPreview,
   ProviderModelSummary,
+  ShellEnvironmentStatus,
   ShellUpdateRunResult,
   ShellUpdateStatus,
 } from '../types/pi';
@@ -254,6 +255,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   // -------------------- 页签 3：常规设置（桌面快捷方式 & 工作区操作菜单）状态 --------------------
   const [isCreatingShortcut, setIsCreatingShortcut] = useState(false);
   const [shortcutFeedback, setShortcutFeedback] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+  const [shellEnvStatus, setShellEnvStatus] = useState<ShellEnvironmentStatus | null>(null);
+  const [isUpdatingShellEnv, setIsUpdatingShellEnv] = useState(false);
+  const [shellEnvFeedback, setShellEnvFeedback] = useState<{
     type: 'success' | 'error';
     text: string;
   } | null>(null);
@@ -750,14 +757,83 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  // 弹窗打开时立即刷新一次提供商凭证状态
+  /** 刷新本机命令行环境（Git Bash / 原生 PowerShell）状态 */
+  const refreshShellEnvStatus = useCallback(async () => {
+    const bridge = getShellBridge();
+    if (!bridge?.getShellEnvironmentStatus) return;
+    try {
+      const status = await bridge.getShellEnvironmentStatus();
+      setShellEnvStatus(status);
+    } catch {
+      // 忽略探查异常
+    }
+  }, []);
+
+  /** 通过系统文件选择框绑定本机 bash.exe（写入原生 settings.json 的 shellPath） */
+  const handlePickBashExecutable = async () => {
+    const bridge = getShellBridge();
+    if (!bridge?.pickBashExecutable) return;
+    setIsUpdatingShellEnv(true);
+    setShellEnvFeedback(null);
+    try {
+      const res = await bridge.pickBashExecutable();
+      setShellEnvStatus(res.status);
+      if (res.cancelled) return;
+      if (res.success) {
+        setShellEnvFeedback({ type: 'success', text: '已写入原生 settings.json 并完成热重载' });
+      } else {
+        setShellEnvFeedback({ type: 'error', text: res.error || '配置 bash.exe 失败' });
+      }
+    } catch (err) {
+      setShellEnvFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : '配置 bash.exe 失败',
+      });
+    } finally {
+      setIsUpdatingShellEnv(false);
+    }
+  };
+
+  /** 切换 Pi 官方原生默认命令行工具（Bash / PowerShell） */
+  const handleToggleShellToolMode = async (nextMode: 'bash' | 'powershell') => {
+    const bridge = getShellBridge();
+    if (!bridge?.setShellToolMode) return;
+    setIsUpdatingShellEnv(true);
+    setShellEnvFeedback(null);
+    try {
+      const res = await bridge.setShellToolMode(nextMode);
+      setShellEnvStatus(res.status);
+      if (res.success) {
+        setShellEnvFeedback({
+          type: 'success',
+          text:
+            nextMode === 'powershell'
+              ? '已切换为 Pi 官方原生 PowerShell 工具'
+              : '已恢复 Pi 默认 Bash 工具',
+        });
+      } else {
+        setShellEnvFeedback({ type: 'error', text: res.error || '切换失败' });
+      }
+    } catch (err) {
+      setShellEnvFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : '切换失败',
+      });
+    } finally {
+      setIsUpdatingShellEnv(false);
+    }
+  };
+
+  // 弹窗打开时立即刷新一次提供商凭证与命令行环境状态
   useEffect(() => {
     if (isOpen) {
       void refreshProviderStatuses();
+      void refreshShellEnvStatus();
     } else {
       setShortcutFeedback(null);
+      setShellEnvFeedback(null);
     }
-  }, [isOpen, refreshProviderStatuses]);
+  }, [isOpen, refreshProviderStatuses, refreshShellEnvStatus]);
 
   // 首次打开弹窗时自动检测一次外壳与内核双轨更新状态
   useEffect(() => {
@@ -2560,9 +2636,91 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     )}
                   </div>
                 </div>
-              </div>
+                {/* 3.5 命令行环境（自动探测 Git Bash / 原生 PowerShell，读写官方 settings.json） */}
+                <div className="px-4 py-3.5 flex items-center justify-between gap-4">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[13px] font-medium text-[#18181B]">命令行环境</span>
+                      {shellEnvStatus && (
+                        <span className="inline-flex items-center gap-1.5 text-[11.5px] text-zinc-500">
+                          <span
+                            className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                              shellEnvStatus.mode === 'powershell'
+                                ? 'bg-blue-500'
+                                : shellEnvStatus.bashReady
+                                  ? 'bg-emerald-500'
+                                  : 'bg-amber-400'
+                            }`}
+                          />
+                          <span>
+                            {shellEnvStatus.mode === 'powershell'
+                              ? 'Pi 原生 PowerShell'
+                              : shellEnvStatus.bashReady
+                                ? 'Git Bash 已就绪'
+                                : '未检测到 bash.exe'}
+                          </span>
+                        </span>
+                      )}
+                    </div>
+                    <div
+                      className="text-[12px] font-mono text-zinc-500 truncate"
+                      title={
+                        shellEnvStatus?.resolvedBashPath ||
+                        shellEnvStatus?.settingsJsonPath ||
+                        ''
+                      }
+                    >
+                      {shellEnvStatus?.mode === 'powershell'
+                        ? '使用 Pi 官方 defaultTools: ["-bash", "+powershell"]'
+                        : shellEnvStatus?.resolvedBashPath
+                          ? shellEnvStatus.resolvedBashPath
+                          : shellEnvStatus?.minGitOnlyDetected
+                            ? '仅检测到精简版 MinGit（缺少 bash.exe），请选择完整 Git Bash 或切至 PowerShell'
+                            : '请指定本地 Git Bash (bash.exe) 或切换为 Pi 原生 PowerShell'}
+                    </div>
+                    {shellEnvFeedback && (
+                      <div
+                        className={`pt-0.5 inline-flex items-center gap-1 text-[11.5px] ${
+                          shellEnvFeedback.type === 'success' ? 'text-emerald-700' : 'text-red-600'
+                        }`}
+                      >
+                        {shellEnvFeedback.type === 'success' ? (
+                          <Check className="w-3.5 h-3.5 shrink-0" />
+                        ) : (
+                          <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                        )}
+                        <span>{shellEnvFeedback.text}</span>
+                      </div>
+                    )}
+                  </div>
 
-              {/* 4. 多工作区管理列表（支持添加、一键切换、打开与移出收藏） */}
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={isUpdatingShellEnv}
+                      onClick={() => void handlePickBashExecutable()}
+                      className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-white border border-zinc-200 hover:bg-zinc-50 text-[12px] font-medium text-zinc-800 disabled:opacity-50 cursor-pointer transition-colors"
+                      title="指定本机 Git Bash (bash.exe)，写入 Pi 原生 settings.json 的 shellPath"
+                    >
+                      <Terminal className="w-3.5 h-3.5 text-zinc-500" />
+                      <span>选择 bash.exe</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isUpdatingShellEnv}
+                      onClick={() =>
+                        void handleToggleShellToolMode(
+                          shellEnvStatus?.mode === 'powershell' ? 'bash' : 'powershell'
+                        )
+                      }
+                      className="inline-flex items-center h-8 px-2.5 rounded-lg bg-white border border-zinc-200 hover:bg-zinc-50 text-[12px] text-zinc-600 hover:text-zinc-900 disabled:opacity-50 cursor-pointer transition-colors"
+                      title="使用 Pi 官方 defaultTools 配置切换 Bash / PowerShell"
+                    >
+                      {shellEnvStatus?.mode === 'powershell' ? '切回 Bash' : '切至 PowerShell'}
+                    </button>
+                  </div>
+                </div>
+              </div>
               <div className="mt-4 rounded-xl border border-[#ECECEE] bg-white overflow-hidden">
                 <div className="px-4 py-3 border-b border-[#F1F2F4] flex items-center justify-between gap-3">
                   <div className="text-[13px] font-medium text-[#18181B]">

@@ -35,6 +35,7 @@ import {
   getEnvironmentSnapshot,
   getGlobalAgentsMd,
   getProviderStatuses,
+  getShellEnvironmentStatus,
   getWorkspaces,
   listWorkspaceFiles,
   loginProviderOAuth,
@@ -52,8 +53,10 @@ import {
   saveGlobalAgentsMd,
   saveLocalProviderEndpoint,
   saveProviderApiKey,
+  saveShellPathConfig,
   saveShellRepoConfig,
   setSessionArchived,
+  setShellToolModeConfig,
   updateMcpServer,
 } from './updaterAndAuth';
 
@@ -573,6 +576,38 @@ function registerIpcHandlers(): void {
       builtinBrowserBridge.notifyNavigationDone(payload);
     }
   );
+
+  // --- 9. 命令行环境探测与原生 settings.json（shellPath / defaultTools）切换 ---
+  ipcMain.handle('pi:get-shell-env', () => {
+    return getShellEnvironmentStatus();
+  });
+
+  ipcMain.handle('pi:pick-bash-exe', async () => {
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      return { success: false, status: getShellEnvironmentStatus(), error: '主窗口不可用' };
+    }
+    const picked = await dialog.showOpenDialog(mainWindow, {
+      title: '选择本机 Git Bash 可执行文件 (bash.exe)',
+      properties: ['openFile'],
+      filters: [{ name: 'Bash 可执行文件', extensions: ['exe'] }],
+    });
+    if (picked.canceled || picked.filePaths.length === 0) {
+      return { success: false, cancelled: true, status: getShellEnvironmentStatus() };
+    }
+    const res = saveShellPathConfig(picked.filePaths[0]);
+    if (res.success) {
+      await hotReloadBridgeIfIdle();
+    }
+    return res;
+  });
+
+  ipcMain.handle('pi:set-shell-mode', async (_e, mode: 'bash' | 'powershell') => {
+    const res = setShellToolModeConfig(mode === 'powershell' ? 'powershell' : 'bash');
+    if (res.success) {
+      await hotReloadBridgeIfIdle();
+    }
+    return res;
+  });
 }
 
 // ============================================================================

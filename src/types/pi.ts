@@ -904,6 +904,30 @@ export interface PiShellApi {
   onBrowserCloseRequest?: (listener: () => void) => () => void;
   /** 将原生键盘焦点显式归还给主渲染进程（防止关闭 webview 后焦点丢失无法打字） */
   focusMainWindow?: () => void;
+
+  // -------------------- 命令行环境探测与原生 shellPath / PowerShell 工具切换 --------------------
+  getShellEnvironmentStatus?: () => Promise<ShellEnvironmentStatus>;
+  pickBashExecutable?: () => Promise<{
+    success: boolean;
+    status: ShellEnvironmentStatus;
+    error?: string;
+    cancelled?: boolean;
+  }>;
+  setShellToolMode?: (mode: 'bash' | 'powershell') => Promise<{
+    success: boolean;
+    status: ShellEnvironmentStatus;
+    error?: string;
+  }>;
+}
+
+/** Windows 命令行环境探测与原生 settings.json 绑定状态 */
+export interface ShellEnvironmentStatus {
+  mode: 'bash' | 'powershell';
+  bashReady: boolean;
+  resolvedBashPath: string | null;
+  configuredShellPath: string | null;
+  minGitOnlyDetected: boolean;
+  settingsJsonPath: string;
 }
 
 /** 右侧文件预览抽屉加载结果 */

@@ -216,4 +216,10 @@ contextBridge.exposeInMainWorld('piShell', {
   focusMainWindow: () => {
     ipcRenderer.send('pi:focus-main-window');
   },
+
+  // --- 新增：命令行环境探测与原生 shellPath / PowerShell 模式切换 ---
+  getShellEnvironmentStatus: () => ipcRenderer.invoke('pi:get-shell-env'),
+  pickBashExecutable: () => ipcRenderer.invoke('pi:pick-bash-exe'),
+  setShellToolMode: (mode: 'bash' | 'powershell') =>
+    ipcRenderer.invoke('pi:set-shell-mode', mode),
 });
