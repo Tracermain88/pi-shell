@@ -830,10 +830,12 @@ export const MessageList: React.FC<MessageListProps> = ({
                       );
                     }
                     if (block.type === 'text') {
+                      const isLatestStreamingText = isStreamingThis && bIdx === blocks.length - 1;
                       return (
                         <MarkdownRenderer
                           key={bIdx}
                           text={(block as PiTextContent).text}
+                          isStreaming={isLatestStreamingText}
                           onOpenInBuiltInBrowser={onOpenInBuiltInBrowser}
                           onOpenExternalUrl={onOpenExternalUrl}
                           onPreviewFile={onPreviewFile}

@@ -18,6 +18,8 @@
   --pi-bg-hover: #f1f2f4;
   --pi-text-primary: #18181b;
   --pi-text-secondary: #71717a;
+  --pi-prose-size: 15px;
+  --pi-prose-leading: 1.78;
 }
 
 @layer base {
@@ -54,7 +56,42 @@
       "JetBrains Mono",
       "SFMono-Regular",
       "Consolas",
+      "PingFang SC",
+      "HarmonyOS Sans SC",
+      "Microsoft YaHei UI",
+      "Microsoft YaHei",
       monospace;
+  }
+
+  /* 杂志级中英文混排正文增强：原生中英文视觉微距（不篡改复制原文）+ 标点避头尾 */
+  .pi-prose {
+    font-size: var(--pi-prose-size, 15px);
+    line-height: var(--pi-prose-leading, 1.78);
+    color: #27272a;
+    text-autospace: normal;
+    font-variant-numeric: tabular-nums;
+    line-break: strict;
+    overflow-wrap: break-word;
+  }
+
+  @keyframes piCaretPulse {
+    0%, 100% {
+      opacity: 0.9;
+    }
+    50% {
+      opacity: 0.2;
+    }
+  }
+
+  .pi-streaming-caret {
+    display: inline-block;
+    width: 6px;
+    height: 14px;
+    margin-left: 3px;
+    vertical-align: -2px;
+    border-radius: 2px;
+    background-color: #3f3f46;
+    animation: piCaretPulse 1.05s ease-in-out infinite;
   }
 
   ::selection {

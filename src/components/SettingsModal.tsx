@@ -45,6 +45,12 @@ import {
   X,
 } from 'lucide-react';
 import { NATIVE_PROVIDERS } from '../constants/providers';
+import {
+  applyProseDensity,
+  PROSE_DENSITY_PRESETS,
+  readStoredProseDensity,
+  type ProseDensity,
+} from '../utils/proseDensity';
 import type {
   BridgeRuntimeInfo,
   FetchProviderModelsResult,
@@ -293,6 +299,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     type: 'success' | 'error';
     text: string;
   } | null>(null);
+  // 对话回复阅读字号与行高舒适度（紧凑 / 舒适 / 宽松，纯前端 CSS 变量即刻生效）
+  const [proseDensity, setProseDensity] = useState<ProseDensity>(() => readStoredProseDensity());
 
   // 记录本次打开弹窗周期内是否已完成首次双轨版本检查
   const hasCheckedOnOpenRef = useRef(false);
@@ -3137,6 +3145,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     >
                       {shellEnvStatus?.mode === 'powershell' ? '切回 Bash' : '切至 PowerShell'}
                     </button>
+                  </div>
+                </div>
+
+                {/* 3.5 对话阅读字号与行高舒适度 */}
+                <div className="px-4 py-3.5 flex items-center justify-between gap-4">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="text-[13px] font-medium text-[#18181B]">对话阅读排版</div>
+                    <div className="text-[12px] text-zinc-500">
+                      {PROSE_DENSITY_PRESETS[proseDensity].hint}
+                    </div>
+                  </div>
+                  <div className="inline-flex items-center rounded-lg bg-[#F1F2F4] p-0.5 shrink-0">
+                    {(['compact', 'comfortable', 'spacious'] as const).map((mode) => {
+                      const active = proseDensity === mode;
+                      return (
+                        <button
+                          key={mode}
+                          type="button"
+                          onClick={() => {
+                            setProseDensity(mode);
+                            applyProseDensity(mode);
+                          }}
+                          className={`px-2.5 py-1 rounded-md text-[11.5px] transition-all cursor-pointer ${
+                            active
+                              ? 'bg-white text-[#18181B] font-medium shadow-2xs'
+                              : 'text-zinc-500 hover:text-zinc-900'
+                          }`}
+                        >
+                          {PROSE_DENSITY_PRESETS[mode].label}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
 

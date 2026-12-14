@@ -236,6 +236,16 @@
   - `collectAssistantFileCards()` 不再从回复正文普通反引号中盲目抓取虚构文件（如 `.docx` 内部 `word/document.xml`、`styles.xml`、`fontTable.xml`、`settings.xml`），也不再为纯 `read` 查看重复铺设大卡片，仅保留 `write`（已写入）/ `edit`（已修改）真实产出文件及明确 `file://` 链接；
   - `isLikelyLocalFilePath()` 要求包含明确路径分隔符，裸文件名一律保持纯净行内 `<code>`，带路径分隔符的行内路径采用与 `<code>` 等高对齐的轻盈无图标样式（仅悬停下划线提示可预览）。
 
+### 第十八阶段：杂志级回复排版精修（零 Token · 纯前端视觉升级）
+- [x] **中英文排版质感与行内代码去“补丁感”（`src/index.css` / `src/utils/proseDensity.ts` / `SettingsModal.tsx`）**：
+  - `code/pre/kbd` 字体栈在等宽拉丁字体后显式补齐现代中文无衬线字体（`PingFang SC` / `Microsoft YaHei UI`），彻底解决 Windows 反引号中文发虚错位问题；行内 `<code>` 去除硬边框改为柔和浅灰圆角底；
+  - 引入 `.pi-prose`（默认 `15px` + `1.78` 行高 + 原生 `text-autospace: normal` 盘古之白视觉微距 + `tabular-nums` + 标点避头尾），在 `设置 → 常规` 新增「对话阅读排版」（`紧凑 14px` / `舒适 15px` / `宽松 16px`）实时无刷新切换。
+- [x] **标题“上疏下密”呼吸感、GitHub Callout 卡片、懒加载 KaTeX 公式与流式防闪烁（`MarkdownRenderer.tsx` / `MathRenderer.tsx` / `MessageList.tsx`）**：
+  - 标题与段落改用“上宽下窄”归属感留白与三级炭灰字重对比；
+  - 支持 `> [!NOTE]` / `[!TIP]` / `[!IMPORTANT]` / `[!WARNING]` / `[!CAUTION]` 柔和语义提示卡片；
+  - 新增 `MathRenderer.tsx` 动态懒加载 KaTeX（独立异步分包 + 严格 `trust: false` 防 XSS），支持行内 `$...$`/`\(...\)` 与居中块级 `$$...$$`/`\[...\]`（内置价格 `$0.05` 防误判与悬停复制 LaTeX）；
+  - 代码块顶栏新增「折行」开关，表格右上角新增悬停「复制表格」按钮，流式输出末尾自动补齐未闭合 `**`/`\`` 标记防闪烁并配柔和呼吸光标；通过 `QA_TYPOGRAPHY_UPGRADE_PASS=true`、`AUDIT_FIXES_ALL_PASS=true`、`QA_PASTE_AND_CLEAN_REPLY_PASS=true`。
+
 ---
 
 ## 🚧 后续可选演进方向

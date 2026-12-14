@@ -7,6 +7,10 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
 import './index.css';
+import { initProseDensity } from './utils/proseDensity';
+
+// 启动前即刻同步用户偏好的对话阅读字号与行高（防首帧跳动）
+initProseDensity();
 
 interface ErrorBoundaryState {
   hasError: boolean;
