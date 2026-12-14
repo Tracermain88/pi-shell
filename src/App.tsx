@@ -39,6 +39,7 @@ import {
 } from './utils/sessionTraceBuilder';
 import type { PiSessionEntry, TraceJumpAnchor } from './types/trace';
 import type {
+  AntigravityState,
   BridgeRuntimeInfo,
   GitCheckpointRecord,
   GitWorkspaceStatus,
@@ -267,11 +268,16 @@ export function App() {
 
   const [settingsModal, setSettingsModal] = useState<{
     isOpen: boolean;
-    tab: 'providers' | 'extensions' | 'updater' | 'about';
+    tab: 'providers' | 'antigravity' | 'extensions' | 'updater' | 'about';
   }>({
     isOpen: false,
     tab: 'providers',
   });
+  /** Antigravity 插件实时状态（未安装时为 installed: false；绝不产生残余 UI） */
+  const [antigravityState, setAntigravityState] = useState<AntigravityState | null>(null);
+  /** 只读刷新序号与组件挂载标记：丢弃过期慢响应，写操作成功后递增序号防止旧响应回写 */
+  const antigravityRefreshSeqRef = useRef(0);
+  const antigravityMountedRef = useRef(true);
   /** 待二次确认删除的会话（用极简 React 内嵌弹窗彻底替代 Electron Windows 下会锁死输入框焦点的 window.confirm） */
   const [pendingDeleteSession, setPendingDeleteSession] = useState<NativeSessionSummary | null>(
     null
@@ -328,11 +334,128 @@ export function App() {
 
   /** 打开设置中心并定位到指定标签页 */
   const handleOpenSettings = useCallback(
-    (tab: 'providers' | 'extensions' | 'updater' | 'about' = 'providers') => {
+    (tab: 'providers' | 'antigravity' | 'extensions' | 'updater' | 'about' = 'providers') => {
       setSettingsModal({ isOpen: true, tab });
     },
     []
   );
+
+  useEffect(() => {
+    antigravityMountedRef.current = true;
+    return () => {
+      antigravityMountedRef.current = false;
+    };
+  }, []);
+
+  /** 静默拉取 Antigravity 状态（未安装插件或桥接不存在时零报错、零残留） */
+  const refreshAntigravityState = useCallback(
+    async (silent = false) => {
+      if (!api?.getAntigravityState) {
+        if (antigravityMountedRef.current) setAntigravityState(null);
+        return;
+      }
+      const seq = ++antigravityRefreshSeqRef.current;
+      try {
+        const st = await api.getAntigravityState();
+        if (!antigravityMountedRef.current || seq !== antigravityRefreshSeqRef.current) return;
+        setAntigravityState(st);
+      } catch {
+        if (!silent) {
+          // 静默容错：插件被删除或读取瞬时失败时不影响主界面
+        }
+      }
+    },
+    [api]
+  );
+
+  /** 刷新 Pi 当前可用模型列表（更新底部模型下拉框） */
+  const handleRefreshPiModels = useCallback(async () => {
+    if (!api) return;
+    try {
+      const modelRes = await api.sendCommand<{ models?: PiModel[] }>({
+        type: 'get_available_models',
+      });
+      if (Array.isArray(modelRes?.models)) {
+        setModels(modelRes.models);
+      }
+    } catch {
+      // 忽略刷新模型列表异常
+    }
+  }, [api]);
+
+  // 启动时静默检测 Antigravity 插件挂载状态；插件被删除时自动归零、无任何报错
+  useEffect(() => {
+    void refreshAntigravityState();
+  }, [refreshAntigravityState]);
+
+  // 设置弹窗打开时轻量探测一次（兼容热安装），关闭时重新拉取以同步顶栏 AGY 胶囊
+  const prevSettingsOpenRef = useRef(false);
+  useEffect(() => {
+    const wasOpen = prevSettingsOpenRef.current;
+    prevSettingsOpenRef.current = settingsModal.isOpen;
+    if (!wasOpen && settingsModal.isOpen) {
+      void refreshAntigravityState(true);
+    } else if (wasOpen && !settingsModal.isOpen) {
+      void refreshAntigravityState();
+    }
+  }, [settingsModal.isOpen, refreshAntigravityState]);
+
+  // 仅在插件已安装时启用轻量定时 + 窗口聚焦静默探测；未安装时彻底零后台轮询开销
+  useEffect(() => {
+    if (!api?.getAntigravityState) return;
+    if (!antigravityState?.installed) return;
+    const timer = window.setInterval(() => {
+      if (!document.hidden) void refreshAntigravityState(true);
+    }, 20_000);
+    const onFocus = () => {
+      void refreshAntigravityState(true);
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [api, refreshAntigravityState, antigravityState?.installed]);
+
+  /** 顶栏 AGY 胶囊摘要与侧栏健康账号数 */
+  const antigravitySummary = useMemo(() => {
+    if (!antigravityState?.installed) return null;
+    const now = Date.now();
+    let healthyCount = 0;
+    let lowestQuotaPercent: number | null = null;
+    for (const account of antigravityState.accounts) {
+      const hasActiveCooldown = (['gemini', 'claude'] as const).some((family) => {
+        const cooldown = account.cooldowns?.[family];
+        return Boolean(cooldown && cooldown.until > now);
+      });
+      if (
+        account.enabled &&
+        !account.authRequired &&
+        !account.tosIsolated &&
+        !hasActiveCooldown
+      ) {
+        healthyCount += 1;
+      }
+      if (account.enabled && account.lastQuota?.ok) {
+        for (const bucket of account.lastQuota.buckets) {
+          if (typeof bucket.remainingPercent === 'number' && Number.isFinite(bucket.remainingPercent)) {
+            lowestQuotaPercent =
+              lowestQuotaPercent === null
+                ? bucket.remainingPercent
+                : Math.min(lowestQuotaPercent, bucket.remainingPercent);
+          }
+        }
+      }
+    }
+    return {
+      installed: true,
+      healthyCount,
+      totalCount: antigravityState.accounts.length,
+      lowestQuotaPercent,
+      activeModelIsAgy: sessionState?.model?.provider === 'antigravity',
+    };
+  }, [antigravityState, sessionState?.model?.provider]);
+  const antigravityHealthyCount = antigravitySummary?.healthyCount ?? 0;
 
   /** 刷新全量技能库（跨 Agent 共享库 + Pi 内置 + pi-plugins + 当前工作区 + 自定义目录） */
   const refreshSkillsLibrary = useCallback(
@@ -1965,13 +2088,18 @@ export function App() {
     }
   };
 
-  const handleSelectModel = async (provider: string, modelId: string) => {
-    if (!api) return;
+  const handleSelectModel = async (provider: string, modelId: string): Promise<boolean> => {
+    if (!api) {
+      pushToast('当前环境不支持切换模型', 'error');
+      return false;
+    }
     try {
       await api.sendCommand({ type: 'set_model', provider, modelId });
       await syncFullSessionFromPi();
+      return true;
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '切换模型失败', 'error');
+      return false;
     }
   };
 
@@ -2414,6 +2542,10 @@ export function App() {
           }}
           onExportHtml={() => void handleExportHtml()}
           onOpenSettings={handleOpenSettings}
+          antigravitySummary={antigravitySummary}
+          onOpenAntigravity={() =>
+            handleOpenSettings(antigravityState?.installed ? 'antigravity' : 'providers')
+          }
         />
 
         <div className="flex-1 min-h-0 flex overflow-hidden relative">
@@ -2769,6 +2901,20 @@ export function App() {
             void syncFullSessionFromPi();
           }
         }}
+        antigravityInstalled={Boolean(antigravityState?.installed)}
+        antigravityHealthyCount={antigravityHealthyCount}
+        onAntigravityStateChange={(st) => {
+          antigravityRefreshSeqRef.current += 1;
+          setAntigravityState(st);
+        }}
+        onSelectModel={async (provider, modelId) => {
+          const ok = await handleSelectModel(provider, modelId);
+          if (ok === true) {
+            setSettingsModal((prev) => ({ ...prev, isOpen: false }));
+          }
+          return ok;
+        }}
+        onRefreshPiModels={handleRefreshPiModels}
       />
 
       {/* 4. 原生 Extension UI 弹窗与轻量通知宿主 */}

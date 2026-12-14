@@ -52,6 +52,7 @@ import {
   type ProseDensity,
 } from '../utils/proseDensity';
 import type {
+  AntigravityState,
   AutocompactConfig,
   BridgeRuntimeInfo,
   CodemodeStatus,
@@ -79,13 +80,14 @@ import type {
   WebSearchConfigStatus,
 } from '../types/pi';
 import { ProviderIcon } from './ProviderIcons';
+import { AntigravityPanel } from './AntigravityPanel';
 
 /** 设置弹窗对外暴露的标准 Props 签名 */
 export interface SettingsModalProps {
   /** 是否打开设置弹窗 */
   isOpen: boolean;
-  /** 默认激活的标签页：模型与账号 | 扩展与习惯 | 软件更新 | 常规 */
-  initialTab?: 'providers' | 'extensions' | 'updater' | 'about';
+  /** 默认激活的标签页：模型与账号 | Antigravity | 扩展与习惯 | 软件更新 | 常规 */
+  initialTab?: SettingsTab;
   /** 关闭弹窗回调 */
   onClose: () => void;
   /** 当前后台 RPC 桥接运行信息 */
@@ -104,9 +106,19 @@ export interface SettingsModalProps {
   onProvidersChanged: () => void;
   /** 当「会话偏好」变更后通知主界面即时同步 */
   onPreferencesChanged?: (prefs: SessionPreferences) => void;
+  /** Antigravity 插件是否已安装挂载（false 时完全隐藏菜单与面板，零残留） */
+  antigravityInstalled?: boolean;
+  /** Antigravity 当前可用账号数（侧栏微胶囊） */
+  antigravityHealthyCount?: number;
+  /** Antigravity 状态变更后回传父级（刷新顶栏 AGY 胶囊） */
+  onAntigravityStateChange?: (st: AntigravityState) => void;
+  /** Antigravity 模型卡片点击「立即使用」切入模型（由 App 切换成功后才关闭弹窗） */
+  onSelectModel?: (provider: string, modelId: string) => void | boolean | Promise<void | boolean>;
+  /** 刷新 Antigravity 模型目录后同步更新底部模型下拉框 */
+  onRefreshPiModels?: () => Promise<void>;
 }
 
-type SettingsTab = 'providers' | 'extensions' | 'updater' | 'about';
+type SettingsTab = 'providers' | 'antigravity' | 'extensions' | 'updater' | 'about';
 type FilterPill = 'all' | 'configured' | 'subscription' | 'api_key' | 'local';
 
 /** 获取安全的预加载桥接对象（使用 Partial 确保所有方法均通过可选链安全兼容预览态） */
@@ -240,6 +252,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onRemoveWorkspace,
   onProvidersChanged,
   onPreferencesChanged,
+  antigravityInstalled = false,
+  antigravityHealthyCount,
+  onAntigravityStateChange,
+  onSelectModel,
+  onRefreshPiModels,
 }) => {
   // 当前左侧选中的导航页签
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
@@ -368,6 +385,53 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const hasCheckedOnOpenRef = useRef(false);
   // 指向当前展开的内联配置面板 DOM，便于自动平滑滚动进可视区
   const inlineDrawerRef = useRef<HTMLDivElement | null>(null);
+  // 缓存 Antigravity 最新状态，供设置弹窗真正关闭时安全清理进行中的 OAuth 登录进程
+  const lastAntigravityStateRef = useRef<AntigravityState | null>(null);
+
+  const handleAntigravityStateChange = useCallback(
+    (st: AntigravityState) => {
+      lastAntigravityStateRef.current = st;
+      onAntigravityStateChange?.(st);
+    },
+    [onAntigravityStateChange]
+  );
+
+  const isSettingsOpenRef = useRef(isOpen);
+  useEffect(() => {
+    const wasOpen = isSettingsOpenRef.current;
+    isSettingsOpenRef.current = isOpen;
+    if (!wasOpen || isOpen) return;
+
+    const bridge = getShellBridge();
+    if (!bridge) return;
+    const isActiveLogin = (status: string | undefined) =>
+      status === 'starting' || status === 'awaiting_code' || status === 'completing';
+    const cancelLogin = (accountId: string) => {
+      try {
+        void Promise.resolve(bridge.cancelAntigravityLogin?.(accountId)).catch(() => {});
+      } catch {
+        // 清理失败不影响弹窗关闭
+      }
+    };
+
+    const knownActiveLogin = lastAntigravityStateRef.current?.activeLogin;
+    if (knownActiveLogin && isActiveLogin(knownActiveLogin.status)) {
+      cancelLogin(knownActiveLogin.accountId);
+    }
+    lastAntigravityStateRef.current = null;
+
+    const getState = bridge.getAntigravityState;
+    if (getState) {
+      void getState()
+        .then((st) => {
+          const active = st?.activeLogin;
+          if (active && isActiveLogin(active.status)) {
+            cancelLogin(active.accountId);
+          }
+        })
+        .catch(() => {});
+    }
+  }, [isOpen]);
 
   // 点击常规页工作区操作菜单外部时自动收起
   useEffect(() => {
@@ -391,6 +455,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setWebSearchKeyDraft('');
     }
   }, [isOpen, initialTab]);
+
+  // 弹窗打开期间插件被卸载时，自动从 Antigravity 页签回退到模型与账号，绝不留下残余界面
+  useEffect(() => {
+    if (activeTab === 'antigravity' && !antigravityInstalled) {
+      setActiveTab('providers');
+    }
+  }, [activeTab, antigravityInstalled]);
 
   // 支持按键盘 Escape 关闭弹窗
   useEffect(() => {
@@ -2264,6 +2335,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               )}
             </button>
 
+            {/* 仅当 Antigravity 插件已挂载时显示：Antigravity 可视化管理入口 */}
+            {antigravityInstalled && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('antigravity')}
+                className={`w-full flex items-center justify-between px-2.5 py-2 rounded-lg text-[13px] transition-all cursor-pointer ${
+                  activeTab === 'antigravity'
+                    ? 'bg-white text-[#18181B] font-medium shadow-[0_1px_2px_rgba(0,0,0,0.04)] border border-[#ECECEE]'
+                    : 'text-zinc-600 hover:bg-zinc-200/50 hover:text-[#18181B] border border-transparent'
+                }`}
+              >
+                <span className="flex items-center gap-2">
+                  <ProviderIcon providerId="antigravity" className="w-4 h-4 rounded-[4px]" />
+                  <span>Antigravity</span>
+                </span>
+                {typeof antigravityHealthyCount === 'number' && antigravityHealthyCount > 0 && (
+                  <span className="px-1.5 py-[1px] rounded-full text-[10.5px] font-medium bg-indigo-50 text-indigo-700 border border-indigo-200">
+                    {antigravityHealthyCount}
+                  </span>
+                )}
+              </button>
+            )}
+
             {/* 菜单 2：扩展与习惯（MCP / Skills / AGENTS.md） */}
             <button
               type="button"
@@ -2323,6 +2417,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <header className="h-[52px] px-6 border-b border-[#ECECEE] flex items-center justify-between gap-4 shrink-0">
             <h2 className="text-[15px] font-semibold text-[#18181B]">
               {activeTab === 'providers' && '模型与账号'}
+              {activeTab === 'antigravity' && 'Antigravity'}
               {activeTab === 'extensions' && '扩展与习惯'}
               {activeTab === 'updater' && '软件更新'}
               {activeTab === 'about' && '常规'}
@@ -2365,6 +2460,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </button>
             </div>
           </header>
+
+          {/* ==================== Antigravity 可插拔可视化面板 ==================== */}
+          {activeTab === 'antigravity' && antigravityInstalled && (
+            <AntigravityPanel
+              onStateChange={handleAntigravityStateChange}
+              onSelectModel={onSelectModel}
+              onRefreshPiModels={onRefreshPiModels}
+            />
+          )}
 
           {/* ==================== 页签 1：模型与账号 ==================== */}
           {activeTab === 'providers' && (

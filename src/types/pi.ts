@@ -1095,6 +1095,57 @@ export interface PiShellApi {
     dirPath: string,
     cwd?: string
   ) => Promise<{ ok: boolean; error?: string }>;
+
+  // -------------------- Antigravity 可插拔可视化管理（未安装插件时上述方法安全缺失） --------------------
+  /** 实时检测 Antigravity 插件是否已安装挂载 */
+  detectAntigravityPlugin?: () => Promise<AntigravityPluginInfo>;
+  /** 读取 Antigravity 完整运行状态（未安装时返回零污染空状态） */
+  getAntigravityState?: () => Promise<AntigravityState>;
+  /** 校验并原子写入 config.json（传输模式 / 权限策略 / 全局代理） */
+  updateAntigravityConfig?: (patch: {
+    transport?: AntigravityTransportMode;
+    permissionMode?: AntigravityPermissionMode;
+    proxyUrl?: string;
+  }) => Promise<AntigravityState>;
+  /** 带锁新增备用隔离账号并创建 .gemini/antigravity-cli 隔离目录 */
+  addAntigravityAccount?: (opts: {
+    alias: string;
+    proxyUrl?: string;
+  }) => Promise<AntigravityAddAccountResult>;
+  /** 带锁更新账号别名 / 启停 / 代理 */
+  updateAntigravityAccount?: (opts: {
+    id: string;
+    alias?: string;
+    enabled?: boolean;
+    proxyUrl?: string;
+    clearProxy?: boolean;
+  }) => Promise<AntigravityState>;
+  /** 带锁删除非 primary 备用账号并安全清理隔离目录 */
+  removeAntigravityAccount?: (id: string) => Promise<AntigravityState>;
+  /** 带锁设置或取消（null）某模型族首选账号 */
+  setAntigravityPreferred?: (
+    family: AntigravityModelFamily,
+    accountId: string | null
+  ) => Promise<AntigravityState>;
+  /** 带锁清除指定账号（或全部）冷却、TOS 隔离与错误摘要 */
+  clearAntigravityCooldown?: (accountId?: string) => Promise<AntigravityState>;
+  /** 刷新指定账号或全部已启用账号的 5h/7d 配额并持久化快照 */
+  refreshAntigravityQuota?: (accountId?: string) => Promise<AntigravityQuotaRefreshResult>;
+  /** 调用官方 agy models 刷新模型目录并原子写入 model-catalog.json */
+  refreshAntigravityModels?: () => Promise<AntigravityState>;
+  /** 启动可视化 OAuth 官方登录会话（状态通过 onAntigravityLoginEvent 推送） */
+  startAntigravityLogin?: (accountId: string) => Promise<AntigravityLoginStartResult>;
+  /** 向进行中的登录会话提交授权码或回调 URL */
+  submitAntigravityLoginCode?: (
+    accountId: string,
+    rawCode: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  /** 取消指定账号进行中的登录会话并终止进程树 */
+  cancelAntigravityLogin?: (accountId: string) => Promise<{ ok: boolean }>;
+  /** 订阅 Antigravity 登录会话状态事件（返回取消订阅函数） */
+  onAntigravityLoginEvent?: (
+    listener: (ev: AntigravityLoginEvent) => void
+  ) => () => void;
 }
 
 /** 内置扩展工具分组标识（5 大按需能力包） */
@@ -1425,6 +1476,161 @@ export interface PiEnvironmentSnapshot {
   globalAgentsMdPath: string;
   /** 全局 mcp.json 文件绝对路径 */
   globalMcpJsonPath: string;
+}
+
+// ============================================================
+// 【Antigravity 可插拔可视化管理契约】
+// ============================================================
+
+export type AntigravityTransportMode = 'acp' | 'cli';
+export type AntigravityPermissionMode =
+  | 'follow'
+  | 'skip'
+  | 'auto'
+  | 'accept-edits'
+  | 'plan';
+export type AntigravityModelFamily = 'gemini' | 'claude';
+export type AntigravityEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+export type AntigravityQuotaWindow = '5h' | '7d';
+export type AntigravityLoginStatus =
+  | 'starting'
+  | 'awaiting_code'
+  | 'completing'
+  | 'success'
+  | 'error'
+  | 'cancelled';
+
+export interface AntigravityPluginInfo {
+  installed: boolean;
+  pluginPath: string;
+  dataDir: string;
+}
+
+export interface AntigravityConfig {
+  transport: AntigravityTransportMode;
+  permissionMode: AntigravityPermissionMode;
+  /** 已脱敏的代理地址（凭证部分以 ***:*** 遮蔽） */
+  proxyUrl: string;
+  timeoutMs: number;
+}
+
+export interface AntigravityQuotaBucket {
+  family: AntigravityModelFamily;
+  window: AntigravityQuotaWindow;
+  /** 剩余额度百分比 0~100 */
+  remainingPercent: number;
+  resetsAt: string | null;
+  label?: string;
+}
+
+export interface AntigravityQuotaSnapshot {
+  fetchedAt: number;
+  buckets: AntigravityQuotaBucket[];
+  ok: boolean;
+  error?: string;
+}
+
+export interface AntigravityFamilyCooldown {
+  until: number;
+  since: number;
+  reason: string;
+  consecutiveCount: number;
+}
+
+export interface AntigravityAccount {
+  id: string;
+  alias: string;
+  isPrimary: boolean;
+  enabled: boolean;
+  accountDir?: string;
+  /** 已脱敏的账号级代理地址 */
+  proxyUrl?: string;
+  email?: string;
+  authRequired: boolean;
+  tosIsolated: boolean;
+  tosIsolatedAt?: number;
+  tosIsolationReason?: string;
+  createdAt: number;
+  updatedAt: number;
+  lastUsedAt?: number;
+  lastError?: string;
+  lastFailureKind?: string;
+  cooldowns: Partial<Record<AntigravityModelFamily, AntigravityFamilyCooldown>>;
+  lastQuota?: AntigravityQuotaSnapshot;
+  consecutiveQuotaErrors?: number;
+}
+
+export interface AntigravityFoldedModel {
+  id: string;
+  name: string;
+  family: AntigravityModelFamily;
+  reasoning: boolean;
+  contextWindow: number;
+  maxTokens: number;
+  supportedEfforts: AntigravityEffort[];
+  defaultEffort: AntigravityEffort;
+  effortToSlug: Partial<Record<AntigravityEffort, string>>;
+  rawSlugs: string[];
+}
+
+export interface AntigravityModelCatalog {
+  models: AntigravityFoldedModel[];
+  fetchedAt: number;
+  source: 'live' | 'cache' | 'fallback';
+  agyVersion?: string;
+}
+
+export interface AntigravityActiveLogin {
+  accountId: string;
+  status: AntigravityLoginStatus;
+  authUrl: string | null;
+  message?: string;
+  email?: string | null;
+}
+
+export interface AntigravityState {
+  installed: boolean;
+  pluginPath: string;
+  dataDir: string;
+  agyBin: string;
+  agyVersion: string;
+  config: AntigravityConfig;
+  accounts: AntigravityAccount[];
+  preferredByFamily: Partial<Record<AntigravityModelFamily, string>>;
+  catalog: AntigravityModelCatalog;
+  activeLogin: AntigravityActiveLogin | null;
+}
+
+export interface AntigravityQuotaAccountResult {
+  accountId: string;
+  ok: boolean;
+  error?: string;
+}
+
+export interface AntigravityQuotaRefreshResult {
+  ok: boolean;
+  state: AntigravityState;
+  results: AntigravityQuotaAccountResult[];
+}
+
+export interface AntigravityAddAccountResult {
+  account: AntigravityAccount;
+  state: AntigravityState;
+}
+
+export interface AntigravityLoginEvent {
+  accountId: string;
+  status: AntigravityLoginStatus;
+  authUrl?: string | null;
+  message?: string;
+  email?: string | null;
+}
+
+export interface AntigravityLoginStartResult {
+  ok: boolean;
+  accountId: string;
+  state: AntigravityState;
+  error?: string;
 }
 
 declare global {

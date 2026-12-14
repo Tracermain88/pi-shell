@@ -351,4 +351,76 @@ contextBridge.exposeInMainWorld('piShell', {
     ipcRenderer.invoke('pi:toggle-star-skill', skillDirPath),
   deleteSkillFolder: (dirPath: string, cwd?: string) =>
     ipcRenderer.invoke('pi:delete-skill-folder', dirPath, cwd),
+
+  // --- 新增：Antigravity 可插拔可视化管理（状态 / 配置 / 号池 / 配额 / 模型 / OAuth 登录） ---
+  detectAntigravityPlugin: () => ipcRenderer.invoke('pi:antigravity-detect'),
+
+  getAntigravityState: () => ipcRenderer.invoke('pi:antigravity-get-state'),
+
+  updateAntigravityConfig: (patch: {
+    transport?: 'acp' | 'cli';
+    permissionMode?: 'follow' | 'skip' | 'auto' | 'accept-edits' | 'plan';
+    proxyUrl?: string;
+  }) => ipcRenderer.invoke('pi:antigravity-update-config', patch),
+
+  addAntigravityAccount: (opts: { alias: string; proxyUrl?: string }) =>
+    ipcRenderer.invoke('pi:antigravity-add-account', opts),
+
+  updateAntigravityAccount: (opts: {
+    id: string;
+    alias?: string;
+    enabled?: boolean;
+    proxyUrl?: string;
+    clearProxy?: boolean;
+  }) => ipcRenderer.invoke('pi:antigravity-update-account', opts),
+
+  removeAntigravityAccount: (id: string) =>
+    ipcRenderer.invoke('pi:antigravity-remove-account', id),
+
+  setAntigravityPreferred: (family: 'gemini' | 'claude', accountId: string | null) =>
+    ipcRenderer.invoke('pi:antigravity-set-preferred', family, accountId),
+
+  clearAntigravityCooldown: (accountId?: string) =>
+    ipcRenderer.invoke('pi:antigravity-clear-cooldown', accountId),
+
+  refreshAntigravityQuota: (accountId?: string) =>
+    ipcRenderer.invoke('pi:antigravity-refresh-quota', accountId),
+
+  refreshAntigravityModels: () => ipcRenderer.invoke('pi:antigravity-refresh-models'),
+
+  startAntigravityLogin: (accountId: string) =>
+    ipcRenderer.invoke('pi:antigravity-start-login', accountId),
+
+  submitAntigravityLoginCode: (accountId: string, rawCode: string) =>
+    ipcRenderer.invoke('pi:antigravity-submit-login-code', accountId, rawCode),
+
+  cancelAntigravityLogin: (accountId: string) =>
+    ipcRenderer.invoke('pi:antigravity-cancel-login', accountId),
+
+  onAntigravityLoginEvent: (
+    listener: (ev: {
+      accountId: string;
+      status: 'starting' | 'awaiting_code' | 'completing' | 'success' | 'error' | 'cancelled';
+      authUrl?: string | null;
+      message?: string;
+      email?: string | null;
+    }) => void
+  ) => {
+    const handler = (
+      _e: Electron.IpcRendererEvent,
+      ev: {
+        accountId: string;
+        status: 'starting' | 'awaiting_code' | 'completing' | 'success' | 'error' | 'cancelled';
+        authUrl?: string | null;
+        message?: string;
+        email?: string | null;
+      }
+    ) => {
+      listener(ev);
+    };
+    ipcRenderer.on('pi:antigravity-login-event', handler);
+    return () => {
+      ipcRenderer.removeListener('pi:antigravity-login-event', handler);
+    };
+  },
 });

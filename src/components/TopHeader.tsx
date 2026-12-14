@@ -20,6 +20,7 @@ import {
   PanelLeftOpen,
   Sparkles,
 } from 'lucide-react';
+import { ProviderIcon } from './ProviderIcons';
 
 export type MainViewTab = 'chat' | 'trace' | 'skills';
 
@@ -67,7 +68,17 @@ export interface TopHeaderProps {
   /** 导出当前会话为原生 HTML 档案 */
   onExportHtml: () => void;
   /** 打开设置中心指定标签页 */
-  onOpenSettings: (tab: 'providers' | 'extensions' | 'updater' | 'about') => void;
+  onOpenSettings: (tab: 'providers' | 'antigravity' | 'extensions' | 'updater' | 'about') => void;
+  /** Antigravity 插件实时摘要（仅 installed === true 时显示 AGY 入口胶囊） */
+  antigravitySummary?: {
+    installed: boolean;
+    healthyCount: number;
+    totalCount: number;
+    lowestQuotaPercent?: number | null;
+    activeModelIsAgy?: boolean;
+  } | null;
+  /** 点击 AGY 入口胶囊一键直达 Antigravity 可视化管理面板 */
+  onOpenAntigravity?: () => void;
 }
 
 export const TopHeader: React.FC<TopHeaderProps> = ({
@@ -93,7 +104,27 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   onToggleCapabilities,
   onExportHtml,
   onOpenSettings,
+  antigravitySummary,
+  onOpenAntigravity,
 }) => {
+  const agyInstalled = Boolean(antigravitySummary?.installed);
+  const agyLowest = antigravitySummary?.lowestQuotaPercent;
+  const agyBadgeText =
+    typeof agyLowest === 'number' && Number.isFinite(agyLowest)
+      ? `${Math.round(agyLowest)}%`
+      : agyInstalled && antigravitySummary && antigravitySummary.totalCount > 1
+        ? `${antigravitySummary.healthyCount}号`
+        : agyInstalled && antigravitySummary && antigravitySummary.healthyCount > 0
+          ? `${antigravitySummary.healthyCount}号`
+          : null;
+  const agyTooltip = agyInstalled && antigravitySummary
+    ? `Antigravity 号池：可用 ${antigravitySummary.healthyCount}/${antigravitySummary.totalCount}${
+        typeof agyLowest === 'number' && Number.isFinite(agyLowest)
+          ? ` · 最低配额 ${Math.round(agyLowest)}%`
+          : ''
+      }${antigravitySummary.activeModelIsAgy ? ' · 当前模型来自 Antigravity' : ''} · 点击打开可视化管理面板`
+    : '打开 Antigravity 可视化管理面板';
+
   return (
     <header className="app-drag h-10 shrink-0 pl-3 pr-[144px] bg-white flex items-center justify-between gap-3 select-none z-20">
       {/* 左侧：侧栏开关 + 独立「对话 | 轨迹」主视图切换栏 + 会话标题 */}
@@ -187,6 +218,25 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
           >
             <span className="w-1.5 h-1.5 rounded-full bg-blue-500 shrink-0" />
             <span>有更新</span>
+          </button>
+        )}
+
+        {agyInstalled && (
+          <button
+            type="button"
+            onClick={() => onOpenAntigravity?.()}
+            className={`app-no-drag inline-flex items-center gap-1 h-6 px-2 mr-1 rounded-full border text-[11px] font-medium transition-colors cursor-pointer ${
+              antigravitySummary?.activeModelIsAgy
+                ? 'bg-indigo-50 border-indigo-200 text-indigo-700 hover:bg-indigo-100/80'
+                : 'bg-[#F8F9FA] border-[#ECECEE] text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900'
+            }`}
+            title={agyTooltip}
+          >
+            <ProviderIcon providerId="antigravity" className="w-3.5 h-3.5 rounded-[4px]" />
+            <span>AGY</span>
+            {agyBadgeText && (
+              <span className="text-[10px] font-mono tabular-nums opacity-75">{agyBadgeText}</span>
+            )}
           </button>
         )}
 

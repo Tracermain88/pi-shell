@@ -118,6 +118,26 @@ import {
   saveSkillDetail,
   type SessionLoadout,
 } from './skillsLibrary';
+import {
+  addAntigravityAccount,
+  cancelAntigravityLogin,
+  clearAntigravityCooldown,
+  detectAntigravityPlugin,
+  disposeAntigravityBridge,
+  getAntigravityState,
+  refreshAntigravityModels,
+  refreshAntigravityQuota,
+  removeAntigravityAccount,
+  setAntigravityPreferred,
+  startAntigravityLogin,
+  submitAntigravityLoginCode,
+  updateAntigravityAccount,
+  updateAntigravityConfig,
+  type AntigravityAccountPatch,
+  type AntigravityConfigPatch,
+  type AntigravityLoginEvent,
+  type AgyModelFamily,
+} from './antigravityBridge';
 
 // 设置 Windows 原生 AppUserModelID，确保任务栏与桌面快捷方式正确绑定专属 π 图标
 app.setAppUserModelId('com.pishell.native');
@@ -1096,6 +1116,74 @@ function registerIpcHandlers(): void {
     const targetCwd = cwd || bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir();
     return deleteSkillFolder(dirPath, targetCwd, getCustomSkillSources());
   });
+
+  // --- 20. Antigravity 可插拔可视化管理桥接（未安装插件时零残留、零报错） ---
+  ipcMain.handle('pi:antigravity-detect', () => {
+    return detectAntigravityPlugin();
+  });
+
+  ipcMain.handle('pi:antigravity-get-state', async () => {
+    return getAntigravityState();
+  });
+
+  ipcMain.handle('pi:antigravity-update-config', async (_e, patch: AntigravityConfigPatch) => {
+    return updateAntigravityConfig(patch || {});
+  });
+
+  ipcMain.handle(
+    'pi:antigravity-add-account',
+    async (_e, opts: { alias: string; proxyUrl?: string }) => {
+      return addAntigravityAccount(opts);
+    }
+  );
+
+  ipcMain.handle(
+    'pi:antigravity-update-account',
+    async (_e, opts: AntigravityAccountPatch) => {
+      return updateAntigravityAccount(opts);
+    }
+  );
+
+  ipcMain.handle('pi:antigravity-remove-account', async (_e, id: string) => {
+    return removeAntigravityAccount(id);
+  });
+
+  ipcMain.handle(
+    'pi:antigravity-set-preferred',
+    async (_e, family: AgyModelFamily, accountId: string | null) => {
+      return setAntigravityPreferred(family, accountId);
+    }
+  );
+
+  ipcMain.handle('pi:antigravity-clear-cooldown', async (_e, accountId?: string) => {
+    return clearAntigravityCooldown(accountId);
+  });
+
+  ipcMain.handle('pi:antigravity-refresh-quota', async (_e, accountId?: string) => {
+    return refreshAntigravityQuota(accountId);
+  });
+
+  ipcMain.handle('pi:antigravity-refresh-models', async () => {
+    return refreshAntigravityModels();
+  });
+
+  ipcMain.handle('pi:antigravity-start-login', async (_e, accountId: string) => {
+    return startAntigravityLogin(accountId, (ev: AntigravityLoginEvent) => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      mainWindow.webContents.send('pi:antigravity-login-event', ev);
+    });
+  });
+
+  ipcMain.handle(
+    'pi:antigravity-submit-login-code',
+    async (_e, accountId: string, rawCode: string) => {
+      return submitAntigravityLoginCode(accountId, rawCode);
+    }
+  );
+
+  ipcMain.handle('pi:antigravity-cancel-login', async (_e, accountId: string) => {
+    return cancelAntigravityLogin(accountId);
+  });
 }
 
 // ============================================================================
@@ -1161,6 +1249,7 @@ app.on('before-quit', async (event) => {
   if (isQuitting) return;
   event.preventDefault();
   isQuitting = true;
+  disposeAntigravityBridge();
   await bridge.stop();
   await builtinBrowserBridge.stop();
   app.quit();
