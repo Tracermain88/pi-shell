@@ -2688,14 +2688,173 @@ export interface NativeFilePreviewResult {
   ext: string;
   sizeBytes: number;
   modifiedAt?: number;
-  kind: 'text' | 'markdown' | 'html' | 'image' | 'pdf' | 'binary';
+  kind: 'text' | 'markdown' | 'html' | 'image' | 'pdf' | 'office' | 'binary';
   content?: string;
+  /** Office 文档（.docx / .xlsx / .pptx）通过本地 OfficeCLI 渲染出的独立安全 HTML 预览 */
+  htmlContent?: string;
+  officeFormat?: 'docx' | 'xlsx' | 'pptx';
+  officeEngine?: string;
   truncated?: boolean;
   lineCount?: number;
   dataUrl?: string;
   fileUrl?: string;
   startLine?: number;
   endLine?: number;
+}
+
+const OFFICE_PREVIEW_EXT_MAP: Record<string, 'docx' | 'xlsx' | 'pptx'> = {
+  '.docx': 'docx',
+  '.xlsx': 'xlsx',
+  '.pptx': 'pptx',
+};
+
+const OFFICE_PREVIEW_MAX_BYTES = 40 * 1024 * 1024;
+const OFFICE_PREVIEW_CACHE_MAX = 8;
+const officePreviewHtmlCache = new Map<string, string>();
+
+/** 清空内存中的 Office HTML 预览缓存（主要供测试与手动刷新） */
+export function clearOfficePreviewCache(): void {
+  officePreviewHtmlCache.clear();
+}
+
+/** 展开 Windows 环境变量占位符（如 %USERPROFILE%）用于解析 .cmd 包装脚本中的真实 .exe 路径 */
+function expandWinEnvVars(raw: string): string {
+  return raw.replace(/%([^%]+)%/g, (_m, name: string) => process.env[name] || '');
+}
+
+/**
+ * 零 `shell: true` 探测本机可用的 `officecli` 原生可执行文件：
+ * 1. 环境变量 `OFFICECLI_PATH`
+ * 2. D 盘独立工具目录 `D:\aiwork\dev-env\bin\officecli.exe`
+ * 3. 用户目录常见安装路径（`.dsh\officecli\officecli.exe`、`.officecli\officecli.exe`、`scoop\shims\officecli.exe`）
+ * 4. 系统 `PATH` 中的 `officecli.exe`（若仅找到 `officecli.cmd`，则静态解析其中指向的真实 `.exe` 路径，绝不拉起 cmd/shell）
+ */
+export function resolveOfficeCliExecutable(): string | null {
+  const candidates: string[] = [];
+  const envOverride = (process.env.OFFICECLI_PATH || '').trim();
+  if (envOverride) candidates.push(envOverride);
+
+  const home = os.homedir();
+  if (process.platform === 'win32') {
+    candidates.push(
+      'D:\\aiwork\\dev-env\\bin\\officecli.exe',
+      path.join(home, '.dsh', 'officecli', 'officecli.exe'),
+      path.join(home, '.officecli', 'officecli.exe'),
+      path.join(home, '.local', 'bin', 'officecli.exe'),
+      path.join(home, 'scoop', 'shims', 'officecli.exe')
+    );
+  } else {
+    candidates.push(
+      path.join(home, '.local', 'bin', 'officecli'),
+      '/usr/local/bin/officecli',
+      '/opt/homebrew/bin/officecli'
+    );
+  }
+
+  for (const c of candidates) {
+    try {
+      if (c && fs.existsSync(c) && fs.statSync(c).isFile()) {
+        return path.resolve(c);
+      }
+    } catch {
+      // 忽略单路径权限异常
+    }
+  }
+
+  const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  const exeName = process.platform === 'win32' ? 'officecli.exe' : 'officecli';
+  for (const dir of pathDirs) {
+    const directExe = path.join(dir, exeName);
+    try {
+      if (fs.existsSync(directExe) && fs.statSync(directExe).isFile()) {
+        return path.resolve(directExe);
+      }
+    } catch {
+      // 忽略
+    }
+    if (process.platform === 'win32') {
+      const cmdWrapper = path.join(dir, 'officecli.cmd');
+      try {
+        if (fs.existsSync(cmdWrapper) && fs.statSync(cmdWrapper).isFile()) {
+          const text = fs.readFileSync(cmdWrapper, 'utf-8');
+          const m = /"([^"\r\n]+officecli\.exe)"/i.exec(text) || /(\S+officecli\.exe)/i.exec(text);
+          if (m?.[1]) {
+            const expanded = expandWinEnvVars(m[1]).trim();
+            if (expanded && fs.existsSync(expanded) && fs.statSync(expanded).isFile()) {
+              return path.resolve(expanded);
+            }
+          }
+        }
+      } catch {
+        // 忽略
+      }
+    }
+  }
+
+  return null;
+}
+
+/** 调用本地 OfficeCLI 将 `.docx` / `.xlsx` / `.pptx` 无损渲染为独立 HTML（纯只读、零临时文件、零 `shell: true`） */
+async function renderOfficeDocumentToHtml(
+  absPath: string,
+  mtimeMs: number,
+  sizeBytes: number
+): Promise<{ ok: boolean; html?: string; engine?: string; error?: string }> {
+  const exePath = resolveOfficeCliExecutable();
+  if (!exePath) {
+    return {
+      ok: false,
+      error: '未检测到本地 officecli 预览引擎，可安装 officecli 或直接点击「用默认应用打开」查看',
+    };
+  }
+
+  const cacheKey = `${path.resolve(absPath).toLowerCase()}|${mtimeMs}|${sizeBytes}`;
+  const cached = officePreviewHtmlCache.get(cacheKey);
+  if (cached) {
+    // 维护 LRU 顺序
+    officePreviewHtmlCache.delete(cacheKey);
+    officePreviewHtmlCache.set(cacheKey, cached);
+    return { ok: true, html: cached, engine: 'OfficeCLI' };
+  }
+
+  return new Promise((resolve) => {
+    execFile(
+      exePath,
+      ['view', absPath, 'html'],
+      {
+        encoding: 'utf8',
+        maxBuffer: 32 * 1024 * 1024,
+        timeout: 25000,
+        windowsHide: true,
+      },
+      (err, stdout, stderr) => {
+        const rawOut = typeof stdout === 'string' ? stdout : '';
+        const htmlStart = rawOut.search(/<!doctype\s+html|<html[\s>]/i);
+        const cleanHtml = htmlStart >= 0 ? rawOut.slice(htmlStart).trim() : '';
+
+        if (cleanHtml && /<\/html\s*>/i.test(cleanHtml)) {
+          officePreviewHtmlCache.set(cacheKey, cleanHtml);
+          while (officePreviewHtmlCache.size > OFFICE_PREVIEW_CACHE_MAX) {
+            const oldestKey = officePreviewHtmlCache.keys().next().value;
+            if (oldestKey) officePreviewHtmlCache.delete(oldestKey);
+            else break;
+          }
+          resolve({ ok: true, html: cleanHtml, engine: 'OfficeCLI' });
+          return;
+        }
+
+        const errMsg =
+          (typeof stderr === 'string' && stderr.trim()) ||
+          (err instanceof Error ? err.message : '') ||
+          'OfficeCLI 未能生成有效的 HTML 预览内容';
+        resolve({
+          ok: false,
+          engine: 'OfficeCLI',
+          error: errMsg.slice(0, 260),
+        });
+      }
+    );
+  });
 }
 
 /** 安全解析 file:/// URI 或普通路径（同时支持提取 #L10-L25 行号锚点） */
@@ -2829,6 +2988,42 @@ export async function readFileForPreview(
         sizeBytes: stat.size,
         modifiedAt: stat.mtimeMs,
         kind: 'pdf',
+        fileUrl,
+      };
+    }
+
+    // 2.5 Office 文档（.docx / .xlsx / .pptx，通过本地 OfficeCLI 实时渲染为独立 HTML 沙箱预览）
+    const officeFormat = OFFICE_PREVIEW_EXT_MAP[ext];
+    if (officeFormat) {
+      if (stat.size > OFFICE_PREVIEW_MAX_BYTES) {
+        return {
+          ok: true,
+          filePath: absPath,
+          relativePath,
+          name,
+          ext,
+          sizeBytes: stat.size,
+          modifiedAt: stat.mtimeMs,
+          kind: 'office',
+          officeFormat,
+          fileUrl,
+          error: 'Office 文档体积超过 40MB，建议点击「用默认应用打开」使用 WPS / Office 查看',
+        };
+      }
+      const rendered = await renderOfficeDocumentToHtml(absPath, stat.mtimeMs, stat.size);
+      return {
+        ok: true,
+        filePath: absPath,
+        relativePath,
+        name,
+        ext,
+        sizeBytes: stat.size,
+        modifiedAt: stat.mtimeMs,
+        kind: 'office',
+        officeFormat,
+        officeEngine: rendered.engine,
+        htmlContent: rendered.ok ? rendered.html : undefined,
+        error: rendered.ok ? undefined : rendered.error,
         fileUrl,
       };
     }

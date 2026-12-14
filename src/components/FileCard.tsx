@@ -18,6 +18,7 @@ import {
   FileSpreadsheet,
   FileText,
   Globe,
+  Presentation,
 } from 'lucide-react';
 
 export interface FileCardProps {
@@ -90,10 +91,22 @@ export function getFileVisualMeta(ext: string): {
       bgClass: 'bg-orange-50 border-orange-200/70',
     };
   }
-  if (['.csv', '.tsv', '.xlsx'].includes(ext)) {
+  if (['.docx', '.doc', '.wps'].includes(ext)) {
     return {
-      icon: <FileSpreadsheet className="w-3.5 h-3.5 text-teal-600" />,
-      bgClass: 'bg-teal-50 border-teal-200/70',
+      icon: <FileText className="w-3.5 h-3.5 text-blue-600" />,
+      bgClass: 'bg-blue-50 border-blue-200/70',
+    };
+  }
+  if (['.csv', '.tsv', '.xlsx', '.xls', '.et'].includes(ext)) {
+    return {
+      icon: <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />,
+      bgClass: 'bg-emerald-50 border-emerald-200/70',
+    };
+  }
+  if (['.pptx', '.ppt', '.dps'].includes(ext)) {
+    return {
+      icon: <Presentation className="w-3.5 h-3.5 text-orange-600" />,
+      bgClass: 'bg-orange-50 border-orange-200/70',
     };
   }
   if (['.md', '.markdown', '.mdx', '.txt', '.log', '.pdf'].includes(ext)) {

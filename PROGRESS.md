@@ -3,8 +3,8 @@
 > 新开对话时只需发：`先读 @README.md 和 @PROGRESS.md，接着往下开发` 即可无感续接。
 
 ## 📍 当前所处阶段
-- **当前版本**：`v1.1.0`（本地开发主线已含第十一阶段：顶栏独立「对话 | 轨迹」切换栏与极简扁平双栏轨迹重构，待统一发版推送）
-- **阶段状态**：✅ **第十一阶段（顶栏独立「对话 | 轨迹」切换栏 + 极简扁平双栏轨迹工作台）** 已完成重构并通过 `1280×820` 6/6 Playwright 实景与视觉验收！
+- **当前版本**：`v1.4.0`（本地开发主线已含第二十一阶段：右侧文件预览抽屉原生支持 `.docx`/`.xlsx`/`.pptx` 沙箱预览，待后续统一发版推送）
+- **阶段状态**：✅ **第二十一阶段（右侧文件预览抽屉基于本地 OfficeCLI 沙箱直览 `.docx` / `.xlsx` / `.pptx`）** 已完成开发并通过真实中文 Office 文档端到端与视觉截图验收！
 
 ---
 
@@ -274,7 +274,17 @@
   - **`protected-paths.ts`**：默认拦截 `.env`、`.env.*`、`.git/`、`node_modules/`、`auth.json`、`mcp-auth.json` 的写入/编辑（含 Windows `\\?\` 设备前缀与 NTFS ADS `::$DATA` 流绕过封堵），支持 `/protect` 与设置面板动态增删规则。
 - [x] **Carbon 4 路蜂群（`gemini-4-carbon-high`）独立双轮对抗式审查与全量验证**：
   - 第 1 轮对抗审查发现并 100% 根除 1 个 P0（`/handoff` 45s 超时与换会话串台）、4 个 P1（`/bookmark` 实时刷新、`trigger-compact` 动态调低阈值与 90s 冷却重试、中文 IME 回车误触、`contextWindow` 下界防每轮误压）、5 个 P2（混写 `defaultTools` 切换、Codemode 空闲热重载、`editor` 宽弹窗、保存失败回滚与 Ollama `num_ctx` 优先级、Windows NTFS ADS 绕过）；
-  - 第 2 轮独立复审 `RE_AUDIT_PASS=true`（0 P0 / 0 P1 / 0 P2）；5 套全量端到端与回归验证全绿（`QA_UPSTREAM_AND_NATIVE_PLUGINS_PASS=true` + 4 套既有回归全绿，真实 `pi --mode rpc` 10 扩展 0 报错加载）。
+  - 第 2 轮独立复审 `RE_AUDIT_PASS=true`（0 P0 / 0 P1 / 0 P2）；5 套全量端到端与回归验证全绿（`QA_UPSTREAM_AND_NATIVE_PLUGINS_PASS=true` + 4 套既有回归全绿，真实 `pi --mode rpc` 10 扩展 0 报错加载），升级至 **`v1.4.0`** 并发布至 GitHub。
+
+### 第二十一阶段：右侧文件预览抽屉原生支持 `.docx` / `.xlsx` / `.pptx`（本地 OfficeCLI 沙箱渲染）
+- [x] **主进程零临时文件 Office 渲染引擎（`electron/updaterAndAuth.ts` / `src/types/pi.ts`）**：
+  - 扩展 `NativeFilePreviewResult` / `FilePreviewResult`，新增 `kind: 'office'`、`htmlContent`、`officeFormat`（`'docx' | 'xlsx' | 'pptx'`）与 `officeEngine`；
+  - 新增 `resolveOfficeCliExecutable()`（全链路零 `shell: true`，依次安全探测 `OFFICECLI_PATH`、`D:\aiwork\dev-env\bin\officecli.exe`、`~/.dsh/officecli/officecli.exe`、`~/.officecli/officecli.exe`、`scoop/shims/officecli.exe`、`PATH` 中 `.exe` 与静态解析 `.cmd` 包装器）；
+  - 新增 `renderOfficeDocumentToHtml()`：直调 `execFile(exePath, ['view', absPath, 'html'])` 将 Office 文档实时转为自包含、带 CSP 的 HTML5 字符串（零磁盘临时文件、40MB 上限、25s 超时防卡死、`windowsHide: true`），内置按 `absPath|mtimeMs|sizeBytes` 索引的 LRU 8 份内存缓存（冷渲染 `~695ms`、缓存命中 `1ms`），未安装 `officecli` 或异常时优雅降级为「默认应用打开」。
+- [x] **右侧抽屉沙箱直览与全屏灯箱（`src/components/FilePreviewDrawer.tsx` / `FileCard.tsx` / `MarkdownRenderer.tsx`）**：
+  - 在 `FilePreviewDrawer` 中通过隔离 `<iframe sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={data.htmlContent} />`（严禁 `allow-same-origin` / `allow-top-navigation` / `allow-popups`）完整呈现 Word 版面、Excel 多 Sheet 切换与 PPT 幻灯片翻页，避免双重滚动条，并在抽屉顶栏提供 `全屏` 按钮进入 `92vw × 88vh` 沉浸灯箱（支持捕获阶段 `Esc` 优先关闭）；
+  - `FileCard.tsx` 为 Word（蓝）、Excel（绿）、PPT（橙）补充专属文件图标色标，`MarkdownRenderer.tsx` 放行 `docx|xlsx|pptx` 带路径分隔符行内路径点击即预览；
+  - 通过真实中文 `.docx` / `.xlsx` / `.pptx` 全流程自动化与截图验收（`QA_OFFICE_PREVIEW_PASS=true`、`Overflow: 0`、`ConsoleErrors: 0`、`PageErrors: 0`）及核心回归全绿（`QA_UPSTREAM_AND_NATIVE_PLUGINS_PASS=true`、`AUDIT_FIXES_ALL_PASS=true`）。
 
 ---
 

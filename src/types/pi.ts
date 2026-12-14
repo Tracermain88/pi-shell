@@ -1223,9 +1223,13 @@ export interface FilePreviewResult {
   /** 最近修改时间戳（毫秒） */
   modifiedAt?: number;
   /** 预览渲染类型 */
-  kind: 'text' | 'markdown' | 'html' | 'image' | 'pdf' | 'binary';
+  kind: 'text' | 'markdown' | 'html' | 'image' | 'pdf' | 'office' | 'binary';
   /** 文本或源码内容（超过 512KB 时截断） */
   content?: string;
+  /** Office 文档（.docx / .xlsx / .pptx）通过本地 OfficeCLI 渲染出的独立安全 HTML 预览 */
+  htmlContent?: string;
+  officeFormat?: 'docx' | 'xlsx' | 'pptx';
+  officeEngine?: string;
   /** 是否因文件较大而截断预览 */
   truncated?: boolean;
   /** 总行数 */

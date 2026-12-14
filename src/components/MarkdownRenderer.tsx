@@ -174,7 +174,7 @@ function highlightCodeLines(code: string, langRaw: string): React.ReactNode {
 // 2. 行内 Markdown 解析（保留 file:// 预览与内置浏览器跳转）
 // ============================================================
 const FILE_EXT_WHITELIST =
-  /\.(tsx|ts|jsx|js|mjs|cjs|json|jsonl|md|markdown|mdx|txt|html|htm|css|scss|py|go|rs|java|cpp|cs|sql|sh|ps1|bat|yml|yaml|toml|xml|svg|png|jpg|jpeg|webp|gif|pdf|csv)$/i;
+  /\.(tsx|ts|jsx|js|mjs|cjs|json|jsonl|md|markdown|mdx|txt|html|htm|css|scss|py|go|rs|java|cpp|cs|sql|sh|ps1|bat|yml|yaml|toml|xml|svg|png|jpg|jpeg|webp|gif|pdf|csv|docx|xlsx|pptx)$/i;
 
 /** 常见技术名词（防止把 `Node.js` / `Next.js` / `Vue.js` 等误判成可点击预览的本地文件） */
 const COMMON_FRAMEWORK_NAMES = new Set([

@@ -154,6 +154,7 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
   const [loading, setLoading] = useState<boolean>(false);
   const [viewMode, setViewMode] = useState<'rendered' | 'source'>('rendered');
   const [imageActualSize, setImageActualSize] = useState<boolean>(false);
+  const [officeLightboxOpen, setOfficeLightboxOpen] = useState<boolean>(false);
   const [copied, setCopied] = useState<boolean>(false);
   const codeContainerRef = useRef<HTMLDivElement | null>(null);
   const previewReqSeqRef = useRef(0);
@@ -213,9 +214,25 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
   );
 
   useEffect(() => {
+    setOfficeLightboxOpen(false);
     if (!isOpen || !fileRequest?.filePath) return;
     void loadPreview(fileRequest.filePath);
   }, [isOpen, fileRequest, loadPreview]);
+
+  // Office 全屏灯箱捕获阶段拦截 Esc，防止泄露到外层全景或聊天快捷键
+  useEffect(() => {
+    if (!officeLightboxOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        setOfficeLightboxOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [officeLightboxOpen]);
 
   // 若带有 #L 起始行锚点，加载完成后自动滚动到目标行
   useEffect(() => {
@@ -246,6 +263,16 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
     : extractFileDisplay(fileRequest?.filePath || '');
   const visual = getFileVisualMeta(displayInfo.ext);
   const codeLines = data?.content !== undefined ? data.content.split(/\r?\n/) : [];
+  const isOfficePreviewReady = Boolean(data?.ok && data.kind === 'office' && data.htmlContent);
+  const isOfficeExtRequested = ['.docx', '.xlsx', '.pptx'].includes(displayInfo.ext);
+  const officeTypeBadge =
+    data?.officeFormat === 'docx'
+      ? 'Word 预览'
+      : data?.officeFormat === 'xlsx'
+        ? 'Excel 预览'
+        : data?.officeFormat === 'pptx'
+          ? 'PPT 预览'
+          : 'Office 预览';
 
   const clampedWidth =
     typeof window !== 'undefined' && window.innerWidth > 900
@@ -398,6 +425,24 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
               </button>
             )}
 
+            {data.kind === 'office' && data.htmlContent && (
+              <>
+                <span className="px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-600 text-[10.5px] font-medium">
+                  {officeTypeBadge}
+                </span>
+                <button
+                  type="button"
+                  data-office-fullscreen="true"
+                  onClick={() => setOfficeLightboxOpen(true)}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-zinc-100 hover:bg-zinc-200/70 text-zinc-700 text-[10.5px] cursor-pointer"
+                  title="全屏放大预览 Office 文档"
+                >
+                  <Maximize2 className="w-3 h-3" />
+                  <span>全屏</span>
+                </button>
+              </>
+            )}
+
             {data.kind === 'image' && (
               <button
                 type="button"
@@ -422,11 +467,14 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
       )}
 
       {/* 3. 主内容区 */}
-      <div ref={codeContainerRef} className="flex-1 min-h-0 overflow-auto bg-white">
+      <div
+        ref={codeContainerRef}
+        className={`flex-1 min-h-0 bg-white ${isOfficePreviewReady ? 'overflow-hidden' : 'overflow-auto'}`}
+      >
         {loading ? (
           <div className="h-full flex items-center justify-center gap-2 text-xs text-zinc-400">
             <Loader2 className="w-4 h-4 animate-spin" />
-            <span>正在读取文件…</span>
+            <span>{isOfficeExtRequested ? '正在渲染 Office 文档预览…' : '正在读取文件…'}</span>
           </div>
         ) : !data ? (
           <div className="h-full flex items-center justify-center text-xs text-zinc-400">
@@ -440,6 +488,16 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
               {data.error || '文件不存在或暂无读取权限'}
             </div>
           </div>
+        ) : data.kind === 'office' && data.htmlContent ? (
+          <iframe
+            data-office-preview-iframe="true"
+            data-office-format={data.officeFormat || ''}
+            title={`${data.name} - ${officeTypeBadge}`}
+            sandbox="allow-scripts"
+            referrerPolicy="no-referrer"
+            srcDoc={data.htmlContent}
+            className="w-full h-full border-0 block bg-white"
+          />
         ) : data.kind === 'image' && data.dataUrl ? (
           <div className="min-h-full p-5 bg-[#FAFAFA] flex items-center justify-center">
             <img
@@ -520,6 +578,62 @@ export const FilePreviewDrawer: React.FC<FilePreviewDrawerProps> = ({
           </div>
         )}
       </div>
+      {/* 4. Office 全屏沙箱预览灯箱 */}
+      {officeLightboxOpen && data?.ok && data.kind === 'office' && data.htmlContent && (
+        <div
+          data-trace-lightbox="true"
+          className="fixed inset-0 z-[95] bg-black/35 backdrop-blur-[2px] flex items-center justify-center p-5"
+          onClick={() => setOfficeLightboxOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-[92vw] h-[88vh] rounded-2xl bg-white border border-zinc-200 shadow-2xl flex flex-col overflow-hidden"
+          >
+            <div className="h-11 px-4 border-b border-[#ECECEE] flex items-center justify-between gap-2 select-none shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <div
+                  className={`w-6 h-6 rounded-md border flex items-center justify-center shrink-0 ${visual.bgClass}`}
+                >
+                  {visual.icon}
+                </div>
+                <span className="text-[13px] font-medium text-zinc-900 truncate">{data.name}</span>
+                <span className="px-1.5 py-0.5 rounded bg-zinc-100 text-[10.5px] text-zinc-600 shrink-0">
+                  {officeTypeBadge}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {window.piShell?.openFileExternal && (
+                  <button
+                    type="button"
+                    onClick={() => void window.piShell?.openFileExternal(data.filePath)}
+                    className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-zinc-100 hover:bg-zinc-200 text-[11.5px] text-zinc-800 cursor-pointer"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>用默认应用打开</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setOfficeLightboxOpen(false)}
+                  className="p-1.5 rounded-md text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 cursor-pointer"
+                  title="关闭 (Esc)"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 min-h-0 bg-white overflow-hidden">
+              <iframe
+                title={`${data.name} - 全屏预览`}
+                sandbox="allow-scripts"
+                referrerPolicy="no-referrer"
+                srcDoc={data.htmlContent}
+                className="w-full h-full border-0 block bg-white"
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </aside>
   );
 };
