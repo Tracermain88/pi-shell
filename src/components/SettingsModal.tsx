@@ -54,8 +54,10 @@ import {
 import type {
   AutocompactConfig,
   BridgeRuntimeInfo,
+  BuiltinToolGroupId,
   CodemodeStatus,
   ContextWindowSource,
+  DefaultSafetyMode,
   FetchProviderModelsResult,
   LiveDiscoveredModel,
   NativePromptTemplate,
@@ -70,9 +72,11 @@ import type {
   ProviderCatalogItem,
   ProviderCatalogPreview,
   ProviderModelSummary,
+  SessionPreferences,
   ShellEnvironmentStatus,
   ShellUpdateRunResult,
   ShellUpdateStatus,
+  ThinkingDisplayMode,
   WebSearchConfigStatus,
 } from '../types/pi';
 import { ProviderIcon } from './ProviderIcons';
@@ -99,6 +103,8 @@ export interface SettingsModalProps {
   onRemoveWorkspace: (dirPath: string) => void;
   /** 当模型凭证、MCP、AGENTS.md 或 Pi 内核变更后通知主界面热刷新 */
   onProvidersChanged: () => void;
+  /** 当「会话偏好」变更后通知主界面即时同步 */
+  onPreferencesChanged?: (prefs: SessionPreferences) => void;
 }
 
 type SettingsTab = 'providers' | 'extensions' | 'updater' | 'about';
@@ -234,6 +240,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onAddWorkspace,
   onRemoveWorkspace,
   onProvidersChanged,
+  onPreferencesChanged,
 }) => {
   // 当前左侧选中的导航页签
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
@@ -300,6 +307,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     text: string;
   } | null>(null);
   const [desktopNotifyEnabled, setDesktopNotifyEnabled] = useState<boolean>(true);
+  const [sessionPrefs, setSessionPrefs] = useState<SessionPreferences>({
+    defaultProvider: '',
+    defaultModel: '',
+    defaultThinkingLevel: 'medium',
+    defaultSafetyMode: 'auto',
+    thinkingDisplayMode: 'collapsed',
+    rightCapabilitiesDefaultOpen: true,
+    defaultToolGroups: [],
+  });
+  const [prefsFeedback, setPrefsFeedback] = useState<string | null>(null);
   const [isWorkspaceActionOpen, setIsWorkspaceActionOpen] = useState(false);
   const workspaceActionRef = useRef<HTMLDivElement | null>(null);
 
@@ -1147,7 +1164,44 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         // 忽略
       }
     }
+    if (bridge?.getSessionPreferences) {
+      try {
+        const prefs = await bridge.getSessionPreferences();
+        setSessionPrefs(prefs);
+      } catch {
+        // 忽略
+      }
+    }
   }, []);
+
+  /** 更新「会话偏好」并同步到 Pi 原生 settings.json 与主界面 */
+  const handleUpdateSessionPrefs = async (patch: Partial<SessionPreferences>) => {
+    const optimistic: SessionPreferences = { ...sessionPrefs, ...patch };
+    setSessionPrefs(optimistic);
+    setPrefsFeedback(null);
+    const bridge = getShellBridge();
+    if (!bridge?.saveSessionPreferences) {
+      onPreferencesChanged?.(optimistic);
+      return;
+    }
+    try {
+      const res = await bridge.saveSessionPreferences(patch);
+      if (res.success) {
+        setSessionPrefs(res.preferences);
+        onPreferencesChanged?.(res.preferences);
+        setPrefsFeedback(
+          res.nativeSettingsChanged
+            ? '已保存至原生 settings.json，新会话自动生效'
+            : '已保存会话偏好'
+        );
+      } else {
+        setSessionPrefs(res.preferences);
+        setPrefsFeedback(res.error || '保存偏好失败');
+      }
+    } catch (err) {
+      setPrefsFeedback(err instanceof Error ? err.message : '保存偏好失败');
+    }
+  };
 
   const handleToggleDesktopNotify = async () => {
     const next = !desktopNotifyEnabled;
@@ -3580,9 +3634,228 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           )}
 
-          {/* ==================== 页签 3：常规（仅 3 项纯粹设置，零冗余解释） ==================== */}
+          {/* ==================== 页签 3：常规（会话偏好 + 桌面环境 + 工作区列表） ==================== */}
           {activeTab === 'about' && (
-            <div className="flex-1 overflow-y-auto px-6 py-5">
+            <div className="flex-1 overflow-y-auto px-6 py-5 space-y-4">
+              {/* 卡片 0：会话偏好（对标 DSH 通用设置 · 直写 Pi 原生 settings.json） */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between px-0.5">
+                  <span className="text-[12px] font-medium text-zinc-500">会话偏好</span>
+                  {prefsFeedback && (
+                    <span className="text-[11px] text-emerald-700 inline-flex items-center gap-1">
+                      <Check className="w-3 h-3" />
+                      {prefsFeedback}
+                    </span>
+                  )}
+                </div>
+
+                <div
+                  data-session-prefs-card="true"
+                  className="rounded-xl border border-[#ECECEE] divide-y divide-[#F1F2F4] bg-white"
+                >
+                  {/* 1. 新会话默认模型 */}
+                  <div className="px-4 py-3 flex items-center justify-between gap-4">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="text-[13px] font-medium text-[#18181B]">新会话默认模型</div>
+                      <div className="text-[12px] text-zinc-500">
+                        写入 Pi 原生 settings.json（defaultProvider / defaultModel）
+                      </div>
+                    </div>
+                    <select
+                      data-pref-default-model="true"
+                      value={
+                        sessionPrefs.defaultProvider && sessionPrefs.defaultModel
+                          ? `${sessionPrefs.defaultProvider}::${sessionPrefs.defaultModel}`
+                          : ''
+                      }
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        if (!raw) {
+                          void handleUpdateSessionPrefs({ defaultProvider: '', defaultModel: '' });
+                        } else {
+                          const [provider, ...rest] = raw.split('::');
+                          void handleUpdateSessionPrefs({
+                            defaultProvider: provider,
+                            defaultModel: rest.join('::'),
+                          });
+                        }
+                      }}
+                      className="h-8 max-w-[210px] px-2.5 rounded-lg bg-[#F8F9FA] border border-zinc-200 hover:border-zinc-300 text-[12px] text-zinc-800 focus:outline-none focus:border-zinc-900 cursor-pointer shrink-0"
+                    >
+                      <option value="">跟随上次使用</option>
+                      {availableModels.map((m) => (
+                        <option key={`${m.provider}::${m.id}`} value={`${m.provider}::${m.id}`}>
+                          {m.name || m.id} ({m.provider})
+                        </option>
+                      ))}
+                      {sessionPrefs.defaultProvider &&
+                        sessionPrefs.defaultModel &&
+                        !availableModels.some(
+                          (m) =>
+                            m.provider === sessionPrefs.defaultProvider &&
+                            m.id === sessionPrefs.defaultModel
+                        ) && (
+                          <option value={`${sessionPrefs.defaultProvider}::${sessionPrefs.defaultModel}`}>
+                            {sessionPrefs.defaultModel} ({sessionPrefs.defaultProvider})
+                          </option>
+                        )}
+                    </select>
+                  </div>
+
+                  {/* 2. 新会话默认思考推理强度 */}
+                  <div className="px-4 py-3 flex items-center justify-between gap-4">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="text-[13px] font-medium text-[#18181B]">新会话默认思考强度</div>
+                      <div className="text-[12px] text-zinc-500">
+                        写入原生 defaultThinkingLevel（超出模型档位时自动安全对齐）
+                      </div>
+                    </div>
+                    <select
+                      data-pref-default-thinking="true"
+                      value={sessionPrefs.defaultThinkingLevel}
+                      onChange={(e) =>
+                        void handleUpdateSessionPrefs({
+                          defaultThinkingLevel: e.target
+                            .value as SessionPreferences['defaultThinkingLevel'],
+                        })
+                      }
+                      className="h-8 px-2.5 rounded-lg bg-[#F8F9FA] border border-zinc-200 hover:border-zinc-300 text-[12px] text-zinc-800 focus:outline-none focus:border-zinc-900 cursor-pointer shrink-0"
+                    >
+                      <option value="off">关闭 (Off)</option>
+                      <option value="minimal">极低 (Minimal)</option>
+                      <option value="low">低 (Low)</option>
+                      <option value="medium">中 (Medium)</option>
+                      <option value="high">高 (High)</option>
+                      <option value="xhigh">超高 (XHigh)</option>
+                      <option value="max">满血 (Max)</option>
+                    </select>
+                  </div>
+
+                  {/* 3. 新会话默认安全权限 */}
+                  <div className="px-4 py-3 flex items-center justify-between gap-4">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="text-[13px] font-medium text-[#18181B]">会话默认权限</div>
+                      <div className="text-[12px] text-zinc-500">
+                        选择新会话启动时的默认执行权限与审批策略
+                      </div>
+                    </div>
+                    <select
+                      data-pref-default-safety="true"
+                      value={sessionPrefs.defaultSafetyMode}
+                      onChange={(e) =>
+                        void handleUpdateSessionPrefs({
+                          defaultSafetyMode: e.target.value as DefaultSafetyMode,
+                        })
+                      }
+                      className="h-8 px-2.5 rounded-lg bg-[#F8F9FA] border border-zinc-200 hover:border-zinc-300 text-[12px] text-zinc-800 focus:outline-none focus:border-zinc-900 cursor-pointer shrink-0"
+                    >
+                      <option value="auto">全自动（完全权限）</option>
+                      <option value="guard">安全护栏（高危拦截确认）</option>
+                      <option value="plan">只读规划（审批方案后执行）</option>
+                    </select>
+                  </div>
+
+                  {/* 4. 思考与步骤展示习惯 */}
+                  <div className="px-4 py-3 flex items-center justify-between gap-4">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="text-[13px] font-medium text-[#18181B]">思考与步骤展示</div>
+                      <div className="text-[12px] text-zinc-500">
+                        控制对话流中思考过程的展开与自动收起时机（0 模型干扰）
+                      </div>
+                    </div>
+                    <select
+                      data-pref-thinking-display="true"
+                      value={sessionPrefs.thinkingDisplayMode}
+                      onChange={(e) =>
+                        void handleUpdateSessionPrefs({
+                          thinkingDisplayMode: e.target.value as ThinkingDisplayMode,
+                        })
+                      }
+                      className="h-8 px-2.5 rounded-lg bg-[#F8F9FA] border border-zinc-200 hover:border-zinc-300 text-[12px] text-zinc-800 focus:outline-none focus:border-zinc-900 cursor-pointer shrink-0"
+                    >
+                      <option value="collapsed">简洁（默认折叠）</option>
+                      <option value="expand-during-stream">过程展开，答完收起</option>
+                      <option value="expanded">保持展开（可控滚框）</option>
+                    </select>
+                  </div>
+
+                  {/* 5. 右侧「能力」栏默认展开状态 */}
+                  <div className="px-4 py-3 flex items-center justify-between gap-4">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="text-[13px] font-medium text-[#18181B]">右侧「能力」栏默认显示</div>
+                      <div className="text-[12px] text-zinc-500">
+                        启动客户端时默认展开为三栏工作台或保持两栏极简态
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={sessionPrefs.rightCapabilitiesDefaultOpen}
+                      onClick={() =>
+                        void handleUpdateSessionPrefs({
+                          rightCapabilitiesDefaultOpen: !sessionPrefs.rightCapabilitiesDefaultOpen,
+                        })
+                      }
+                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                        sessionPrefs.rightCapabilitiesDefaultOpen ? 'bg-[#18181B]' : 'bg-zinc-200'
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                          sessionPrefs.rightCapabilitiesDefaultOpen
+                            ? 'translate-x-[18px]'
+                            : 'translate-x-[3px]'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  {/* 6. 新会话默认内置工具基线（默认全部关闭 = 100% 纯 4 工具裸机） */}
+                  <div className="px-4 py-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="text-[13px] font-medium text-[#18181B]">新会话默认内置工具</div>
+                        <div className="text-[12px] text-zinc-500">
+                          默认全不选（纯 4 工具裸机）；可按习惯为新会话预设常开工具，Skills 与 MCP 仍默认全关
+                        </div>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {(
+                        [
+                          { id: 'web', label: '联网搜索与抓取' },
+                          { id: 'browser', label: '内置浏览器' },
+                          { id: 'codemode', label: '代码编排沙箱' },
+                          { id: 'subagent', label: '只读子代理' },
+                          { id: 'interactive', label: '交互卡片与进度灯' },
+                        ] as Array<{ id: BuiltinToolGroupId; label: string }>
+                      ).map((g) => {
+                        const active = sessionPrefs.defaultToolGroups.includes(g.id);
+                        return (
+                          <button
+                            key={g.id}
+                            type="button"
+                            onClick={() => {
+                              const next = active
+                                ? sessionPrefs.defaultToolGroups.filter((id) => id !== g.id)
+                                : [...sessionPrefs.defaultToolGroups, g.id];
+                              void handleUpdateSessionPrefs({ defaultToolGroups: next });
+                            }}
+                            className={`h-7 px-2.5 rounded-lg text-[11.5px] border transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-[#18181B] border-[#18181B] text-white font-medium'
+                                : 'bg-white border-zinc-200 text-zinc-600 hover:border-zinc-300 hover:text-zinc-900'
+                            }`}
+                          >
+                            {g.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
               <div className="rounded-xl border border-[#ECECEE] divide-y divide-[#F1F2F4] bg-white">
                 {/* 1. 桌面快捷方式 */}
                 <div className="px-4 py-3.5 flex items-center justify-between gap-4">

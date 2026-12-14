@@ -35,6 +35,7 @@ import type {
   PiTextContent,
   PiThinkingContent,
   PiToolCallContent,
+  ThinkingDisplayMode,
 } from '../types/pi';
 import { ToolCallCard } from './ToolCallCard';
 import { FileCard } from './FileCard';
@@ -78,6 +79,8 @@ export interface MessageListProps {
   onOpenExternalUrl?: (url: string) => void;
   /** 在右侧文件预览面板中预览本地文件 */
   onPreviewFile?: (filePath: string) => void;
+  /** 思考与步骤展示偏好（简洁折叠 / 过程展开答完收起 / 保持展开） */
+  thinkingDisplayMode?: ThinkingDisplayMode;
 }
 
 /** 拆分我们发送给 Pi 的原生附件路径提示头，以便在气泡内优雅渲染文件胶囊 */
@@ -226,13 +229,27 @@ function formatThinkingLength(len: number): string {
 const ThinkingBlock: React.FC<{
   thinking: string;
   isStreaming?: boolean;
-  defaultOpen?: boolean;
-}> = ({ thinking, isStreaming = false, defaultOpen = false }) => {
-  const [open, setOpen] = useState(defaultOpen);
+  displayMode?: ThinkingDisplayMode;
+}> = ({ thinking, isStreaming = false, displayMode = 'collapsed' }) => {
+  const userToggledRef = useRef(false);
+  const [open, setOpen] = useState(
+    displayMode === 'expanded' || (displayMode === 'expand-during-stream' && isStreaming)
+  );
   const [expandedTall, setExpandedTall] = useState(false);
   const [copied, setCopied] = useState(false);
   const scrollBoxRef = useRef<HTMLDivElement>(null);
   const stickToBottomRef = useRef(true);
+
+  useEffect(() => {
+    if (userToggledRef.current) return;
+    if (displayMode === 'expanded') {
+      setOpen(true);
+    } else if (displayMode === 'expand-during-stream') {
+      setOpen(isStreaming);
+    } else {
+      setOpen(false);
+    }
+  }, [displayMode, isStreaming]);
 
   const trimmed = thinking.trim();
   const isLongThinking = trimmed.length >= 600 || trimmed.split('\n').length >= 10;
@@ -273,6 +290,7 @@ const ThinkingBlock: React.FC<{
         <button
           type="button"
           onClick={() => {
+            userToggledRef.current = true;
             setOpen((v) => !v);
             stickToBottomRef.current = true;
           }}
@@ -380,6 +398,7 @@ export const MessageList: React.FC<MessageListProps> = ({
   onOpenInBuiltInBrowser,
   onOpenExternalUrl,
   onPreviewFile,
+  thinkingDisplayMode = 'collapsed',
 }) => {
   const bottomRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -783,7 +802,7 @@ export const MessageList: React.FC<MessageListProps> = ({
                           key={bIdx}
                           thinking={(block as PiThinkingContent).thinking}
                           isStreaming={isLatestThinking}
-                          defaultOpen={false}
+                          displayMode={thinkingDisplayMode}
                         />
                       );
                     }

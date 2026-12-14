@@ -234,6 +234,7 @@ contextBridge.exposeInMainWorld('piShell', {
     sessionId?: string;
     title?: string;
     isNew?: boolean;
+    loadout?: unknown;
   }) => ipcRenderer.invoke('pi:activate-session', opts),
 
   getPoolStatus: () => ipcRenderer.invoke('pi:get-pool-status'),
@@ -322,4 +323,32 @@ contextBridge.exposeInMainWorld('piShell', {
   getProtectedPathsConfig: () => ipcRenderer.invoke('pi:get-protected-paths'),
   saveProtectedPathsConfig: (patch: { enabled?: boolean; paths?: string[] }) =>
     ipcRenderer.invoke('pi:save-protected-paths', patch),
+
+  // --- 新增：会话偏好、按会话隔离「能力」延迟生效装载与左侧「技能」管理库 ---
+  getSessionPreferences: () => ipcRenderer.invoke('pi:get-session-preferences'),
+  saveSessionPreferences: (patch: Record<string, unknown>) =>
+    ipcRenderer.invoke('pi:save-session-preferences', patch),
+
+  getActiveLoadout: () => ipcRenderer.invoke('pi:get-active-loadout'),
+  applySessionLoadout: (
+    loadout: Record<string, unknown>,
+    opts?: { cwd?: string; sessionPath?: string; sessionId?: string; title?: string }
+  ) => ipcRenderer.invoke('pi:apply-session-loadout', loadout, opts),
+
+  listSkillsLibrary: (cwd?: string) => ipcRenderer.invoke('pi:list-skills-library', cwd),
+  readSkillDetail: (filePath: string, cwd?: string) =>
+    ipcRenderer.invoke('pi:read-skill-detail', filePath, cwd),
+  saveSkillDetail: (filePath: string, content: string, cwd?: string) =>
+    ipcRenderer.invoke('pi:save-skill-detail', filePath, content, cwd),
+  createBlankSkill: (name: string, description: string, targetRootDir?: string, cwd?: string) =>
+    ipcRenderer.invoke('pi:create-blank-skill', name, description, targetRootDir, cwd),
+  importSkillFromGit: (repoUrl: string, targetRootDir?: string) =>
+    ipcRenderer.invoke('pi:import-skill-from-git', repoUrl, targetRootDir),
+  pickSkillSourceFolder: () => ipcRenderer.invoke('pi:pick-skill-source-folder'),
+  removeSkillSourceFolder: (dirPath: string) =>
+    ipcRenderer.invoke('pi:remove-skill-source-folder', dirPath),
+  toggleStarSkill: (skillDirPath: string) =>
+    ipcRenderer.invoke('pi:toggle-star-skill', skillDirPath),
+  deleteSkillFolder: (dirPath: string, cwd?: string) =>
+    ipcRenderer.invoke('pi:delete-skill-folder', dirPath, cwd),
 });

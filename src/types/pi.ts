@@ -1050,6 +1050,126 @@ export interface PiShellApi {
     enabled?: boolean;
     paths?: string[];
   }) => Promise<{ success: boolean; config: ProtectedPathsConfig; error?: string }>;
+
+  // --- 新增：会话偏好、按会话隔离「能力」延迟生效装载与左侧「技能」管理库 ---
+  getSessionPreferences?: () => Promise<SessionPreferences>;
+  saveSessionPreferences?: (
+    patch: Partial<SessionPreferences>
+  ) => Promise<{
+    success: boolean;
+    preferences: SessionPreferences;
+    nativeSettingsChanged: boolean;
+    error?: string;
+  }>;
+
+  getActiveLoadout?: () => Promise<{
+    activeLoadout: SessionLoadout;
+    defaultLoadout: SessionLoadout;
+  }>;
+  applySessionLoadout?: (
+    loadout: SessionLoadout,
+    opts?: { cwd?: string; sessionPath?: string; sessionId?: string; title?: string }
+  ) => Promise<{ runtime: BridgeRuntimeInfo; loadout: SessionLoadout; reloaded: boolean }>;
+
+  listSkillsLibrary?: (cwd?: string) => Promise<SkillLibraryResponse>;
+  readSkillDetail?: (filePath: string, cwd?: string) => Promise<SkillDetailResult>;
+  saveSkillDetail?: (
+    filePath: string,
+    content: string,
+    cwd?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  createBlankSkill?: (
+    name: string,
+    description: string,
+    targetRootDir?: string,
+    cwd?: string
+  ) => Promise<{ ok: boolean; filePath?: string; dirPath?: string; error?: string }>;
+  importSkillFromGit?: (
+    repoUrl: string,
+    targetRootDir?: string
+  ) => Promise<{ ok: boolean; importedDir?: string; discoveredCount?: number; error?: string }>;
+  pickSkillSourceFolder?: () => Promise<{ picked: string; customSources: string[] } | null>;
+  removeSkillSourceFolder?: (dirPath: string) => Promise<string[]>;
+  toggleStarSkill?: (skillDirPath: string) => Promise<string[]>;
+  deleteSkillFolder?: (
+    dirPath: string,
+    cwd?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+}
+
+/** 内置扩展工具分组标识（5 大按需能力包） */
+export type BuiltinToolGroupId = 'web' | 'browser' | 'codemode' | 'subagent' | 'interactive';
+
+/** 单个会话独立隔离的能力装载清单（对应 Pi 原生 CLI 参数） */
+export interface SessionLoadout {
+  skills: string[];
+  toolGroups: BuiltinToolGroupId[];
+  mcpServers: string[];
+  contextFiles: boolean;
+}
+
+/** 新会话「会话偏好」配置 */
+export type DefaultSafetyMode = 'auto' | 'guard' | 'plan';
+export type ThinkingDisplayMode = 'collapsed' | 'expand-during-stream' | 'expanded';
+
+export interface SessionPreferences {
+  defaultProvider: string;
+  defaultModel: string;
+  defaultThinkingLevel: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+  defaultSafetyMode: DefaultSafetyMode;
+  thinkingDisplayMode: ThinkingDisplayMode;
+  rightCapabilitiesDefaultOpen: boolean;
+  defaultToolGroups: BuiltinToolGroupId[];
+}
+
+/** 技能库来源分类 */
+export type SkillSourceKind = 'shared' | 'agent' | 'plugins' | 'workspace' | 'custom';
+
+export interface SkillSourceEntry {
+  dirPath: string;
+  kind: SkillSourceKind;
+  label: string;
+  exists: boolean;
+  removable: boolean;
+  sharedWithExternal?: boolean;
+}
+
+/** 技能库单个 Skill 元数据 */
+export interface SkillLibraryItem {
+  id: string;
+  name: string;
+  description: string;
+  filePath: string;
+  dirPath: string;
+  sourceKind: SkillSourceKind;
+  sourceLabel: string;
+  suiteId?: string;
+  suiteLabel?: string;
+  isSuiteEntry?: boolean;
+  bodyChars: number;
+  bodyTokensEst: number;
+  catalogTokensEst: number;
+  assetCount: number;
+  starred: boolean;
+  sharedWithExternal?: boolean;
+}
+
+export interface SkillLibraryResponse {
+  skills: SkillLibraryItem[];
+  sources: SkillSourceEntry[];
+  sharedSkillsDir: string;
+}
+
+export interface SkillDetailResult {
+  ok: boolean;
+  error?: string;
+  filePath: string;
+  dirPath: string;
+  name: string;
+  description: string;
+  content: string;
+  assets: string[];
+  sharedWithExternal?: boolean;
 }
 
 /** 预加载桥接 API 标准别名 */

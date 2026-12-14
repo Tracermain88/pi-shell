@@ -53,7 +53,9 @@ import {
   saveWebSearchConfig,
 } from './promptTemplatesAndApps';
 import {
+  addCustomSkillSource,
   addWorkspace,
+  buildDefaultSessionLoadout,
   checkPiUpdate,
   checkShellUpdate,
   createDesktopShortcut,
@@ -63,12 +65,15 @@ import {
   getAutocompactConfig,
   getBundledFileHashes,
   getCodemodeStatus,
+  getCustomSkillSources,
   getDesktopNotifyEnabled,
   getEnvironmentSnapshot,
   getGlobalAgentsMd,
   getProtectedPathsConfig,
   getProviderStatuses,
+  getSessionPreferences,
   getShellEnvironmentStatus,
+  getStarredSkills,
   getWorkspaces,
   listWorkspaceFiles,
   loginProviderOAuth,
@@ -79,6 +84,7 @@ import {
   readClipboardAttachments,
   readDroppedFilePaths,
   readFileForPreview,
+  removeCustomSkillSource,
   removeProviderAuth,
   removeWorkspace,
   resolveStartupWorkspaceDir,
@@ -91,6 +97,7 @@ import {
   saveLocalProviderEndpoint,
   saveProtectedPathsConfig,
   saveProviderApiKey,
+  saveSessionPreferences,
   saveShellPathConfig,
   saveShellRepoConfig,
   setCodemodeEnabled,
@@ -98,8 +105,19 @@ import {
   setLastWorkspace,
   setSessionArchived,
   setShellToolModeConfig,
+  toggleStarredSkill,
   updateMcpServer,
+  type SessionPreferences,
 } from './updaterAndAuth';
+import {
+  createBlankSkill,
+  deleteSkillFolder,
+  importSkillFromGit,
+  listSkillsLibrary,
+  readSkillDetail,
+  saveSkillDetail,
+  type SessionLoadout,
+} from './skillsLibrary';
 
 // 设置 Windows 原生 AppUserModelID，确保任务栏与桌面快捷方式正确绑定专属 π 图标
 app.setAppUserModelId('com.pishell.native');
@@ -280,8 +298,14 @@ async function hotReloadBridgeIfIdle(): Promise<void> {
       return;
     }
     const activeSessionFile = state?.sessionFile || bridge.getLastSessionPath();
+    const curLoadout = bridge.getActiveLoadout();
     await bridge.stop();
-    await bridge.start(runtime.cwd, activeSessionFile);
+    await bridge.activateSession({
+      cwd: runtime.cwd,
+      sessionPath: activeSessionFile,
+      isNew: !activeSessionFile,
+      loadout: curLoadout,
+    });
   } catch {
     // 忽略热重载非致命异常
   }
@@ -974,6 +998,104 @@ function registerIpcHandlers(): void {
       return saveProtectedPathsConfig(patch);
     }
   );
+
+  // --- 17. 会话偏好（新会话默认模型/思考强度/安全权限/步骤展示/默认工具与能力栏状态） ---
+  ipcMain.handle('pi:get-session-preferences', async () => {
+    return getSessionPreferences();
+  });
+
+  ipcMain.handle(
+    'pi:save-session-preferences',
+    async (_e, patch: Partial<SessionPreferences>) => {
+      const res = saveSessionPreferences(patch || {});
+      if (res.success && (res.nativeSettingsChanged || patch?.defaultSafetyMode !== undefined)) {
+        // 仅当当前处于空闲且尚未发出首条消息的全新空白会话时自动无感热重载，绝不打断或破坏已有历史会话的 Prompt 缓存
+        const state = await bridge
+          .sendCommand<{ isStreaming?: boolean; messageCount?: number }>({ type: 'get_state' }, 1500)
+          .catch(() => null);
+        if (state && !state.isStreaming && (state.messageCount ?? 0) === 0 && !bridge.hasAnyRunningWorker()) {
+          await hotReloadBridgeIfIdle();
+        }
+      }
+      return res;
+    }
+  );
+
+  // --- 18. 按会话隔离的「能力」装载与延迟生效提交 ---
+  ipcMain.handle('pi:get-active-loadout', async () => {
+    return {
+      activeLoadout: bridge.getActiveLoadout(),
+      defaultLoadout: buildDefaultSessionLoadout(),
+    };
+  });
+
+  ipcMain.handle(
+    'pi:apply-session-loadout',
+    async (
+      _e,
+      loadout: SessionLoadout,
+      opts?: { cwd?: string; sessionPath?: string; sessionId?: string; title?: string }
+    ) => {
+      return bridge.applyActiveLoadout(loadout, opts);
+    }
+  );
+
+  // --- 19. 全量 Skill 技能库管理（跨 Agent 共享库 + Pi 内置 + pi-plugins + 工作区 + 自定义目录） ---
+  ipcMain.handle('pi:list-skills-library', async (_e, cwd?: string) => {
+    const targetCwd = cwd || bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir();
+    return listSkillsLibrary(targetCwd, getCustomSkillSources(), getStarredSkills());
+  });
+
+  ipcMain.handle('pi:read-skill-detail', async (_e, filePath: string, cwd?: string) => {
+    const targetCwd = cwd || bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir();
+    return readSkillDetail(filePath, targetCwd, getCustomSkillSources());
+  });
+
+  ipcMain.handle(
+    'pi:save-skill-detail',
+    async (_e, filePath: string, content: string, cwd?: string) => {
+      const targetCwd = cwd || bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir();
+      return saveSkillDetail(filePath, content, targetCwd, getCustomSkillSources());
+    }
+  );
+
+  ipcMain.handle(
+    'pi:create-blank-skill',
+    async (_e, name: string, description: string, targetRootDir?: string, cwd?: string) => {
+      const targetCwd = cwd || bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir();
+      return createBlankSkill(name, description, targetRootDir, targetCwd, getCustomSkillSources());
+    }
+  );
+
+  ipcMain.handle('pi:import-skill-from-git', async (_e, repoUrl: string, targetRootDir?: string) => {
+    return importSkillFromGit(repoUrl, targetRootDir);
+  });
+
+  ipcMain.handle('pi:pick-skill-source-folder', async () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return null;
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: '选择外部技能目录（将纳管其中所有 SKILL.md，不拷贝文件）',
+      defaultPath: fs.existsSync('D:\\aiwork') ? 'D:\\aiwork' : undefined,
+      properties: ['openDirectory'],
+    });
+    if (result.canceled || result.filePaths.length === 0) return null;
+    const picked = result.filePaths[0];
+    const sources = addCustomSkillSource(picked);
+    return { picked, customSources: sources };
+  });
+
+  ipcMain.handle('pi:remove-skill-source-folder', async (_e, dirPath: string) => {
+    return removeCustomSkillSource(dirPath);
+  });
+
+  ipcMain.handle('pi:toggle-star-skill', async (_e, skillDirPath: string) => {
+    return toggleStarredSkill(skillDirPath);
+  });
+
+  ipcMain.handle('pi:delete-skill-folder', async (_e, dirPath: string, cwd?: string) => {
+    const targetCwd = cwd || bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir();
+    return deleteSkillFolder(dirPath, targetCwd, getCustomSkillSources());
+  });
 }
 
 // ============================================================================

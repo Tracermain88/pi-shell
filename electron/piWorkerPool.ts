@@ -16,6 +16,20 @@ import fs from 'fs';
 import path from 'path';
 import { BrowserWindow, Notification } from 'electron';
 import { BridgeRuntimeInfo, PiRpcBridge } from './piRpcBridge';
+import {
+  buildPiLaunchOverridesForLoadout,
+  getSessionLoadoutSignature,
+  normalizeSessionLoadout,
+  type SessionLoadout,
+} from './skillsLibrary';
+import {
+  buildDefaultSessionLoadout,
+  type DefaultSafetyMode,
+  getConfiguredMcpServerNames,
+  getSavedSessionLoadout,
+  getSessionPreferences,
+  saveSessionLoadout,
+} from './updaterAndAuth';
 
 export type WorkerBadgeStatus = 'running' | 'completed' | 'attention';
 
@@ -34,6 +48,7 @@ export interface ActivateSessionOptions {
   sessionId?: string;
   title?: string;
   isNew?: boolean;
+  loadout?: SessionLoadout;
 }
 
 interface WorkerWidgetSnapshot {
@@ -57,6 +72,9 @@ interface WorkerSlot {
   pendingDialogs: Map<string, Record<string, unknown>>;
   statuses: Map<string, string>;
   widgets: Map<string, WorkerWidgetSnapshot>;
+  appliedLoadout: SessionLoadout;
+  appliedLoadoutSig: string;
+  appliedDefaultSafetyMode: DefaultSafetyMode;
 }
 
 const MAX_CONCURRENT_WORKERS = 5;
@@ -112,6 +130,89 @@ export class PiWorkerPool extends EventEmitter {
   /** 获取当前前台活跃会话 ID */
   public getActiveSessionId(): string | null {
     return this.activeSlot?.sessionId || null;
+  }
+
+  /** 获取当前前台活跃 Worker 实际已生效的能力装载清单 */
+  public getActiveLoadout(): SessionLoadout {
+    if (this.activeSlot) {
+      return normalizeSessionLoadout(this.activeSlot.appliedLoadout);
+    }
+    return buildDefaultSessionLoadout();
+  }
+
+  /**
+   * 延迟生效提交入口（仅在用户真正发出消息前、且前端暂存清单与当前 Worker 已生效清单不一致时触发）：
+   * - 若清单完全一致且 Worker 在线，0ms 直接跳过（绝不误重连、绝不破坏 Prompt 缓存）；
+   * - 若存在变更，安全按 Pi 官方原生 CLI 参数重启该会话专属 Worker（历史会话通过 `--session` 原样续接），
+   *   并持久化到该会话的专属记录中，互不干扰其他会话。
+   */
+  public applyActiveLoadout(
+    loadout: SessionLoadout,
+    opts?: { cwd?: string; sessionPath?: string; sessionId?: string; title?: string }
+  ): Promise<{ runtime: BridgeRuntimeInfo; loadout: SessionLoadout; reloaded: boolean }> {
+    const task = this.activationChain
+      .catch(() => undefined)
+      .then(() => this.applyActiveLoadoutInternal(loadout, opts));
+    this.activationChain = task;
+    return task;
+  }
+
+  private async applyActiveLoadoutInternal(
+    rawLoadout: SessionLoadout,
+    opts?: { cwd?: string; sessionPath?: string; sessionId?: string; title?: string }
+  ): Promise<{ runtime: BridgeRuntimeInfo; loadout: SessionLoadout; reloaded: boolean }> {
+    const norm = normalizeSessionLoadout(rawLoadout);
+    const nextSig = getSessionLoadoutSignature(norm);
+    const prev = this.activeSlot;
+
+    if (prev && prev.bridge.getRuntimeInfo().connected && prev.appliedLoadoutSig === nextSig) {
+      if (prev.sessionId || prev.sessionFile) {
+        saveSessionLoadout(prev.sessionId, prev.sessionFile, norm);
+      }
+      return {
+        runtime: prev.bridge.getRuntimeInfo(),
+        loadout: norm,
+        reloaded: false,
+      };
+    }
+
+    if (prev && (prev.isStreaming || prev.isRunningBash)) {
+      throw new Error('当前会话正在执行中，请等待本轮完成后再应用新的能力变更');
+    }
+
+    const targetCwd =
+      opts?.cwd && fs.existsSync(opts.cwd)
+        ? opts.cwd
+        : prev?.cwd || process.cwd();
+    const candidateFile = opts?.sessionPath || prev?.sessionFile;
+    const targetSessionPath =
+      candidateFile && fs.existsSync(candidateFile) ? candidateFile : undefined;
+    const targetSessionId = opts?.sessionId || prev?.sessionId || undefined;
+    const targetTitle = opts?.title || prev?.title || '新对话';
+
+    if (targetSessionId || targetSessionPath) {
+      saveSessionLoadout(targetSessionId, targetSessionPath, norm);
+    }
+
+    if (prev) {
+      this.activeSlot = null;
+      await prev.bridge.stop();
+    }
+
+    const freshSlot = await this.createAndStartSlot(
+      targetCwd,
+      targetSessionPath,
+      targetTitle,
+      norm
+    );
+    if (freshSlot.sessionId || freshSlot.sessionFile) {
+      saveSessionLoadout(freshSlot.sessionId, freshSlot.sessionFile, norm);
+    }
+    this.activeSlot = freshSlot;
+    const runtime = freshSlot.bridge.getRuntimeInfo();
+    this.emit('runtime', runtime);
+    this.emitPoolStatus();
+    return { runtime, loadout: norm, reloaded: true };
   }
 
   /** 当前前台或任意后台 Worker 是否正在运行（用于判断是否可静默热重载） */
@@ -222,16 +323,24 @@ export class PiWorkerPool extends EventEmitter {
     const targetCwd = opts.cwd && fs.existsSync(opts.cwd) ? opts.cwd : this.activeSlot?.cwd || process.cwd();
     const targetFileKey = normPathKey(opts.sessionPath);
     const targetSessionId = opts.sessionId || '';
+    const prefs = getSessionPreferences();
+    const targetLoadout = opts.loadout
+      ? normalizeSessionLoadout(opts.loadout)
+      : !opts.isNew
+        ? getSavedSessionLoadout(targetSessionId, opts.sessionPath) || buildDefaultSessionLoadout()
+        : buildDefaultSessionLoadout();
+    const targetLoadoutSig = getSessionLoadoutSignature(targetLoadout);
 
     // 清除目标会话的未读完成绿点
     this.clearUnreadForSession(targetSessionId, opts.sessionPath);
 
-    // 1. 若目标会话就是当前前台会话，直接返回现有运行态
+    // 1. 若目标会话就是当前前台会话且装载清单未变，直接返回现有运行态
     if (
       !opts.isNew &&
       this.activeSlot &&
       ((targetSessionId && this.activeSlot.sessionId === targetSessionId) ||
-        (targetFileKey && normPathKey(this.activeSlot.sessionFile) === targetFileKey))
+        (targetFileKey && normPathKey(this.activeSlot.sessionFile) === targetFileKey)) &&
+      (!opts.loadout || this.activeSlot.appliedLoadoutSig === targetLoadoutSig)
     ) {
       this.activeSlot.needsAttention = false;
       this.emitPoolStatus();
@@ -300,18 +409,25 @@ export class PiWorkerPool extends EventEmitter {
     if (prevActive && (prevActive.isStreaming || prevActive.isRunningBash)) {
       this.activeSlot = null;
       this.parkSlotInBackground(prevActive);
-      const freshSlot = await this.createAndStartSlot(targetCwd, opts.isNew ? undefined : opts.sessionPath, opts.title);
+      const freshSlot = await this.createAndStartSlot(
+        targetCwd,
+        opts.isNew ? undefined : opts.sessionPath,
+        opts.title,
+        targetLoadout
+      );
       this.activeSlot = freshSlot;
       this.emit('runtime', freshSlot.bridge.getRuntimeInfo());
       this.emitPoolStatus();
       return freshSlot.bridge.getRuntimeInfo();
     }
 
-    // 5. 原前台空闲且同工作区：复用当前 Pi 进程走原生 switch_session / new_session，零冷启动延迟
+    // 5. 原前台空闲、同工作区、且能力装载清单与默认安全模式完全一致时：复用当前 Pi 进程毫秒级切换
     if (
       prevActive &&
       prevActive.bridge.getRuntimeInfo().connected &&
-      normPathKey(prevActive.cwd) === normPathKey(targetCwd)
+      normPathKey(prevActive.cwd) === normPathKey(targetCwd) &&
+      prevActive.appliedLoadoutSig === targetLoadoutSig &&
+      prevActive.appliedDefaultSafetyMode === prefs.defaultSafetyMode
     ) {
       const prevStatuses = new Map(prevActive.statuses);
       const prevWidgets = new Map(prevActive.widgets);
@@ -354,12 +470,17 @@ export class PiWorkerPool extends EventEmitter {
       }
     }
 
-    // 6. 跨工作区或首次冷启动：安全停掉旧空闲 Worker，启动新 Worker
+    // 6. 跨工作区、能力清单变化或首次冷启动：安全停掉旧空闲 Worker，按目标装载启动新 Worker
     if (prevActive) {
       this.activeSlot = null;
       await prevActive.bridge.stop();
     }
-    const freshSlot = await this.createAndStartSlot(targetCwd, opts.isNew ? undefined : opts.sessionPath, opts.title);
+    const freshSlot = await this.createAndStartSlot(
+      targetCwd,
+      opts.isNew ? undefined : opts.sessionPath,
+      opts.title,
+      targetLoadout
+    );
     this.activeSlot = freshSlot;
     this.emit('runtime', freshSlot.bridge.getRuntimeInfo());
     this.emitPoolStatus();
@@ -591,9 +712,24 @@ export class PiWorkerPool extends EventEmitter {
   private async createAndStartSlot(
     cwd: string,
     sessionPath?: string,
-    title?: string
+    title?: string,
+    explicitLoadout?: SessionLoadout
   ): Promise<WorkerSlot> {
     this.enforceMaxWorkers();
+
+    const prefs = getSessionPreferences();
+    const resolvedLoadout = normalizeSessionLoadout(
+      explicitLoadout ||
+        (sessionPath ? getSavedSessionLoadout(undefined, sessionPath) : null) ||
+        buildDefaultSessionLoadout()
+    );
+    const resolvedSig = getSessionLoadoutSignature(resolvedLoadout);
+    const allMcpNames = getConfiguredMcpServerNames(cwd);
+    const launchOverrides = buildPiLaunchOverridesForLoadout(
+      resolvedLoadout,
+      allMcpNames,
+      prefs.defaultSafetyMode
+    );
 
     const bridge = new PiRpcBridge();
     const slot: WorkerSlot = {
@@ -612,6 +748,9 @@ export class PiWorkerPool extends EventEmitter {
       pendingDialogs: new Map<string, Record<string, unknown>>(),
       statuses: new Map<string, string>(),
       widgets: new Map<string, WorkerWidgetSnapshot>(),
+      appliedLoadout: resolvedLoadout,
+      appliedLoadoutSig: resolvedSig,
+      appliedDefaultSafetyMode: prefs.defaultSafetyMode,
     };
 
     bridge.on('event', (record: Record<string, unknown>) => {
@@ -643,7 +782,7 @@ export class PiWorkerPool extends EventEmitter {
       }
     });
 
-    await bridge.start(cwd, sessionPath);
+    await bridge.start(cwd, sessionPath, launchOverrides);
     await this.refreshSlotIdentity(slot);
     return slot;
   }
@@ -660,6 +799,10 @@ export class PiWorkerPool extends EventEmitter {
       if (st?.sessionFile) slot.sessionFile = st.sessionFile;
       if (st?.sessionName?.trim()) slot.title = st.sessionName.trim();
       if (typeof st?.isStreaming === 'boolean') slot.isStreaming = st.isStreaming;
+      // 新建会话首次生成 sessionId/sessionFile 后同步持久化其已生效能力清单，切回时自动还原
+      if ((slot.sessionId || slot.sessionFile) && !getSavedSessionLoadout(slot.sessionId, slot.sessionFile)) {
+        saveSessionLoadout(slot.sessionId, slot.sessionFile, slot.appliedLoadout);
+      }
     } catch {
       // 忽略探查超时
     }

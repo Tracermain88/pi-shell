@@ -24,6 +24,8 @@ import { TracePanoramaView } from './components/trace/TracePanoramaView';
 import { BrowserDrawer } from './components/BrowserDrawer';
 import { FilePreviewDrawer } from './components/FilePreviewDrawer';
 import { GitChangesDrawer } from './components/GitChangesDrawer';
+import { CapabilitiesPanel } from './components/CapabilitiesPanel';
+import { SkillsManagerView } from './components/SkillsManagerView';
 import { CommandPaletteModal } from './components/CommandPaletteModal';
 import { ContextMenu } from './components/ContextMenu';
 import { ResizeHandle } from './components/ResizeHandle';
@@ -59,6 +61,9 @@ import type {
   PiToolCallContent,
   PiTreeNode,
   PiUpdateStatus,
+  SessionLoadout,
+  SessionPreferences,
+  SkillLibraryResponse,
   TurnPerformanceMetrics,
   WorkerSessionBadge,
 } from './types/pi';
@@ -67,12 +72,30 @@ import type {
 const LAYOUT_STORAGE_KEY = 'pi-shell:layout-widths-v1';
 const DEFAULT_SIDEBAR_WIDTH = 248;
 const DEFAULT_CHAT_WIDTH = 760;
+const DEFAULT_CAPABILITIES_WIDTH = 260;
 const DEFAULT_RIGHT_DRAWER_WIDTH = 360;
 const DEFAULT_WIDE_DRAWER_WIDTH = 540;
+
+const EMPTY_LOADOUT: SessionLoadout = {
+  skills: [],
+  toolGroups: [],
+  mcpServers: [],
+  contextFiles: true,
+};
+
+function computeLoadoutSig(loadout: SessionLoadout): string {
+  return JSON.stringify({
+    s: [...loadout.skills].map((p) => p.trim().replace(/\//g, '\\').toLowerCase()).sort(),
+    t: [...loadout.toolGroups].sort(),
+    m: [...loadout.mcpServers].sort(),
+    c: Boolean(loadout.contextFiles),
+  });
+}
 
 interface LayoutWidths {
   sidebarWidth: number;
   chatWidth: number;
+  capabilitiesDrawerWidth: number;
   rightDrawerWidth: number;
   wideDrawerWidth: number;
 }
@@ -82,6 +105,7 @@ function loadSavedLayoutWidths(): LayoutWidths {
   const fallback: LayoutWidths = {
     sidebarWidth: DEFAULT_SIDEBAR_WIDTH,
     chatWidth: DEFAULT_CHAT_WIDTH,
+    capabilitiesDrawerWidth: DEFAULT_CAPABILITIES_WIDTH,
     rightDrawerWidth: DEFAULT_RIGHT_DRAWER_WIDTH,
     wideDrawerWidth: DEFAULT_WIDE_DRAWER_WIDTH,
   };
@@ -98,6 +122,10 @@ function loadSavedLayoutWidths(): LayoutWidths {
         typeof parsed.chatWidth === 'number'
           ? Math.min(1320, Math.max(520, parsed.chatWidth))
           : fallback.chatWidth,
+      capabilitiesDrawerWidth:
+        typeof parsed.capabilitiesDrawerWidth === 'number'
+          ? Math.min(420, Math.max(220, parsed.capabilitiesDrawerWidth))
+          : fallback.capabilitiesDrawerWidth,
       rightDrawerWidth:
         typeof parsed.rightDrawerWidth === 'number'
           ? Math.min(640, Math.max(280, parsed.rightDrawerWidth))
@@ -153,10 +181,30 @@ export function App() {
   const [updateStatus, setUpdateStatus] = useState<PiUpdateStatus | null>(null);
   const [hasShellUpdate, setHasShellUpdate] = useState<boolean>(false);
 
-  // 界面工作台面板、主视图标签（对话 / 轨迹）、3 区域拖拽宽度与设置弹窗状态
+  // 界面工作台面板、主视图标签（对话 / 轨迹 / 技能库）、3 区域拖拽宽度与设置弹窗状态
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(false);
-  const [mainCanvasMode, setMainCanvasMode] = useState<'chat' | 'trace_panorama'>('chat');
-  const [rightPanel, setRightPanel] = useState<'none' | 'tree' | 'browser' | 'file' | 'git'>('none');
+  const [mainCanvasMode, setMainCanvasMode] = useState<'chat' | 'trace_panorama' | 'skills'>('chat');
+  const [rightPanel, setRightPanel] = useState<
+    'none' | 'capabilities' | 'tree' | 'browser' | 'file' | 'git'
+  >('capabilities');
+  const [sessionPrefs, setSessionPrefs] = useState<SessionPreferences>({
+    defaultProvider: '',
+    defaultModel: '',
+    defaultThinkingLevel: 'medium',
+    defaultSafetyMode: 'auto',
+    thinkingDisplayMode: 'collapsed',
+    rightCapabilitiesDefaultOpen: true,
+    defaultToolGroups: [],
+  });
+  const [skillsLibrary, setSkillsLibrary] = useState<SkillLibraryResponse>({
+    skills: [],
+    sources: [],
+    sharedSkillsDir: 'D:\\aiwork\\agent-shared\\skills',
+  });
+  const [committedLoadout, setCommittedLoadout] = useState<SessionLoadout>(EMPTY_LOADOUT);
+  const [stagedLoadout, setStagedLoadout] = useState<SessionLoadout>(EMPTY_LOADOUT);
+  const stagedDirtyRef = useRef<boolean>(false);
+  const rightPanelUserTouchedRef = useRef<boolean>(false);
   const [workerBadges, setWorkerBadges] = useState<WorkerSessionBadge[]>([]);
   const [gitStatus, setGitStatus] = useState<GitWorkspaceStatus | null>(null);
   const [worktreeInfo, setWorktreeInfo] = useState<GitWorktreeInfo | null>(null);
@@ -276,6 +324,68 @@ export function App() {
     },
     []
   );
+
+  /** 刷新全量技能库（跨 Agent 共享库 + Pi 内置 + pi-plugins + 当前工作区 + 自定义目录） */
+  const refreshSkillsLibrary = useCallback(
+    async (cwdOverride?: string) => {
+      if (!api?.listSkillsLibrary) return;
+      try {
+        const res = await api.listSkillsLibrary(cwdOverride || runtimeRef.current.cwd);
+        setSkillsLibrary(res);
+      } catch {
+        // 忽略偶发扫描异常
+      }
+    },
+    [api]
+  );
+
+  /** 同步当前活跃会话 Worker 实际已生效的能力清单（切会话/新建时强制同步暂存态，日常刷新保留未发暂存改动） */
+  const syncActiveLoadoutFromBackend = useCallback(
+    async (forceResetStaged = false) => {
+      if (!api?.getActiveLoadout) return;
+      try {
+        const res = await api.getActiveLoadout();
+        if (res?.activeLoadout) {
+          setCommittedLoadout(res.activeLoadout);
+          if (forceResetStaged || !stagedDirtyRef.current) {
+            setStagedLoadout(res.activeLoadout);
+            stagedDirtyRef.current = false;
+          }
+        }
+      } catch {
+        // 忽略
+      }
+    },
+    [api]
+  );
+
+  const hasCapabilitiesPending = useMemo(() => {
+    const dirty = computeLoadoutSig(stagedLoadout) !== computeLoadoutSig(committedLoadout);
+    stagedDirtyRef.current = dirty;
+    return dirty;
+  }, [stagedLoadout, committedLoadout]);
+
+  const capabilitiesActiveCount = useMemo(
+    () =>
+      stagedLoadout.skills.length +
+      stagedLoadout.toolGroups.length +
+      stagedLoadout.mcpServers.length,
+    [stagedLoadout]
+  );
+
+  /** 在左侧技能库或右侧能力栏切换某个技能在当前会话的暂存选中态（不立即重启进程，发消息后生效） */
+  const handleToggleSkillInSession = useCallback((dirPath: string) => {
+    const targetKey = dirPath.trim().replace(/\//g, '\\').toLowerCase();
+    setStagedLoadout((prev) => {
+      const exists = prev.skills.some(
+        (p) => p.trim().replace(/\//g, '\\').toLowerCase() === targetKey
+      );
+      const nextSkills = exists
+        ? prev.skills.filter((p) => p.trim().replace(/\//g, '\\').toLowerCase() !== targetKey)
+        : [...prev.skills, dirPath];
+      return { ...prev, skills: nextSkills };
+    });
+  }, []);
 
   /** 刷新当前工作区 Git 改动文件数、分支与 Worktree 隔离状态 */
   const refreshGitStatus = useCallback(
@@ -571,12 +681,23 @@ export function App() {
         await refreshWorkspaces();
         await refreshNativeSessions(cwdForScan);
         await refreshEnvironmentSnapshot(cwdForScan);
+        void refreshSkillsLibrary(cwdForScan);
+        void syncActiveLoadoutFromBackend(false);
         void refreshGitStatus(cwdForScan);
       } catch (err) {
         pushToast(err instanceof Error ? err.message : '同步 Pi 状态失败', 'error');
       }
     },
-    [api, pushToast, refreshNativeSessions, refreshWorkspaces, refreshEnvironmentSnapshot, refreshGitStatus]
+    [
+      api,
+      pushToast,
+      refreshNativeSessions,
+      refreshWorkspaces,
+      refreshEnvironmentSnapshot,
+      refreshSkillsLibrary,
+      syncActiveLoadoutFromBackend,
+      refreshGitStatus,
+    ]
   );
 
   // 持有最新同步函数引用，避免长驻 api.onEvent 闭包读到切换工作区之前的过时 cwd / showAllWorkspaces
@@ -607,7 +728,7 @@ export function App() {
         handleOpenSettings('providers');
         return;
       }
-      if (e.key === 'Escape' && mainCanvasMode === 'trace_panorama') {
+      if (e.key === 'Escape' && (mainCanvasMode === 'trace_panorama' || mainCanvasMode === 'skills')) {
         if (
           isCommandPaletteOpen ||
           settingsModal.isOpen ||
@@ -630,7 +751,10 @@ export function App() {
           return;
         }
 
-        if (rightPanel === 'file' || rightPanel === 'tree' || rightPanel === 'git') {
+        if (
+          mainCanvasMode === 'trace_panorama' &&
+          (rightPanel === 'file' || rightPanel === 'tree' || rightPanel === 'git')
+        ) {
           e.preventDefault();
           setRightPanel('none');
           return;
@@ -1174,10 +1298,23 @@ export function App() {
     });
 
     api
+      .getSessionPreferences?.()
+      .then((prefs) => {
+        if (!prefs) return;
+        setSessionPrefs(prefs);
+        if (!rightPanelUserTouchedRef.current) {
+          setRightPanel(prefs.rightCapabilitiesDefaultOpen ? 'capabilities' : 'none');
+        }
+      })
+      .catch(() => {});
+
+    api
       .startBridge()
-      .then((info) => {
+      .then(async (info) => {
         setRuntime(info);
         void refreshUpdateStatus();
+        await syncActiveLoadoutFromBackend(true);
+        await refreshSkillsLibrary(info.cwd);
         return syncFullSessionFromPi(info.cwd);
       })
       .catch((err) => {
@@ -1223,6 +1360,8 @@ export function App() {
       ? await api.activateSession({ cwd: targetDir, isNew: true })
       : await api.startBridge(targetDir);
     setRuntime(info);
+    setMainCanvasMode('chat');
+    await syncActiveLoadoutFromBackend(true);
     await syncFullSessionFromPi(info.cwd);
     pushToast(`已切换工作区至 ${targetDir}`);
   };
@@ -1380,6 +1519,7 @@ export function App() {
       setFollowUpQueue([]);
       setPerfMetrics({ tokensPerSecond: null, ttftMs: null, elapsedMs: null, cacheHitRate: null });
       resetSessionTraceCache();
+      setMainCanvasMode('chat');
       if (api.activateSession) {
         const info = await api.activateSession({ cwd: runtime.cwd, isNew: true });
         setRuntime(info);
@@ -1390,6 +1530,7 @@ export function App() {
           return;
         }
       }
+      await syncActiveLoadoutFromBackend(true);
       await syncFullSessionFromPi();
       if (wasStreaming) {
         pushToast('原会话已自动转入后台继续运行', 'info');
@@ -1424,6 +1565,7 @@ export function App() {
       setFollowUpQueue([]);
       setPerfMetrics({ tokensPerSecond: null, ttftMs: null, elapsedMs: null, cacheHitRate: null });
       resetSessionTraceCache(session.sessionId);
+      setMainCanvasMode('chat');
       if (api.activateSession) {
         const info = await api.activateSession({
           cwd: session.cwd || runtime.cwd,
@@ -1438,6 +1580,7 @@ export function App() {
       } else {
         await api.sendCommand({ type: 'switch_session', sessionPath: session.filePath });
       }
+      await syncActiveLoadoutFromBackend(true);
       await syncFullSessionFromPi(session.cwd || runtime.cwd);
       if (wasStreaming) {
         pushToast('原会话已转入后台继续运行，可在左侧栏查看进度', 'info');
@@ -1554,6 +1697,29 @@ export function App() {
           }
         } catch {
           // 快照失败不阻断正常提问
+        }
+      }
+
+      // 延迟生效核心：仅当用户实际发出普通消息且右侧「能力」栏存在待生效暂存改动时，才按原生参数启动/热接管当前会话 Worker，
+      // 彻底杜绝误触开关导致 Prompt 缓存失效或产生无谓开销
+      if (!isExtensionSlashCmd && hasCapabilitiesPending && api.applySessionLoadout) {
+        const applied = await api.applySessionLoadout(stagedLoadout, {
+          cwd: runtime.cwd,
+          sessionPath: sessionState?.sessionFile,
+          sessionId: sessionState?.sessionId,
+          title: activeSessionTitle,
+        });
+        setRuntime(applied.runtime);
+        setCommittedLoadout(applied.loadout);
+        setStagedLoadout(applied.loadout);
+        stagedDirtyRef.current = false;
+        if (applied.reloaded) {
+          const [freshSt, freshCmds] = await Promise.all([
+            api.sendCommand<PiSessionState>({ type: 'get_state' }).catch(() => null),
+            api.sendCommand<{ commands: PiSlashCommand[] }>({ type: 'get_commands' }).catch(() => null),
+          ]);
+          if (freshSt) setSessionState(freshSt);
+          if (freshCmds?.commands) setCommands(freshCmds.commands);
         }
       }
 
@@ -2062,9 +2228,12 @@ export function App() {
   }, []);
 
   const isWideRightPanel = rightPanel === 'browser' || rightPanel === 'file' || rightPanel === 'git';
+  const isCapabilitiesRightPanel = rightPanel === 'capabilities';
   const activeRightWidth = isWideRightPanel
     ? layoutWidths.wideDrawerWidth
-    : layoutWidths.rightDrawerWidth;
+    : isCapabilitiesRightPanel
+      ? layoutWidths.capabilitiesDrawerWidth
+      : layoutWidths.rightDrawerWidth;
 
   const handleResizeRightDrawer = useCallback(
     (dx: number) => {
@@ -2076,13 +2245,22 @@ export function App() {
             wideDrawerWidth: Math.min(maxW, Math.max(340, Math.round(prev.wideDrawerWidth - dx))),
           };
         }
+        if (isCapabilitiesRightPanel) {
+          return {
+            ...prev,
+            capabilitiesDrawerWidth: Math.min(
+              420,
+              Math.max(220, Math.round(prev.capabilitiesDrawerWidth - dx))
+            ),
+          };
+        }
         return {
           ...prev,
           rightDrawerWidth: Math.min(640, Math.max(280, Math.round(prev.rightDrawerWidth - dx))),
         };
       });
     },
-    [isWideRightPanel]
+    [isWideRightPanel, isCapabilitiesRightPanel]
   );
 
   const activeResizeBadgeText =
@@ -2092,13 +2270,15 @@ export function App() {
         ? `对话区 ${layoutWidths.chatWidth} px`
         : activeResizeZone === 'right'
           ? `${
-              rightPanel === 'browser'
-                ? '内置浏览器'
-                : rightPanel === 'file'
-                  ? '文件预览'
-                  : rightPanel === 'git'
-                    ? '工作区改动'
-                    : '右侧面板'
+              rightPanel === 'capabilities'
+                ? '能力栏'
+                : rightPanel === 'browser'
+                  ? '内置浏览器'
+                  : rightPanel === 'file'
+                    ? '文件预览'
+                    : rightPanel === 'git'
+                      ? '工作区改动'
+                      : '右侧面板'
             } ${activeRightWidth} px`
           : null;
 
@@ -2129,6 +2309,12 @@ export function App() {
         onArchiveSession={(s, archived) => void handleArchiveSession(s, archived)}
         onDeleteSession={(s) => void handleDeleteSession(s)}
         onOpenSettings={handleOpenSettings}
+        isSkillsViewActive={mainCanvasMode === 'skills'}
+        skillsCount={skillsLibrary.skills.length}
+        onOpenSkillsManager={() => {
+          setMainCanvasMode((cur) => (cur === 'skills' ? 'chat' : 'skills'));
+          void refreshSkillsLibrary();
+        }}
         isGitRepo={Boolean(gitStatus?.isGitRepo)}
         onNewWorktreeSession={() => void handleCreateWorktreeSession()}
         onOpenCommandPalette={() => setIsCommandPaletteOpen(true)}
@@ -2152,22 +2338,33 @@ export function App() {
       <div className="flex-1 min-w-0 h-full flex flex-col bg-white">
         <TopHeader
           sessionTitle={activeSessionTitle}
-          activeView={mainCanvasMode === 'trace_panorama' ? 'trace' : 'chat'}
+          activeView={
+            mainCanvasMode === 'trace_panorama'
+              ? 'trace'
+              : mainCanvasMode === 'skills'
+                ? 'skills'
+                : 'chat'
+          }
           onChangeView={handleChangeMainView}
           isSidebarCollapsed={isSidebarCollapsed}
           isBrowserOpen={rightPanel === 'browser'}
           isGitOpen={rightPanel === 'git'}
           gitChangedCount={gitStatus?.isGitRepo ? gitStatus.files.length : 0}
           isTreeOpen={rightPanel === 'tree'}
+          isCapabilitiesOpen={rightPanel === 'capabilities'}
+          capabilitiesActiveCount={capabilitiesActiveCount}
+          hasCapabilitiesPending={hasCapabilitiesPending}
           traceStepCount={liveTraceStepCount}
           isStreaming={Boolean(sessionState?.isStreaming || liveUserBash)}
           hasMessages={hasConversation}
           hasUpdate={hasAnyUpdate}
           onToggleSidebar={() => setIsSidebarCollapsed((v) => !v)}
-          onToggleBrowser={() =>
-            setRightPanel((cur) => (cur === 'browser' ? 'none' : 'browser'))
-          }
+          onToggleBrowser={() => {
+            rightPanelUserTouchedRef.current = true;
+            setRightPanel((cur) => (cur === 'browser' ? 'none' : 'browser'));
+          }}
           onToggleGit={() => {
+            rightPanelUserTouchedRef.current = true;
             setRightPanel((cur) => {
               const next = cur === 'git' ? 'none' : 'git';
               if (next === 'git') void refreshGitStatus();
@@ -2175,9 +2372,21 @@ export function App() {
             });
           }}
           onToggleTree={() => {
+            rightPanelUserTouchedRef.current = true;
             setRightPanel((cur) => {
               const next = cur === 'tree' ? 'none' : 'tree';
               if (next === 'tree') void syncFullSessionFromPi();
+              return next;
+            });
+          }}
+          onToggleCapabilities={() => {
+            rightPanelUserTouchedRef.current = true;
+            setRightPanel((cur) => {
+              const next = cur === 'capabilities' ? 'none' : 'capabilities';
+              if (next === 'capabilities') {
+                void refreshSkillsLibrary();
+                void refreshEnvironmentSnapshot();
+              }
               return next;
             });
           }}
@@ -2186,11 +2395,11 @@ export function App() {
         />
 
         <div className="flex-1 min-h-0 flex overflow-hidden relative">
-          {/* 原聊天主画布：切入全景轨迹时严格采用 CSS hidden 原地保活（绝不 unmount MessageList 与 Composer！） */}
+          {/* 原聊天主画布：切入全景轨迹或技能库时严格采用 CSS hidden 原地保活（绝不 unmount MessageList 与 Composer！） */}
           <main
             ref={mainCanvasRef}
             className={`relative flex-1 min-w-0 h-full flex flex-col overflow-hidden bg-white ${
-              mainCanvasMode === 'trace_panorama' ? 'hidden' : ''
+              mainCanvasMode !== 'chat' ? 'hidden' : ''
             }`}
           >
             {/* 拖拽过程中仅在主画布顶部正中悬浮展示极简像素尺寸指示，松开立即消失，绝不遮挡右侧面板 */}
@@ -2246,6 +2455,7 @@ export function App() {
                 onOpenInBuiltInBrowser={handleOpenInBuiltInBrowser}
                 onOpenExternalUrl={(url) => void handleOpenExternalUrl(url)}
                 onPreviewFile={handlePreviewFile}
+                thinkingDisplayMode={sessionPrefs.thinkingDisplayMode}
               />
             ) : (
               <div className="flex-1 min-h-0" />
@@ -2363,8 +2573,23 @@ export function App() {
             />
           )}
 
-          {/* 右侧抽屉左边界拖拽调宽把手 */}
-          {rightPanel !== 'none' && (
+          {/* 独立「技能库」全画布管理工作台（左侧栏「技能」入口，原聊天画布 CSS hidden 保活） */}
+          {mainCanvasMode === 'skills' && (
+            <SkillsManagerView
+              cwd={runtime.cwd}
+              skills={skillsLibrary.skills}
+              sources={skillsLibrary.sources}
+              sharedSkillsDir={skillsLibrary.sharedSkillsDir}
+              stagedSkillPaths={stagedLoadout.skills}
+              onRefresh={() => refreshSkillsLibrary()}
+              onToggleSkillInSession={handleToggleSkillInSession}
+              onBackToChat={() => setMainCanvasMode('chat')}
+              onNotify={pushToast}
+            />
+          )}
+
+          {/* 右侧抽屉左边界拖拽调宽把手（技能库全画布模式下给足左右双栏阅读空间，隐藏右侧能力栏） */}
+          {rightPanel !== 'none' && !(mainCanvasMode === 'skills' && rightPanel === 'capabilities') && (
             <ResizeHandle
               className="-ml-[4px] -mr-[4px]"
               title="左右拖动调整右侧面板宽度（双击恢复默认）"
@@ -2374,11 +2599,51 @@ export function App() {
                 setLayoutWidths((prev) =>
                   isWideRightPanel
                     ? { ...prev, wideDrawerWidth: DEFAULT_WIDE_DRAWER_WIDTH }
-                    : { ...prev, rightDrawerWidth: DEFAULT_RIGHT_DRAWER_WIDTH }
+                    : isCapabilitiesRightPanel
+                      ? { ...prev, capabilitiesDrawerWidth: DEFAULT_CAPABILITIES_WIDTH }
+                      : { ...prev, rightDrawerWidth: DEFAULT_RIGHT_DRAWER_WIDTH }
                 )
               }
             />
           )}
+
+          {/* 右侧可拖拽「能力」栏（默认零污染不选、暂存防误触、发消息后才按原生参数启用） */}
+          <CapabilitiesPanel
+            isOpen={rightPanel === 'capabilities' && mainCanvasMode !== 'skills'}
+            width={layoutWidths.capabilitiesDrawerWidth}
+            committedLoadout={committedLoadout}
+            stagedLoadout={stagedLoadout}
+            hasPendingChanges={hasCapabilitiesPending}
+            hasConversation={hasConversation}
+            isStreaming={Boolean(sessionState?.isStreaming || liveUserBash)}
+            skills={skillsLibrary.skills}
+            envSnapshot={envSnapshot}
+            onUpdateStagedLoadout={setStagedLoadout}
+            onRevertStagedLoadout={() => setStagedLoadout(committedLoadout)}
+            onClearAllStaged={() =>
+              setStagedLoadout({
+                skills: [],
+                toolGroups: [],
+                mcpServers: [],
+                contextFiles: true,
+              })
+            }
+            onInsertSkillCommand={(skillName) => {
+              setMainCanvasMode('chat');
+              setEditorText((prev) => {
+                const cmd = `/skill:${skillName} `;
+                return prev.startsWith(cmd) ? prev : `${cmd}${prev}`;
+              });
+            }}
+            onOpenSkillsManager={() => {
+              setMainCanvasMode('skills');
+              void refreshSkillsLibrary();
+            }}
+            onClose={() => {
+              rightPanelUserTouchedRef.current = true;
+              setRightPanel('none');
+            }}
+          />
 
           {/* 右侧可随时开关的内置浏览器面板（保活驻留，切换其他面板不丢页面进度） */}
           <BrowserDrawer
@@ -2480,6 +2745,13 @@ export function App() {
         onAddWorkspace={() => void handleAddWorkspace()}
         onRemoveWorkspace={(dir) => void handleRemoveWorkspace(dir)}
         onProvidersChanged={() => void handleReconnectAndRefreshProviders()}
+        onPreferencesChanged={(prefs) => {
+          setSessionPrefs(prefs);
+          if (!hasConversation && !hasCapabilitiesPending) {
+            void syncActiveLoadoutFromBackend(true);
+            void syncFullSessionFromPi();
+          }
+        }}
       />
 
       {/* 4. 原生 Extension UI 弹窗与轻量通知宿主 */}

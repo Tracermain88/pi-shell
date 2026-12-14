@@ -22,6 +22,7 @@ import {
   FolderOpen,
   FolderPlus,
   GitFork,
+  Layers,
   MoreHorizontal,
   Pencil,
   Plus,
@@ -65,6 +66,12 @@ export interface SessionSidebarProps {
   /** 删除会话（移入回收站） */
   onDeleteSession: (session: NativeSessionSummary) => void;
   onOpenSettings: (tab?: 'providers' | 'extensions' | 'updater' | 'about') => void;
+  /** 是否正处于左侧「技能」管理主画布视图 */
+  isSkillsViewActive?: boolean;
+  /** 已发现的技能总数（用于在底部技能按钮旁轻量展示） */
+  skillsCount?: number;
+  /** 打开全画布「技能」管理工作台 */
+  onOpenSkillsManager?: () => void;
   /** 当前工作区是否为 Git 仓库（用于显示独立 Worktree 并发新建按钮） */
   isGitRepo?: boolean;
   /** 在 D 盘独立 Git Worktree 中新建隔离并发任务 */
@@ -105,6 +112,9 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
   onArchiveSession,
   onDeleteSession,
   onOpenSettings,
+  isSkillsViewActive = false,
+  skillsCount = 0,
+  onOpenSkillsManager,
   isGitRepo = false,
   onNewWorktreeSession,
   onOpenCommandPalette,
@@ -623,8 +633,32 @@ export const SessionSidebar: React.FC<SessionSidebarProps> = ({
         </div>
       </div>
 
-      {/* 4. 侧栏底部：干净纯粹的单行“设置”入口 */}
-      <div className="p-2 border-t border-[#ECECEE]">
+      {/* 4. 侧栏底部：完整「技能」管理入口 + 纯净「设置」入口 */}
+      <div className="p-2 border-t border-[#ECECEE] space-y-0.5">
+        {onOpenSkillsManager && (
+          <button
+            type="button"
+            data-sidebar-skills-btn="true"
+            onClick={onOpenSkillsManager}
+            className={`w-full h-8 px-2.5 rounded-lg text-[12.5px] flex items-center justify-between transition-colors cursor-pointer ${
+              isSkillsViewActive
+                ? 'bg-[#EAECEF] text-[#18181B] font-medium'
+                : 'text-zinc-600 hover:bg-zinc-200/45 hover:text-zinc-900'
+            }`}
+            title="管理本地、跨 Agent 共享库与 Git 技能（Skill 技能库）"
+          >
+            <span className="inline-flex items-center gap-2">
+              <Layers className="w-3.5 h-3.5 text-zinc-500" />
+              <span>技能</span>
+            </span>
+            {skillsCount > 0 && (
+              <span className="text-[10.5px] font-mono tabular-nums text-zinc-400">
+                {skillsCount}
+              </span>
+            )}
+          </button>
+        )}
+
         <button
           type="button"
           onClick={() => onOpenSettings('providers')}

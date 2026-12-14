@@ -18,9 +18,10 @@ import {
   MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
+  Sparkles,
 } from 'lucide-react';
 
-export type MainViewTab = 'chat' | 'trace';
+export type MainViewTab = 'chat' | 'trace' | 'skills';
 
 export interface TopHeaderProps {
   /** 当前活跃会话显示标题 */
@@ -39,6 +40,12 @@ export interface TopHeaderProps {
   gitChangedCount?: number;
   /** 右侧原生分支树抽屉是否展开 */
   isTreeOpen: boolean;
+  /** 右侧「能力」栏是否展开 */
+  isCapabilitiesOpen?: boolean;
+  /** 当前会话「能力」暂存/已启用的总项数 */
+  capabilitiesActiveCount?: number;
+  /** 右侧「能力」是否存在待发消息生效的暂存变更 */
+  hasCapabilitiesPending?: boolean;
   /** 当前执行轨迹步数（用于在「轨迹」标签旁轻量展示实时步数） */
   traceStepCount: number;
   /** 模型当前是否处于运行流式状态 */
@@ -55,6 +62,8 @@ export interface TopHeaderProps {
   onToggleGit?: () => void;
   /** 切换右侧原生分支树抽屉 */
   onToggleTree: () => void;
+  /** 切换右侧「能力」栏 */
+  onToggleCapabilities?: () => void;
   /** 导出当前会话为原生 HTML 档案 */
   onExportHtml: () => void;
   /** 打开设置中心指定标签页 */
@@ -70,6 +79,9 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   isGitOpen = false,
   gitChangedCount = 0,
   isTreeOpen,
+  isCapabilitiesOpen = false,
+  capabilitiesActiveCount = 0,
+  hasCapabilitiesPending = false,
   traceStepCount,
   isStreaming,
   hasMessages,
@@ -78,6 +90,7 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   onToggleBrowser,
   onToggleGit,
   onToggleTree,
+  onToggleCapabilities,
   onExportHtml,
   onOpenSettings,
 }) => {
@@ -228,6 +241,39 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
         >
           <GitBranch className="w-4 h-4" />
         </button>
+
+        {onToggleCapabilities && (
+          <button
+            type="button"
+            data-toggle-capabilities="true"
+            onClick={onToggleCapabilities}
+            className={`app-no-drag inline-flex items-center gap-1 h-7 px-2 rounded-md text-[12px] transition-colors cursor-pointer ${
+              isCapabilitiesOpen
+                ? 'bg-zinc-100 text-zinc-900 font-medium'
+                : 'text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900'
+            }`}
+            title={
+              hasCapabilitiesPending
+                ? '本会话「能力」有待发送生效的暂存变更（点击展开/收起）'
+                : isCapabilitiesOpen
+                  ? '收起右侧「能力」栏'
+                  : '展开右侧「能力」栏（按会话启用技能、工具与 MCP）'
+            }
+          >
+            <span className="relative inline-flex items-center">
+              <Sparkles className="w-3.5 h-3.5" />
+              {hasCapabilitiesPending && (
+                <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-amber-500" />
+              )}
+            </span>
+            <span>能力</span>
+            {capabilitiesActiveCount > 0 && (
+              <span className="text-[10.5px] font-mono tabular-nums text-zinc-600 font-medium">
+                {capabilitiesActiveCount}
+              </span>
+            )}
+          </button>
+        )}
 
         {hasMessages && (
           <button

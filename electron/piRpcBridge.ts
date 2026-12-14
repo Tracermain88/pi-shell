@@ -36,6 +36,12 @@ export interface BridgeRuntimeInfo {
   lastError?: string;
 }
 
+/** 启动单个 Pi RPC Worker 时可透传的纯原生 CLI 参数与环境变量（用于会话级隔离能力装载） */
+export interface PiRpcStartOptions {
+  extraCliArgs?: string[];
+  extraEnv?: Record<string, string>;
+}
+
 /** 挂起等待中的 RPC 请求承诺 */
 interface PendingRequest {
   commandType: string;
@@ -414,7 +420,11 @@ export class PiRpcBridge extends EventEmitter {
    * @param cwd         工作目录（Pi 读写文件和执行 bash 的根目录）
    * @param sessionPath 可选：启动时直接打开某个已有的原生 .jsonl 会话文件
    */
-  public async start(cwd?: string, sessionPath?: string): Promise<BridgeRuntimeInfo> {
+  public async start(
+    cwd?: string,
+    sessionPath?: string,
+    startOptions?: PiRpcStartOptions
+  ): Promise<BridgeRuntimeInfo> {
     await this.stop();
 
     const targetCwd = cwd && fs.existsSync(cwd) ? cwd : this.runtime.cwd;
@@ -432,15 +442,23 @@ export class PiRpcBridge extends EventEmitter {
     } else if (cwd) {
       this.lastSessionPath = undefined;
     }
+    if (Array.isArray(startOptions?.extraCliArgs) && startOptions.extraCliArgs.length > 0) {
+      args.push(...startOptions.extraCliArgs);
+    }
 
     this.stdoutBuffer = '';
     this.stdoutDecoder = new StringDecoder('utf8');
+
+    const childEnv: NodeJS.ProcessEnv = {
+      ...buildPiChildEnv(agentDir),
+      ...(startOptions?.extraEnv || {}),
+    };
 
     const isWinCmd = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(spec.command);
     const child = isWinCmd
       ? spawn(process.env.ComSpec || 'cmd.exe', buildWinCmdVerbatimArgs(spec.command, args), {
           cwd: targetCwd,
-          env: buildPiChildEnv(agentDir),
+          env: childEnv,
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,
           shell: false,
@@ -448,7 +466,7 @@ export class PiRpcBridge extends EventEmitter {
         })
       : spawn(spec.command, args, {
           cwd: targetCwd,
-          env: buildPiChildEnv(agentDir),
+          env: childEnv,
           stdio: ['pipe', 'pipe', 'pipe'],
           windowsHide: true,
           shell: false,

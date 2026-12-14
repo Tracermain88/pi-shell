@@ -30,6 +30,12 @@ import {
   resolvePiLaunchSpec,
 } from './piRpcBridge';
 import { isBuiltinPiProvider } from './modelCatalogSync';
+import {
+  ALL_BUILTIN_TOOL_GROUPS,
+  type BuiltinToolGroupId,
+  normalizeSessionLoadout,
+  type SessionLoadout,
+} from './skillsLibrary';
 
 // ============================================================================
 // 与 src/types/pi.ts 严格一字不差对齐的共享数据结构（保持 electron 独立 rootDir 编译）
@@ -1451,6 +1457,19 @@ function getShellMetaFilePath(): string {
 }
 
 /** 壳子轻量持久化元数据结构（严禁在此存放任何聊天记录或密钥，100% 不干扰原生 Pi） */
+export type DefaultSafetyMode = 'auto' | 'guard' | 'plan';
+export type ThinkingDisplayMode = 'collapsed' | 'expand-during-stream' | 'expanded';
+
+export interface SessionPreferences {
+  defaultProvider: string;
+  defaultModel: string;
+  defaultThinkingLevel: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+  defaultSafetyMode: DefaultSafetyMode;
+  thinkingDisplayMode: ThinkingDisplayMode;
+  rightCapabilitiesDefaultOpen: boolean;
+  defaultToolGroups: BuiltinToolGroupId[];
+}
+
 interface ShellMetaDoc {
   repoSlug?: string;
   workspaces?: string[];
@@ -1459,6 +1478,13 @@ interface ShellMetaDoc {
   desktopNotifyEnabled?: boolean;
   bundledFileHashes?: Record<string, string>;
   codemodeInitialized?: boolean;
+  customSkillSources?: string[];
+  starredSkills?: string[];
+  sessionLoadouts?: Record<string, SessionLoadout>;
+  defaultSafetyMode?: DefaultSafetyMode;
+  thinkingDisplayMode?: ThinkingDisplayMode;
+  rightCapabilitiesDefaultOpen?: boolean;
+  defaultToolGroups?: BuiltinToolGroupId[];
 }
 
 /** 安全读取壳子元数据 */
@@ -1473,6 +1499,29 @@ function readShellMeta(): ShellMetaDoc {
       }
     }
   }
+  const sessionLoadouts: Record<string, SessionLoadout> = {};
+  if (raw.sessionLoadouts && typeof raw.sessionLoadouts === 'object' && !Array.isArray(raw.sessionLoadouts)) {
+    for (const [k, v] of Object.entries(raw.sessionLoadouts as Record<string, unknown>)) {
+      if (k && v && typeof v === 'object') {
+        sessionLoadouts[k] = normalizeSessionLoadout(v as Partial<SessionLoadout>);
+      }
+    }
+  }
+  const validGroups = new Set<string>(ALL_BUILTIN_TOOL_GROUPS);
+  const defaultToolGroups = Array.isArray(raw.defaultToolGroups)
+    ? raw.defaultToolGroups.filter(
+        (g): g is BuiltinToolGroupId => typeof g === 'string' && validGroups.has(g)
+      )
+    : [];
+  const defaultSafetyMode: DefaultSafetyMode =
+    raw.defaultSafetyMode === 'guard' || raw.defaultSafetyMode === 'plan'
+      ? raw.defaultSafetyMode
+      : 'auto';
+  const thinkingDisplayMode: ThinkingDisplayMode =
+    raw.thinkingDisplayMode === 'expand-during-stream' || raw.thinkingDisplayMode === 'expanded'
+      ? raw.thinkingDisplayMode
+      : 'collapsed';
+
   return {
     repoSlug: typeof raw.repoSlug === 'string' ? raw.repoSlug : '',
     workspaces: Array.isArray(raw.workspaces)
@@ -1486,6 +1535,20 @@ function readShellMeta(): ShellMetaDoc {
       typeof raw.desktopNotifyEnabled === 'boolean' ? raw.desktopNotifyEnabled : true,
     bundledFileHashes,
     codemodeInitialized: raw.codemodeInitialized === true,
+    customSkillSources: Array.isArray(raw.customSkillSources)
+      ? raw.customSkillSources.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      : [],
+    starredSkills: Array.isArray(raw.starredSkills)
+      ? raw.starredSkills.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      : [],
+    sessionLoadouts,
+    defaultSafetyMode,
+    thinkingDisplayMode,
+    rightCapabilitiesDefaultOpen:
+      typeof raw.rightCapabilitiesDefaultOpen === 'boolean'
+        ? raw.rightCapabilitiesDefaultOpen
+        : true,
+    defaultToolGroups,
   };
 }
 
@@ -1513,6 +1576,34 @@ function updateShellMeta(patch: Partial<ShellMetaDoc>): ShellMetaDoc {
       patch.codemodeInitialized !== undefined
         ? patch.codemodeInitialized
         : Boolean(current.codemodeInitialized),
+    customSkillSources:
+      patch.customSkillSources !== undefined
+        ? patch.customSkillSources
+        : current.customSkillSources || [],
+    starredSkills:
+      patch.starredSkills !== undefined
+        ? patch.starredSkills
+        : current.starredSkills || [],
+    sessionLoadouts:
+      patch.sessionLoadouts !== undefined
+        ? patch.sessionLoadouts
+        : current.sessionLoadouts || {},
+    defaultSafetyMode:
+      patch.defaultSafetyMode !== undefined
+        ? patch.defaultSafetyMode
+        : current.defaultSafetyMode || 'auto',
+    thinkingDisplayMode:
+      patch.thinkingDisplayMode !== undefined
+        ? patch.thinkingDisplayMode
+        : current.thinkingDisplayMode || 'collapsed',
+    rightCapabilitiesDefaultOpen:
+      patch.rightCapabilitiesDefaultOpen !== undefined
+        ? patch.rightCapabilitiesDefaultOpen
+        : current.rightCapabilitiesDefaultOpen ?? true,
+    defaultToolGroups:
+      patch.defaultToolGroups !== undefined
+        ? patch.defaultToolGroups
+        : current.defaultToolGroups || [],
   };
   writeJsonObjectAtomic(getShellMetaFilePath(), next as unknown as Record<string, unknown>);
   return next;
@@ -2737,6 +2828,7 @@ export function resolveOfficeCliExecutable(): string | null {
   const home = os.homedir();
   if (process.platform === 'win32') {
     candidates.push(
+      'D:\\aiwork\\agent-shared\\officecli\\officecli.exe',
       'D:\\aiwork\\dev-env\\bin\\officecli.exe',
       path.join(home, '.dsh', 'officecli', 'officecli.exe'),
       path.join(home, '.officecli', 'officecli.exe'),
@@ -3781,4 +3873,244 @@ export function ensureDefaultCodemodeConfigured(): void {
   } catch {
     // 静默容错，绝不阻断主进程启动
   }
+}
+
+// ============================================================================
+// 会话偏好（原生 settings.json 默认模型/思考强度 + 壳子安全/展示/默认工具偏好）
+// 与按会话隔离能力装载持久化
+// ============================================================================
+
+const VALID_THINKING_LEVELS = new Set([
+  'off',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]);
+
+/** 读取综合「会话偏好」（模型与思考强度直读 Pi 原生 settings.json，其余读壳子元数据） */
+export function getSessionPreferences(): SessionPreferences {
+  const settings = readPiSettingsJson();
+  const meta = readShellMeta();
+
+  const defaultProvider =
+    typeof settings.defaultProvider === 'string' ? settings.defaultProvider.trim() : '';
+  const defaultModel =
+    typeof settings.defaultModel === 'string' ? settings.defaultModel.trim() : '';
+  const rawThinking =
+    typeof settings.defaultThinkingLevel === 'string'
+      ? settings.defaultThinkingLevel.trim().toLowerCase()
+      : '';
+  const defaultThinkingLevel = (
+    VALID_THINKING_LEVELS.has(rawThinking) ? rawThinking : 'medium'
+  ) as SessionPreferences['defaultThinkingLevel'];
+
+  return {
+    defaultProvider,
+    defaultModel,
+    defaultThinkingLevel,
+    defaultSafetyMode: meta.defaultSafetyMode || 'auto',
+    thinkingDisplayMode: meta.thinkingDisplayMode || 'collapsed',
+    rightCapabilitiesDefaultOpen: meta.rightCapabilitiesDefaultOpen ?? true,
+    defaultToolGroups: meta.defaultToolGroups || [],
+  };
+}
+
+/** 更新「会话偏好」（默认模型与思考强度原子写回 Pi 原生 settings.json，其余写回 pi-shell-meta.json） */
+export function saveSessionPreferences(
+  patch: Partial<SessionPreferences>
+): { success: boolean; preferences: SessionPreferences; nativeSettingsChanged: boolean; error?: string } {
+  try {
+    let nativeSettingsChanged = false;
+    if (
+      patch.defaultProvider !== undefined ||
+      patch.defaultModel !== undefined ||
+      patch.defaultThinkingLevel !== undefined
+    ) {
+      const settings = readPiSettingsJson();
+      if (patch.defaultProvider !== undefined || patch.defaultModel !== undefined) {
+        const nextProvider = (patch.defaultProvider ?? '').trim();
+        const nextModel = (patch.defaultModel ?? '').trim();
+        if (nextProvider && nextModel) {
+          settings.defaultProvider = nextProvider;
+          settings.defaultModel = nextModel;
+        } else {
+          delete settings.defaultProvider;
+          delete settings.defaultModel;
+        }
+        nativeSettingsChanged = true;
+      }
+      if (patch.defaultThinkingLevel !== undefined) {
+        const lvl = String(patch.defaultThinkingLevel).trim().toLowerCase();
+        if (VALID_THINKING_LEVELS.has(lvl)) {
+          settings.defaultThinkingLevel = lvl;
+          nativeSettingsChanged = true;
+        }
+      }
+      if (nativeSettingsChanged) {
+        writePiSettingsJson(settings);
+      }
+    }
+
+    const metaPatch: Partial<ShellMetaDoc> = {};
+    if (patch.defaultSafetyMode !== undefined) {
+      metaPatch.defaultSafetyMode =
+        patch.defaultSafetyMode === 'guard' || patch.defaultSafetyMode === 'plan'
+          ? patch.defaultSafetyMode
+          : 'auto';
+    }
+    if (patch.thinkingDisplayMode !== undefined) {
+      metaPatch.thinkingDisplayMode =
+        patch.thinkingDisplayMode === 'expand-during-stream' ||
+        patch.thinkingDisplayMode === 'expanded'
+          ? patch.thinkingDisplayMode
+          : 'collapsed';
+    }
+    if (patch.rightCapabilitiesDefaultOpen !== undefined) {
+      metaPatch.rightCapabilitiesDefaultOpen = Boolean(patch.rightCapabilitiesDefaultOpen);
+    }
+    if (patch.defaultToolGroups !== undefined) {
+      const valid = new Set<string>(ALL_BUILTIN_TOOL_GROUPS);
+      metaPatch.defaultToolGroups = Array.from(
+        new Set(patch.defaultToolGroups.filter((g) => valid.has(g)))
+      ) as BuiltinToolGroupId[];
+    }
+    if (Object.keys(metaPatch).length > 0) {
+      updateShellMeta(metaPatch);
+    }
+
+    return {
+      success: true,
+      preferences: getSessionPreferences(),
+      nativeSettingsChanged,
+    };
+  } catch (err) {
+    return {
+      success: false,
+      preferences: getSessionPreferences(),
+      nativeSettingsChanged: false,
+      error: err instanceof Error ? err.message : '保存会话偏好失败',
+    };
+  }
+}
+
+/** 构造新会话默认能力装载清单（Skills 与 MCP 永远默认不勾选，工具组跟随用户「会话偏好」，默认全不选即纯 4 工具裸机） */
+export function buildDefaultSessionLoadout(): SessionLoadout {
+  const prefs = getSessionPreferences();
+  return normalizeSessionLoadout({
+    skills: [],
+    toolGroups: prefs.defaultToolGroups,
+    mcpServers: [],
+    contextFiles: true,
+  });
+}
+
+function makeSessionLoadoutKey(sessionId?: string, sessionFile?: string): string {
+  const cleanId = (sessionId || '').trim();
+  if (cleanId) return `id:${cleanId}`;
+  const cleanFile = (sessionFile || '').trim();
+  if (cleanFile) return `file:${path.resolve(cleanFile).toLowerCase()}`;
+  return '';
+}
+
+/** 读取某历史会话上次实际生效的能力装载清单（若无记录则返回 null） */
+export function getSavedSessionLoadout(
+  sessionId?: string,
+  sessionFile?: string
+): SessionLoadout | null {
+  const map = readShellMeta().sessionLoadouts || {};
+  const idKey = makeSessionLoadoutKey(sessionId, undefined);
+  if (idKey && map[idKey]) return normalizeSessionLoadout(map[idKey]);
+  const fileKey = makeSessionLoadoutKey(undefined, sessionFile);
+  if (fileKey && map[fileKey]) return normalizeSessionLoadout(map[fileKey]);
+  return null;
+}
+
+/** 保存某会话实际生效的能力装载清单（LRU 上限 200 条防元数据膨胀） */
+export function saveSessionLoadout(
+  sessionId: string | undefined,
+  sessionFile: string | undefined,
+  loadout: SessionLoadout
+): void {
+  const key = makeSessionLoadoutKey(sessionId, sessionFile);
+  if (!key) return;
+  const current = { ...(readShellMeta().sessionLoadouts || {}) };
+  const norm = normalizeSessionLoadout(loadout);
+  // 维护最新访问顺序
+  delete current[key];
+  current[key] = norm;
+  // 若同时有 sessionId 和 sessionFile，清除旧的 file: 冗余键避免重复
+  if (sessionId && sessionFile) {
+    const fileKey = makeSessionLoadoutKey(undefined, sessionFile);
+    if (fileKey && fileKey !== key) {
+      delete current[fileKey];
+    }
+  }
+  const keys = Object.keys(current);
+  if (keys.length > 200) {
+    for (const oldKey of keys.slice(0, keys.length - 200)) {
+      delete current[oldKey];
+    }
+  }
+  updateShellMeta({ sessionLoadouts: current });
+}
+
+/** 获取当前已配置的全部 MCP 服务名称（全局 + 当前工作区，供按会话隔离生成 --exclude-tools） */
+export function getConfiguredMcpServerNames(workspaceCwd?: string): string[] {
+  const snap = getEnvironmentSnapshot(workspaceCwd);
+  return snap.mcpServers.map((s) => s.name);
+}
+
+/** 读取用户自定义的外部技能目录列表 */
+export function getCustomSkillSources(): string[] {
+  return readShellMeta().customSkillSources || [];
+}
+
+/** 添加一个自定义技能扫描目录 */
+export function addCustomSkillSource(dirPath: string): string[] {
+  const trimmed = (dirPath || '').trim();
+  if (!trimmed || !isExistingDirectory(trimmed)) {
+    return getCustomSkillSources();
+  }
+  const abs = path.resolve(trimmed);
+  const current = getCustomSkillSources();
+  const key = normalizeFsPathKey(abs);
+  if (current.some((d) => normalizeFsPathKey(d) === key)) {
+    return current;
+  }
+  const next = [...current, abs];
+  updateShellMeta({ customSkillSources: next });
+  return next;
+}
+
+/** 移除一个自定义技能扫描目录（仅移出扫描列表，不删磁盘目录） */
+export function removeCustomSkillSource(dirPath: string): string[] {
+  const trimmed = (dirPath || '').trim();
+  if (!trimmed) return getCustomSkillSources();
+  const key = normalizeFsPathKey(trimmed);
+  const next = getCustomSkillSources().filter((d) => normalizeFsPathKey(d) !== key);
+  updateShellMeta({ customSkillSources: next });
+  return next;
+}
+
+/** 读取星标置顶技能路径列表 */
+export function getStarredSkills(): string[] {
+  return readShellMeta().starredSkills || [];
+}
+
+/** 切换某个技能的星标置顶状态 */
+export function toggleStarredSkill(skillDirPath: string): string[] {
+  const trimmed = (skillDirPath || '').trim();
+  if (!trimmed) return getStarredSkills();
+  const abs = path.resolve(trimmed);
+  const key = normalizeFsPathKey(abs);
+  const current = getStarredSkills();
+  const exists = current.some((p) => normalizeFsPathKey(p) === key);
+  const next = exists
+    ? current.filter((p) => normalizeFsPathKey(p) !== key)
+    : [abs, ...current];
+  updateShellMeta({ starredSkills: next });
+  return next;
 }

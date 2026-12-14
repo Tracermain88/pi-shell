@@ -181,8 +181,22 @@ export default function (pi: ExtensionAPI) {
   let modeBeforePlan: "auto" | "guard" = "auto";
   let savedFullTools: string[] | null = null;
 
-  /** 构造完整可写默认工具集兜底，确保任何历史残缺快照或重开会话绝不会永久丢失写/命令工具 */
+  /** 构造完整可写默认工具集兜底，确保任何历史残缺快照或重开会话绝不会永久丢失写/命令工具（同时尊重会话级 --exclude-tools） */
   const buildFallbackFullTools = (): string[] => {
+    const excludedSet = new Set(
+      String(process.env.PI_SHELL_EXCLUDED_TOOLS || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+    );
+    const isExcluded = (toolName: string) => {
+      if (excludedSet.has(toolName)) return true;
+      for (const pat of excludedSet) {
+        if (pat.endsWith("*") && toolName.startsWith(pat.slice(0, -1))) return true;
+      }
+      return false;
+    };
+
     const rawDefault = pi.getSettings()?.defaultTools;
     const usePowerShell =
       Array.isArray(rawDefault) &&
@@ -191,9 +205,10 @@ export default function (pi: ExtensionAPI) {
     const baseBuiltins = ["read", usePowerShell ? "powershell" : "bash", "edit", "write"];
 
     const allTools = pi.getAllTools();
-    const hasDeferred = allTools.some((t) => t.exposure === "deferred");
+    const hasDeferred = allTools.some((t) => t.exposure === "deferred" && !isExcluded(t.name));
     const extDirect = allTools
       .filter((t) => {
+        if (isExcluded(t.name)) return false;
         if (CORE_BUILTIN_TOOLS.has(t.name)) return false;
         if (t.name === "codemode") return false;
         if (t.name === "tool_search") return hasDeferred;
@@ -201,7 +216,7 @@ export default function (pi: ExtensionAPI) {
       })
       .map((t) => t.name);
 
-    const active = pi.getActiveTools();
+    const active = pi.getActiveTools().filter((name) => !isExcluded(name));
     return Array.from(new Set([...baseBuiltins, ...active, ...extDirect]));
   };
 
@@ -292,8 +307,21 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
-    currentMode = "auto";
-    modeBeforePlan = "auto";
+    // 读取新会话默认安全权限偏好（由 Pi Shell 「设置 → 会话偏好」透传，历史会话分支记录优先级始终更高）
+    const envDefaultRaw = String(process.env.PI_SHELL_DEFAULT_MODE || "auto").trim().toLowerCase();
+    const envDefaultMode: SafetyMode =
+      envDefaultRaw === "guard" || envDefaultRaw === "plan" ? envDefaultRaw : "auto";
+
+    if (envDefaultMode === "plan") {
+      currentMode = "auto";
+      modeBeforePlan = "auto";
+      savedFullTools = null;
+      applyMode("plan", ctx, { persist: false });
+      return;
+    }
+
+    currentMode = envDefaultMode;
+    modeBeforePlan = envDefaultMode === "guard" ? "guard" : "auto";
     savedFullTools = null;
     // 自愈兜底：若旧版会话在 Plan 模式下落盘了只读工具集但未记录 custom entry，自动恢复完整读写工具
     if (!hasAnyWriteTool(pi.getActiveTools())) {

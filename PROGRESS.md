@@ -3,8 +3,8 @@
 > 新开对话时只需发：`先读 @README.md 和 @PROGRESS.md，接着往下开发` 即可无感续接。
 
 ## 📍 当前所处阶段
-- **当前版本**：`v1.4.0`（本地开发主线已含第二十一阶段：右侧文件预览抽屉原生支持 `.docx`/`.xlsx`/`.pptx` 沙箱预览，待后续统一发版推送）
-- **阶段状态**：✅ **第二十一阶段（右侧文件预览抽屉基于本地 OfficeCLI 沙箱直览 `.docx` / `.xlsx` / `.pptx`）** 已完成开发并通过真实中文 Office 文档端到端与视觉截图验收！
+- **当前版本**：`v1.4.0`（本地开发主线已含第二十一、二十二阶段：Office 文档预览 + D 盘跨 Agent 共享技能库 + 右侧延迟生效「能力」栏 + 左侧「技能」管理页 + 设置「会话偏好」，待后续统一发版推送）
+- **阶段状态**：✅ **第二十二阶段（OfficeCLI 迁 D 盘共享 + 左侧「技能」管理页 + 右侧延迟生效可拖拽「能力」栏 + 设置「会话偏好」）** 已完成开发并通过真实 Pi RPC 与 1280×820 全链路视觉验收！
 
 ---
 
@@ -285,6 +285,20 @@
   - 在 `FilePreviewDrawer` 中通过隔离 `<iframe sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={data.htmlContent} />`（严禁 `allow-same-origin` / `allow-top-navigation` / `allow-popups`）完整呈现 Word 版面、Excel 多 Sheet 切换与 PPT 幻灯片翻页，避免双重滚动条，并在抽屉顶栏提供 `全屏` 按钮进入 `92vw × 88vh` 沉浸灯箱（支持捕获阶段 `Esc` 优先关闭）；
   - `FileCard.tsx` 为 Word（蓝）、Excel（绿）、PPT（橙）补充专属文件图标色标，`MarkdownRenderer.tsx` 放行 `docx|xlsx|pptx` 带路径分隔符行内路径点击即预览；
   - 通过真实中文 `.docx` / `.xlsx` / `.pptx` 全流程自动化与截图验收（`QA_OFFICE_PREVIEW_PASS=true`、`Overflow: 0`、`ConsoleErrors: 0`、`PageErrors: 0`）及核心回归全绿（`QA_UPSTREAM_AND_NATIVE_PLUGINS_PASS=true`、`AUDIT_FIXES_ALL_PASS=true`）。
+
+### 第二十二阶段：OfficeCLI 迁 D 盘跨 Agent 共享、左侧「技能」库、右侧延迟生效「能力」栏与「会话偏好」
+- [x] **OfficeCLI 与 11 个官方技能无损迁移至 D 盘跨 Agent 共享底座（`D:\aiwork\agent-shared\`）**：
+  - 将 `officecli.exe`（v1.0.163）、`gates.py`/`gates.cmd`、`schema_fix.py` 与全部 11 个官方技能（含新补装的 `morph-ppt-3d`）统一迁至 `D:\aiwork\agent-shared\officecli\` 与 `D:\aiwork\agent-shared\skills\`，顺手清理 C 盘 `33.5MB` 旧版 `officecli.exe.old` 备份；
+  - 通过 Windows 原生 NTFS 目录联接（`mklink /J`，占 C 盘 0 字节）、用户级 `PATH`、WindowsApps 垫片与 `.dsh\AGENTS.md` 路径更新实现 100% DSH 保活与全 Agent 单一事实源共享；同步将 `resolveOfficeCliExecutable()` 首位优先级切至 D 盘路径。
+- [x] **纯原生按会话隔离装载与防误触延迟生效后端（`electron/skillsLibrary.ts` / `piRpcBridge.ts` / `piWorkerPool.ts` / `updaterAndAuth.ts` / `templates/extensions/safety-and-plan.ts`）**：
+  - 100% 走 Pi 官方原生 CLI 参数（`--no-skills --skill <path>`、`--exclude-tools`、`--tools +codemode`、`--no-mcp`、`--no-context-files`），零全局配置污染、支持多会话独立记忆各自装载清单；
+  - `skillsLibrary.ts` 自动聚合 D 盘共享库、Pi 内置、`pi-plugins`、当前工作区与自定义外部目录，精确估算目录/正文 Token 与附属资源数，智能将 OfficeCLI 11 项归组并凸显 `officecli` 总纲单入口（`~97 tok`），支持在线编辑、空白新建、Git 零 `shell: true` 克隆与回收站安全删除；
+  - `safety-and-plan.ts` 支持读取新会话默认安全权限（`PI_SHELL_DEFAULT_MODE`）并在只读兜底恢复时尊重会话级 `PI_SHELL_EXCLUDED_TOOLS`。
+- [x] **三栏可拖拽「能力」栏 + 左侧「技能」管理工作台 + 设置「会话偏好」（`CapabilitiesPanel.tsx` / `SkillsManagerView.tsx` / `SessionSidebar.tsx` / `TopHeader.tsx` / `SettingsModal.tsx` / `MessageList.tsx` / `App.tsx`）**：
+  - 右侧新增可拖拽调宽与一键折展的 **`能力`** 第 3 栏（独立记忆 `260px` 轻面板宽度与 `540px` 宽内容抽屉宽度），默认全部不勾选（100% 纯 4 工具裸机）；勾选后立即呈现「已暂存 · 发送消息后生效」提示与「还原」按钮，误触取消 0 重启 0 缓存损耗，发出消息瞬间才按需启动；
+  - 左侧栏底部新增 **`技能`** 全画布双栏管理页（搜索、来源筛选、套件折叠、星标置顶、在线预览/编辑 `SKILL.md`、导入与来源目录管理），进入技能页时自动隐藏右侧能力栏以释放全宽阅读空间；
+  - `设置 → 常规` 新增对标 DSH 风格的 **「会话偏好」** 卡片：新会话默认模型（直写原生 `settings.json`）、新会话默认思考强度（直写 `defaultThinkingLevel`）、会话默认权限（`全自动 / 安全护栏 / 只读规划`）、思考与步骤展示（`简洁折叠 / 过程展开答完收起 / 保持展开`）、右侧能力栏默认展开状态及新会话默认内置工具基线；
+  - 通过全部端到端与回归验证（`ALL_SKILLS_CAPABILITIES_PREFS_QA_PASS=true`、`QA_OFFICE_PREVIEW_PASS=true`、`QA_UPSTREAM_AND_NATIVE_PLUGINS_PASS=true`，0 报错、0 溢出）。
 
 ---
 
