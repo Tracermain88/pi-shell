@@ -530,6 +530,15 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
   const modelDisplay = loadout.identity.modelId || loadout.identity.modelName || '未选模型';
   const thinkingDisplay = loadout.identity.thinkingLevel || 'off';
   const workspaceShort = shortPathBase(loadout.identity.cwd);
+  const loadoutSummaryMeta = [
+    loadout.ruleFiles.length > 0 ? `规矩 ${loadout.ruleFiles.length}` : '',
+    loadout.activeTools.length > 0 ? `工具 ${loadout.activeTools.length}` : '',
+    loadout.skills.length > 0 ? `技能 ${litSkillCount}/${loadout.skills.length}` : '未挂载技能',
+    loadout.mcpServers.length > 0 ? `MCP ${loadout.mcpServers.length}` : '未挂载外部 MCP',
+    workspaceShort || '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
 
   /** 扁平行选中态通用样式：柔和浅灰底 + 左侧 2px 深墨色竖条（Linear/Antigravity 克制高亮） */
   const flatRowClasses = (isSelected: boolean, extraPadding = 'pl-8 pr-4 py-[7px]') =>
@@ -1224,9 +1233,7 @@ export const TraceStorylineList: React.FC<TraceStorylineListProps> = ({
               </span>
               <span className="text-zinc-300 shrink-0 hidden md:inline">·</span>
               <span className="text-[11px] text-zinc-400 truncate hidden md:inline">
-                规矩 {loadout.ruleFiles.length} · 工具 {loadout.activeTools.length} · 技能{' '}
-                {litSkillCount}/{loadout.skills.length}
-                {workspaceShort ? ` · ${workspaceShort}` : ''}
+                {loadoutSummaryMeta}
               </span>
             </div>
 

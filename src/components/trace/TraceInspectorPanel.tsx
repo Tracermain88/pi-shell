@@ -577,11 +577,11 @@ const LoadoutOverviewBlock: React.FC<{
             遵守的规矩 (AGENTS.md)
           </span>
           <span className="text-[11px] text-zinc-400">
-            {loadout.ruleFiles.length > 0 ? `${loadout.ruleFiles.length} 份` : '未配置'}
+            {loadout.ruleFiles.length > 0 ? `${loadout.ruleFiles.length} 份` : '未加载'}
           </span>
         </div>
         {loadout.ruleFiles.length === 0 ? (
-          <p className="text-[11.5px] text-zinc-400">未检测到全局或项目规矩文件。</p>
+          <p className="text-[11.5px] text-zinc-400">本会话未加载全局或项目规矩文件。</p>
         ) : (
           <div className="space-y-1">
             {loadout.ruleFiles.map((rule) => (
@@ -626,16 +626,30 @@ const LoadoutOverviewBlock: React.FC<{
             工具箱与 MCP
           </span>
           <span className="text-[11px] text-zinc-400">
-            内置 {loadout.toolGroups.builtin.length}
-            {loadout.toolGroups.mcp.length > 0 ? ` · MCP ${loadout.toolGroups.mcp.length}` : ''}
-            {loadout.toolGroups.extension.length > 0
-              ? ` · 扩展 ${loadout.toolGroups.extension.length}`
-              : ''}
+            {loadout.activeTools.length > 0 ? (
+              <>
+                内置 {loadout.toolGroups.builtin.length}
+                {sortedMcps.length > 0 ? ` · MCP ${sortedMcps.length}` : ''}
+                {loadout.toolGroups.extension.length > 0
+                  ? ` · 扩展 ${loadout.toolGroups.extension.length}`
+                  : ''}
+              </>
+            ) : sortedMcps.length > 0 ? (
+              `MCP ${sortedMcps.length}`
+            ) : (
+              '未挂载外部 MCP'
+            )}
           </span>
         </div>
         {sortedMcps.length === 0 ? (
           <p className="text-[11.5px] text-zinc-400">
-            已装备 {loadout.toolGroups.builtin.length} 个 Pi 内置基础工具，未挂载外部 MCP。
+            {loadout.activeTools.length > 0
+              ? `已装备 ${loadout.toolGroups.builtin.length} 个内置工具${
+                  loadout.toolGroups.extension.length > 0
+                    ? `、${loadout.toolGroups.extension.length} 个扩展工具`
+                    : ''
+                }，未挂载外部 MCP。`
+              : '未挂载外部 MCP（发送首条消息后将记录完整工具清单）。'}
           </p>
         ) : (
           <div className="space-y-1">
@@ -690,11 +704,15 @@ const LoadoutOverviewBlock: React.FC<{
             技能包 (Skills)
           </span>
           <span className="text-[11px] text-zinc-400">
-            已点亮 {litSkillCount} / 共 {loadout.skills.length}
+            {loadout.skills.length > 0
+              ? `已点亮 ${litSkillCount} / 共 ${loadout.skills.length}`
+              : '未挂载技能'}
           </span>
         </div>
         {sortedSkills.length === 0 ? (
-          <p className="text-[11.5px] text-zinc-400">暂未发现已安装的 Skills 指南包。</p>
+          <p className="text-[11.5px] text-zinc-400">
+            未挂载技能（可在右侧「能力」栏按需开启）。
+          </p>
         ) : (
           <div className="flex flex-wrap gap-1.5">
             {sortedSkills.map((sk) => {

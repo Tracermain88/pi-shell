@@ -3,8 +3,8 @@
 > 新开对话时只需发：`先读 @README.md 和 @PROGRESS.md，接着往下开发` 即可无感续接。
 
 ## 📍 当前所处阶段
-- **当前版本**：`v1.4.0`（本地开发主线已含第二十一、二十二阶段：Office 文档预览 + D 盘跨 Agent 共享技能库 + 右侧延迟生效「能力」栏 + 左侧「技能」管理页 + 设置「会话偏好」，待后续统一发版推送）
-- **阶段状态**：✅ **第二十二阶段（OfficeCLI 迁 D 盘共享 + 左侧「技能」管理页 + 右侧延迟生效可拖拽「能力」栏 + 设置「会话偏好」）** 已完成开发并通过真实 Pi RPC 与 1280×820 全链路视觉验收！
+- **当前版本**：`v1.4.0`（本地开发主线已含第二十一~二十三阶段：Office 文档预览 + D 盘跨 Agent 共享技能库 + 动态轨迹真值同步修复 + 极简能力栏与技能页，待后续统一发版推送）
+- **阶段状态**：✅ **第二十三阶段（动态轨迹真值同步修复 + 极简能力栏/技能页重构 + DeepSeek Flash & Carbon 双模型蜂群评审复验）** 已通过 `RE_AUDIT_PASS=true`（0 P0 / 0 P1 / 0 P2）全量验收！
 
 ---
 
@@ -299,6 +299,18 @@
   - 左侧栏底部新增 **`技能`** 全画布双栏管理页（搜索、来源筛选、套件折叠、星标置顶、在线预览/编辑 `SKILL.md`、导入与来源目录管理），进入技能页时自动隐藏右侧能力栏以释放全宽阅读空间；
   - `设置 → 常规` 新增对标 DSH 风格的 **「会话偏好」** 卡片：新会话默认模型（直写原生 `settings.json`）、新会话默认思考强度（直写 `defaultThinkingLevel`）、会话默认权限（`全自动 / 安全护栏 / 只读规划`）、思考与步骤展示（`简洁折叠 / 过程展开答完收起 / 保持展开`）、右侧能力栏默认展开状态及新会话默认内置工具基线；
   - 通过全部端到端与回归验证（`ALL_SKILLS_CAPABILITIES_PREFS_QA_PASS=true`、`QA_OFFICE_PREVIEW_PASS=true`、`QA_UPSTREAM_AND_NATIVE_PLUGINS_PASS=true`，0 报错、0 溢出）。
+
+### 第二十三阶段：动态轨迹真值同步修复、极简能力/技能页瘦身与 DeepSeek Flash + Carbon 双模型闭环审查
+- [x] **彻底修复轨迹面板「开局装配」静态写死不随能力动态同步的 Bug（`src/utils/sessionTraceBuilder.ts` / `TraceInspectorPanel.tsx` / `TraceStorylineList.tsx`）**：
+  - 有持久化 `message: system` 时，Skills 严格从重放后的 `sections.skills` XML（`<skill><name/description/location>`）解析，MCP 严格合并 `sections.mcp_servers`、`sections.codemode`（兼容 `+codemode` 默认常开时 `mcp` 扩展删除 `mcp_servers` 仅留 `codemode` 段落的上游机制）与活跃 `mcp` 工具，Rule Files 严格匹配 `sections.project_context`（先 XML 反转义再完整路径归一化防同名 `AGENTS.md` 误判）；
+  - 0 消息新会话按 `committedLoadout` 过滤展示；增强 `matchSkillNameNormalized()` 确保 `read` 读取 `D:\aiwork\agent-shared\skills\officecli\SKILL.md` 等跨目录共享技能精准点亮命中计数；支持中途热切换动态更新。
+- [x] **5 组内置工具恢复默认常开（仅 `~1.4K tok` / 90% 走缓存）与界面极致减噪（`electron/skillsLibrary.ts` / `updaterAndAuth.ts` / `CapabilitiesPanel.tsx` / `SkillsManagerView.tsx` / `SettingsModal.tsx` / `App.tsx`）**：
+  - 实测 `web / browser / codemode / subagent / interactive` 合计仅 ~1.4K tok 且由模型按需自主触发，彻底移除右侧栏「内置工具 (0/5)」与设置「新会话默认内置工具」冗余项；
+  - 右侧「能力」栏瘦身为紧凑单行 Skills + MCP 按需开关（无暂存变更时隐藏状态条，保留延迟至发消息生效的防误触保缓存机制）；
+  - 左侧「技能」页将 3 层顶栏合并为唯一 48px 顶栏，左栏改为去冗余药丸的扁平列表，右栏阅读预览自动剥离顶部 YAML Frontmatter（含 BOM 与 `---` 水平线保护，编辑态完整保留）并将共享库提示缩为内联 `DSH 共享` 徽章。
+- [x] **DeepSeek Flash (`deepseek/deepseek-flash`) + Carbon (`gemini-4-carbon-high`) 双模型蜂群独立评审与第 2 轮复验清零**：
+  - 联手查出并 100% 根除 4 个真 P1（`+codemode` 下勾选 MCP 轨迹漏显、含连字符 MCP 服务名排除按上游 `pi-mcp` 规则清洗为 `_`、`SkillsManagerView` 快切 `loadDetail` 异步竞态、`App.handleSendPrompt` `applySessionLoadout` 前置于 Git 检查点并补 `sessionGen` 与暂存快照保护）+ 4 个 P2（通知跳会话同步装载、`stagedDirtyRef` 移入 `useEffect` 与函数式清空、`FRONTMATTER_RE` 防误吞与空筛选回退、规则路径 XML 反转义）；
+  - 第 2 轮 Carbon 复验 `RE_AUDIT_PASS=true`（0 P0 / 0 P1 / 0 P2，全量构建与 1280×820 5 场景截图 0 报错、0 溢出）。
 
 ---
 

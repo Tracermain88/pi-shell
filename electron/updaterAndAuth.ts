@@ -3996,12 +3996,14 @@ export function saveSessionPreferences(
   }
 }
 
-/** 构造新会话默认能力装载清单（Skills 与 MCP 永远默认不勾选，工具组跟随用户「会话偏好」，默认全不选即纯 4 工具裸机） */
+/**
+ * 构造新会话默认能力装载清单：
+ * 默认不挂任何外部 Skill 与 MCP，但 5 组内置工具（合计约 1.4K tok）全部常开、由模型按需自选。
+ */
 export function buildDefaultSessionLoadout(): SessionLoadout {
-  const prefs = getSessionPreferences();
   return normalizeSessionLoadout({
     skills: [],
-    toolGroups: prefs.defaultToolGroups,
+    toolGroups: [...ALL_BUILTIN_TOOL_GROUPS],
     mcpServers: [],
     contextFiles: true,
   });

@@ -76,17 +76,26 @@ const DEFAULT_CAPABILITIES_WIDTH = 260;
 const DEFAULT_RIGHT_DRAWER_WIDTH = 360;
 const DEFAULT_WIDE_DRAWER_WIDTH = 540;
 
+const ALL_BUILTIN_TOOL_GROUP_IDS: SessionLoadout['toolGroups'] = [
+  'web',
+  'browser',
+  'codemode',
+  'subagent',
+  'interactive',
+];
+
+/** 5 组内置工具默认全部常开；仅 Skills / MCP 默认不挂载 */
 const EMPTY_LOADOUT: SessionLoadout = {
   skills: [],
-  toolGroups: [],
+  toolGroups: ALL_BUILTIN_TOOL_GROUP_IDS,
   mcpServers: [],
   contextFiles: true,
 };
 
+/** 与 electron/skillsLibrary.ts 的 getSessionLoadoutSignature 保持一致：仅关注 skills / mcpServers / contextFiles */
 function computeLoadoutSig(loadout: SessionLoadout): string {
   return JSON.stringify({
     s: [...loadout.skills].map((p) => p.trim().replace(/\//g, '\\').toLowerCase()).sort(),
-    t: [...loadout.toolGroups].sort(),
     m: [...loadout.mcpServers].sort(),
     c: Boolean(loadout.contextFiles),
   });
@@ -358,18 +367,22 @@ export function App() {
     },
     [api]
   );
+  /** 始终指向最新 syncActiveLoadoutFromBackend，供长生命周期事件监听（如桌面通知跳转）防闭包过时 */
+  const syncActiveLoadoutFromBackendRef = useRef(syncActiveLoadoutFromBackend);
+  syncActiveLoadoutFromBackendRef.current = syncActiveLoadoutFromBackend;
 
-  const hasCapabilitiesPending = useMemo(() => {
-    const dirty = computeLoadoutSig(stagedLoadout) !== computeLoadoutSig(committedLoadout);
-    stagedDirtyRef.current = dirty;
-    return dirty;
-  }, [stagedLoadout, committedLoadout]);
+  const hasCapabilitiesPending = useMemo(
+    () => computeLoadoutSig(stagedLoadout) !== computeLoadoutSig(committedLoadout),
+    [stagedLoadout, committedLoadout]
+  );
+  // 在提交阶段同步脏标记 ref（避免在 useMemo 渲染期写 ref 的副作用）
+  useEffect(() => {
+    stagedDirtyRef.current = hasCapabilitiesPending;
+  }, [hasCapabilitiesPending]);
 
+  // 仅统计真正的按需外挂（Skills + MCP），内置工具默认常开不计入
   const capabilitiesActiveCount = useMemo(
-    () =>
-      stagedLoadout.skills.length +
-      stagedLoadout.toolGroups.length +
-      stagedLoadout.mcpServers.length,
+    () => stagedLoadout.skills.length + stagedLoadout.mcpServers.length,
     [stagedLoadout]
   );
 
@@ -830,6 +843,8 @@ export function App() {
             });
             setRuntime(info);
             await syncFullSessionRef.current(info.cwd);
+            // 强制以目标会话真实生效的能力清单重置暂存态，防止原会话未发送的暂存改动串入
+            await syncActiveLoadoutFromBackendRef.current(true);
           }
         } catch {
           // 忽略偶发跳转异常
@@ -1669,13 +1684,41 @@ export function App() {
             ))
       );
 
+      // 本轮实际生效的会话 ID（能力变更重启 0 消息新会话时可能换新 sessionId，检查点须绑定刷新后的 ID）
+      let effectiveSessionId: string | undefined = sessionState?.sessionId;
+
+      // 延迟生效核心：仅当用户实际发出普通消息且右侧「能力」栏存在待生效暂存改动时，才按原生参数启动/热接管当前会话 Worker，
+      // 彻底杜绝误触开关导致 Prompt 缓存失效或产生无谓开销。
+      // 先于 Git 检查点执行，确保检查点绑定的是重启后的真实会话 ID。
+      if (!isExtensionSlashCmd && hasCapabilitiesPending && api.applySessionLoadout) {
+        const genBeforeApply = sessionGenRef.current;
+        const appliedSig = computeLoadoutSig(stagedLoadout);
+        const applied = await api.applySessionLoadout(stagedLoadout, {
+          cwd: runtime.cwd,
+          sessionPath: sessionState?.sessionFile,
+          sessionId: sessionState?.sessionId,
+          title: activeSessionTitle,
+        });
+        // await 期间用户已切换/新建会话：立即早退，绝不污染新会话的运行时与能力状态
+        if (genBeforeApply !== sessionGenRef.current) return;
+        setRuntime(applied.runtime);
+        setCommittedLoadout(applied.loadout);
+        // 仅当 await 期间用户未再改动暂存时才覆盖，保留等待期间的新勾选
+        setStagedLoadout((prev) => (computeLoadoutSig(prev) === appliedSig ? applied.loadout : prev));
+        if (applied.reloaded) {
+          const [freshSt, freshCmds] = await Promise.all([
+            api.sendCommand<PiSessionState>({ type: 'get_state' }).catch(() => null),
+            api.sendCommand<{ commands: PiSlashCommand[] }>({ type: 'get_commands' }).catch(() => null),
+          ]);
+          if (genBeforeApply !== sessionGenRef.current) return;
+          if (freshSt) setSessionState(freshSt);
+          if (freshCmds?.commands) setCommands(freshCmds.commands);
+          effectiveSessionId = freshSt?.sessionId || effectiveSessionId;
+        }
+      }
+
       // 在 Git 仓库内发送对话前等待拍完零污染代码快照（限 1.8s 防大仓卡顿；纯扩展控制指令如 /mode 跳过拍快照）
-      if (
-        !isExtensionSlashCmd &&
-        gitStatus?.isGitRepo &&
-        sessionState?.sessionId &&
-        api.createGitCheckpoint
-      ) {
+      if (!isExtensionSlashCmd && gitStatus?.isGitRepo && effectiveSessionId && api.createGitCheckpoint) {
         const gen = sessionGenRef.current;
         const turnIndex = messages.filter((m) => m.role === 'user').length;
         const cleanPreview = message
@@ -1686,7 +1729,7 @@ export function App() {
           const cp = await Promise.race([
             api.createGitCheckpoint({
               cwd: runtime.cwd,
-              sessionId: sessionState.sessionId,
+              sessionId: effectiveSessionId,
               promptPreview: cleanPreview,
               turnIndex,
             }),
@@ -1697,29 +1740,6 @@ export function App() {
           }
         } catch {
           // 快照失败不阻断正常提问
-        }
-      }
-
-      // 延迟生效核心：仅当用户实际发出普通消息且右侧「能力」栏存在待生效暂存改动时，才按原生参数启动/热接管当前会话 Worker，
-      // 彻底杜绝误触开关导致 Prompt 缓存失效或产生无谓开销
-      if (!isExtensionSlashCmd && hasCapabilitiesPending && api.applySessionLoadout) {
-        const applied = await api.applySessionLoadout(stagedLoadout, {
-          cwd: runtime.cwd,
-          sessionPath: sessionState?.sessionFile,
-          sessionId: sessionState?.sessionId,
-          title: activeSessionTitle,
-        });
-        setRuntime(applied.runtime);
-        setCommittedLoadout(applied.loadout);
-        setStagedLoadout(applied.loadout);
-        stagedDirtyRef.current = false;
-        if (applied.reloaded) {
-          const [freshSt, freshCmds] = await Promise.all([
-            api.sendCommand<PiSessionState>({ type: 'get_state' }).catch(() => null),
-            api.sendCommand<{ commands: PiSlashCommand[] }>({ type: 'get_commands' }).catch(() => null),
-          ]);
-          if (freshSt) setSessionState(freshSt);
-          if (freshCmds?.commands) setCommands(freshCmds.commands);
         }
       }
 
@@ -2107,6 +2127,7 @@ export function App() {
         sessionState,
         fallbackMessages: messages,
         liveTelemetry: persistedLiveTelemetry,
+        committedLoadout,
       }),
     [
       activeTelemetrySessionId,
@@ -2117,6 +2138,7 @@ export function App() {
       sessionState,
       messages,
       persistedLiveTelemetry,
+      committedLoadout,
     ]
   );
 
@@ -2621,12 +2643,7 @@ export function App() {
             onUpdateStagedLoadout={setStagedLoadout}
             onRevertStagedLoadout={() => setStagedLoadout(committedLoadout)}
             onClearAllStaged={() =>
-              setStagedLoadout({
-                skills: [],
-                toolGroups: [],
-                mcpServers: [],
-                contextFiles: true,
-              })
+              setStagedLoadout((prev) => ({ ...prev, skills: [], mcpServers: [] }))
             }
             onInsertSkillCommand={(skillName) => {
               setMainCanvasMode('chat');

@@ -2,7 +2,8 @@
  * ============================================================
  * 【模块说明】Pi 原生技能库扫描、管理与会话按需能力装载引擎（electron/skillsLibrary.ts）
  * 【核心原则】
- *   1. 100% 走 Pi 官方原生机制（`--no-skills --skill <path>`、`--exclude-tools`、`--tools +codemode`、`--no-mcp`、`--no-context-files`），
+ *   1. 100% 走 Pi 官方原生机制（`--no-skills --skill <path>`、`--no-mcp` / `--exclude-tools mcp__<name>__*`、`--no-context-files`），
+ *      5 组内置工具（web/browser/codemode/subagent/interactive 合计约 1.4K tok）默认全部常开、由模型按需自选；
  *      绝不修改系统提示词、绝不污染全局 settings.json，确保不同会话之间按需装配完全隔离。
  *   2. 跨 Agent 共享优先：自动发现 `D:\aiwork\agent-shared\skills`（与 DSH 等共享）、`<agent-dir>/skills`、
  *      `pi-plugins/skills`、当前工作区 `.pi/skills` & `.agents/skills` 以及用户自定义外部目录。
@@ -42,7 +43,10 @@ export const TOOL_GROUP_TOOL_NAMES: Record<BuiltinToolGroupId, string[]> = {
 export interface SessionLoadout {
   /** 选中的 Skill 目录或 SKILL.md 绝对路径（默认 [] 全不选） */
   skills: string[];
-  /** 启用的扩展工具分组（空数组 = 100% 裸机 4 工具 read/bash/edit/write） */
+  /**
+   * 【仅为兼容历史元数据保留】内置工具分组。
+   * 5 组内置工具现已默认全部常开，本字段不再参与启动参数生成与签名判等。
+   */
   toolGroups: BuiltinToolGroupId[];
   /** 启用的 MCP 服务名（空数组 = --no-mcp） */
   mcpServers: string[];
@@ -142,7 +146,9 @@ export function normalizeSessionLoadout(raw?: Partial<SessionLoadout> | null): S
   );
 
   const validGroupSet = new Set<string>(ALL_BUILTIN_TOOL_GROUPS);
-  const groupSet = new Set<BuiltinToolGroupId>();
+  const groupSet = new Set<BuiltinToolGroupId>(
+    Array.isArray(raw?.toolGroups) ? [] : ALL_BUILTIN_TOOL_GROUPS
+  );
   if (Array.isArray(raw?.toolGroups)) {
     for (const g of raw.toolGroups) {
       if (typeof g === 'string' && validGroupSet.has(g)) {
@@ -167,12 +173,15 @@ export function normalizeSessionLoadout(raw?: Partial<SessionLoadout> | null): S
   return { skills, toolGroups, mcpServers, contextFiles };
 }
 
-/** 生成用于快速判等的稳定签名字符串 */
+/**
+ * 生成用于快速判等的稳定签名字符串。
+ * 仅关注 skills / mcpServers / contextFiles：toolGroups 已不影响启动参数，
+ * 避免旧会话元数据中 toolGroups 的差异触发无效重启。
+ */
 export function getSessionLoadoutSignature(loadout: SessionLoadout): string {
   const norm = normalizeSessionLoadout(loadout);
   return JSON.stringify({
     s: norm.skills.map((p) => normKey(p)),
-    t: norm.toolGroups,
     m: norm.mcpServers,
     c: norm.contextFiles,
   });
@@ -188,7 +197,7 @@ export function areSessionLoadoutsEqual(a?: SessionLoadout | null, b?: SessionLo
 /**
  * 将 SessionLoadout 翻译为 100% Pi 官方原生 CLI 启动参数与环境变量：
  * - Skills：`--no-skills` + 对每个选中项传 `--skill <path>`（零污染全局 settings.json）
- * - 内置工具包：未勾选分组全部通过 `--exclude-tools` 精准剥离；勾选 `codemode` 时附加 `--tools +codemode`
+ * - 内置工具包：5 组内置工具默认全部常开（不再 `--exclude-tools` 屏蔽，`codemode` 沿用 Pi 原生 settings.json 开关）
  * - MCP：未勾选任何服务传 `--no-mcp`（零后台子进程）；部分勾选时对其余服务追加 `mcp__<name>__*` 排除
  * - 上下文规则文件：关闭时传 `--no-context-files`
  */
@@ -213,24 +222,24 @@ export function buildPiLaunchOverridesForLoadout(
     }
   }
 
-  // 2. 5 大内置扩展工具包
-  const enabledGroups = new Set<BuiltinToolGroupId>(loadout.toolGroups);
-  for (const groupId of ALL_BUILTIN_TOOL_GROUPS) {
-    if (!enabledGroups.has(groupId)) {
-      excludedTools.push(...TOOL_GROUP_TOOL_NAMES[groupId]);
-    }
-  }
-  if (enabledGroups.has('codemode')) {
-    extraCliArgs.push('--tools', '+codemode');
-  }
+  // 2. 5 组内置工具：默认全部常开，由模型按需自选（不做任何屏蔽）
 
   // 3. MCP 服务隔离
   if (loadout.mcpServers.length === 0) {
     extraCliArgs.push('--no-mcp');
   } else {
+    // 与 Pi 上游 pi-mcp/dist/naming.js 的 createMcpToolName 保持一致：非 [A-Za-z0-9_] 字符统一替换为 `_`
+    const sanitizeMcpName = (n: string) => n.replace(/[^A-Za-z0-9_]/g, '_');
     const selectedMcp = new Set(loadout.mcpServers);
+    const selectedSanitized = new Set(loadout.mcpServers.map(sanitizeMcpName));
     for (const name of allConfiguredMcpNames) {
-      if (name && !selectedMcp.has(name)) {
+      if (!name || selectedMcp.has(name)) continue;
+      const sanitized = sanitizeMcpName(name);
+      // 若归一化后与某个已选服务撞名（如 foo-bar 与 foo_bar），不排除以免误伤已选服务
+      if (selectedSanitized.has(sanitized)) continue;
+      excludedTools.push(`mcp__${sanitized}__*`);
+      if (sanitized !== name) {
+        // 双保险：同时排除原始名模式
         excludedTools.push(`mcp__${name}__*`);
       }
     }

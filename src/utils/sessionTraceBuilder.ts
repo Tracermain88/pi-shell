@@ -24,16 +24,20 @@ import { diffLines } from 'diff';
 import type {
   LiveToolExecution,
   PiAgentMessage,
+  PiContextRuleFile,
   PiEnvironmentSnapshot,
   PiImageContent,
   PiMcpExposure,
+  PiMcpServerItem,
   PiNestedToolCallRecord,
   PiSessionState,
   PiSessionStats,
+  PiSkillItem,
   PiThinkingContent,
   PiToolCallContent,
   PiToolDeclaration,
   PiUsage,
+  SessionLoadout,
 } from '../types/pi';
 import type {
   CollapsedJsonField,
@@ -119,6 +123,8 @@ export interface BuildPersistedTraceInput {
   fallbackMessages?: PiAgentMessage[];
   /** 已捕获的实时遥测快照（仅用于为已落盘节点补充精确 TTFT/耗时与瞬态重试留痕） */
   liveTelemetry?: SessionLiveTelemetrySnapshot | null;
+  /** 当前会话已提交生效的能力装载清单（供尚无持久化 system 条目的空白新会话精准过滤展示） */
+  committedLoadout?: SessionLoadout | null;
 }
 
 /** 流式轻量叠加函数输入（允许高频调用，绝不重跑历史树回溯） */
@@ -246,6 +252,206 @@ function formatMcpExposureLabel(exposure: PiMcpExposure): string {
     default:
       return String(exposure);
   }
+}
+
+/** 还原 Pi XML 分段中的常见转义字符（&amp; / &lt; / &gt; / &quot; / &apos;） */
+function unescapeXmlEntities(text: string): string {
+  if (!text || !text.includes('&')) return text;
+  return text
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+/** 归一化 MCP 服务名（兼容连字符与下划线等价规则，如 chrome-devtools <-> chrome_devtools） */
+function normalizeMcpServerKey(name: string): string {
+  return (name || '').trim().toLowerCase().replace(/-/g, '_');
+}
+
+/** 从持久化 sections.skills 解析出的单条真实注入 Skill */
+export interface ParsedPersistedSkillItem {
+  name: string;
+  description: string;
+  filePath: string;
+}
+
+/**
+ * 从 Pi 持久化的 `sections.skills` 段落中精准解析实际注入给模型的 `<skill>` 清单：
+ * - 兼容 XML 缩进、空白与多行描述；
+ * - 支持有或无 `<available_skills>` 外层包裹的容错格式；
+ * - 自动还原 XML 实体转义并按归一化路径/名称去重。
+ */
+export function parsePersistedSkillsFromSection(skillsSection: string): ParsedPersistedSkillItem[] {
+  if (!skillsSection || !skillsSection.trim()) return [];
+  const results: ParsedPersistedSkillItem[] = [];
+  const seenKeys = new Set<string>();
+  const skillBlockRegex = /<skill\b[^>]*>([\s\S]*?)<\/skill>/gi;
+
+  let match: RegExpExecArray | null;
+  while ((match = skillBlockRegex.exec(skillsSection)) !== null) {
+    const block = match[1] || '';
+    const nameMatch = block.match(/<name\b[^>]*>([\s\S]*?)<\/name>/i);
+    const descMatch = block.match(/<description\b[^>]*>([\s\S]*?)<\/description>/i);
+    const locMatch =
+      block.match(/<location\b[^>]*>([\s\S]*?)<\/location>/i) ||
+      block.match(/<path\b[^>]*>([\s\S]*?)<\/path>/i);
+
+    let rawFilePath = locMatch ? unescapeXmlEntities(locMatch[1]).trim() : '';
+    if (/^file:\/\//i.test(rawFilePath)) {
+      rawFilePath = rawFilePath.replace(/^file:\/\/\//i, '').replace(/^file:\/\//i, '');
+      try {
+        rawFilePath = decodeURIComponent(rawFilePath);
+      } catch {
+        // 含非法百分号编码时保留原串
+      }
+      if (/^\/[a-zA-Z]:[\\/]/.test(rawFilePath)) {
+        rawFilePath = rawFilePath.slice(1);
+      }
+    }
+    let name = nameMatch ? unescapeXmlEntities(nameMatch[1]).replace(/\s+/g, ' ').trim() : '';
+    const description = descMatch
+      ? unescapeXmlEntities(descMatch[1]).replace(/\r?\n\s*/g, ' ').trim()
+      : '';
+
+    if (!name && rawFilePath) {
+      const cleaned = rawFilePath.replace(/\\/g, '/').replace(/\/+$/, '');
+      const parts = cleaned.split('/').filter(Boolean);
+      if (parts.length >= 2 && parts[parts.length - 1].toLowerCase() === 'skill.md') {
+        name = parts[parts.length - 2];
+      } else {
+        name = getBaseName(rawFilePath);
+      }
+    }
+
+    if (!name && !rawFilePath) continue;
+    const dedupKey = rawFilePath ? `path:${normalizeWinPath(rawFilePath)}` : `name:${name.toLowerCase()}`;
+    if (seenKeys.has(dedupKey)) continue;
+    seenKeys.add(dedupKey);
+
+    results.push({
+      name: name || 'skill',
+      description,
+      filePath: rawFilePath,
+    });
+  }
+
+  return results;
+}
+
+/** 从持久化 sections.mcp_servers 解析出的单条真实挂载 MCP 服务 */
+export interface ParsedPersistedMcpServerItem {
+  name: string;
+  rawMode?: string;
+  exposure?: PiMcpExposure;
+  description?: string;
+}
+
+/**
+ * 从 Pi 持久化的 `sections.mcp_servers` 段落中精准解析实际挂载的 MCP 服务列表：
+ * - 标准格式：`- mcp__<name> (<mode>): <desc>`（如 `(tool_search)` / `(codemode)`）；
+ * - 容错支持无冒号（`- mcp__<name> (<mode>)`）、无括号（`- mcp__<name>: <desc>`）或纯名称（`- mcp__<name>`）。
+ */
+export function parsePersistedMcpServersFromSection(
+  mcpSection: string
+): ParsedPersistedMcpServerItem[] {
+  if (!mcpSection || !mcpSection.trim()) return [];
+  const byCanon = new Map<string, ParsedPersistedMcpServerItem>();
+  const lineRegex = /^\s*[-*]\s+`?mcp__([a-zA-Z0-9_.-]+)`?(?:\s*\(([^)]*)\))?(?:\s*:\s*(.*))?$/;
+
+  for (const rawLine of mcpSection.split(/\r?\n/)) {
+    const m = rawLine.match(lineRegex);
+    if (!m) continue;
+    const rawIdentifier = (m[1] || '').trim();
+    if (!rawIdentifier) continue;
+    // 若误包含具体工具后缀 mcp__<server>__<tool>，仅截取服务名部分
+    const sepIdx = rawIdentifier.indexOf('__');
+    const serverName = sepIdx >= 0 ? rawIdentifier.slice(0, sepIdx) : rawIdentifier;
+    if (!serverName) continue;
+
+    const rawMode = m[2]?.trim() || undefined;
+    const rawDesc = m[3]?.trim() || '';
+    const description = rawDesc ? unescapeXmlEntities(rawDesc) : undefined;
+    let exposure: PiMcpExposure | undefined;
+    if (rawMode) {
+      const modeLower = rawMode.toLowerCase();
+      if (modeLower === 'tool_search' || modeLower === 'deferred') {
+        exposure = 'deferred';
+      } else if (modeLower === 'codemode' || modeLower === 'codemode-deferred') {
+        exposure = 'codemode';
+      } else if (modeLower === 'direct') {
+        exposure = 'direct';
+      } else if (modeLower === 'hidden') {
+        exposure = 'hidden';
+      }
+    }
+
+    const canonKey = normalizeMcpServerKey(serverName);
+    const existing = byCanon.get(canonKey);
+    if (!existing) {
+      byCanon.set(canonKey, { name: serverName, rawMode, exposure, description });
+    } else {
+      if (!existing.exposure && exposure) existing.exposure = exposure;
+      if (!existing.rawMode && rawMode) existing.rawMode = rawMode;
+      if (!existing.description && description) existing.description = description;
+    }
+  }
+
+  return Array.from(byCanon.values());
+}
+
+/**
+ * 合并采集 `sections.mcp_servers` 与 `sections.codemode` 中的全部真实挂载 MCP 服务：
+ * - Pi 开启 `+codemode` 时，内置 `codemode` 扩展会将连接中/已连接的 `codemode`/`deferred` MCP 命名空间写入
+ *   `sections.codemode`（格式 `- mcp__<name>: <desc>` 或 `- mcp__<name> (connecting: ...): <desc>`），
+ *   随后内置 `mcp` 扩展会 `delete sections["mcp_servers"]`；
+ * - 统一重放合并两段，确保 `+codemode` 常开时既不漏报已启用 MCP，又能在热切换关闭 MCP 时随段落清空动态归零。
+ */
+function collectPersistedMcpServers(
+  mcpServersSection: string,
+  codemodeSection: string
+): Array<ParsedPersistedMcpServerItem & { fromCodemode?: boolean }> {
+  const byCanon = new Map<string, ParsedPersistedMcpServerItem & { fromCodemode?: boolean }>();
+
+  for (const item of parsePersistedMcpServersFromSection(mcpServersSection)) {
+    const canon = normalizeMcpServerKey(item.name);
+    if (!canon) continue;
+    byCanon.set(canon, { ...item, fromCodemode: false });
+  }
+
+  for (const item of parsePersistedMcpServersFromSection(codemodeSection)) {
+    const canon = normalizeMcpServerKey(item.name);
+    if (!canon) continue;
+    const existing = byCanon.get(canon);
+    if (!existing) {
+      byCanon.set(canon, { ...item, fromCodemode: true });
+    } else {
+      if (!existing.exposure && item.exposure) existing.exposure = item.exposure;
+      if (!existing.rawMode && item.rawMode) existing.rawMode = item.rawMode;
+      if (!existing.description && item.description) existing.description = item.description;
+    }
+  }
+
+  return Array.from(byCanon.values());
+}
+
+/** 从 Pi `sections.project_context` 提取 `<project_instructions path="...">` 真实加载的规则文件路径 */
+function parsePersistedRulePathsFromSection(projectContextSection: string): string[] {
+  if (!projectContextSection || !projectContextSection.trim()) return [];
+  const paths: string[] = [];
+  const seen = new Set<string>();
+  const tagRegex = /<project_instructions\b[^>]*\bpath=["']([^"']+)["'][^>]*>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = tagRegex.exec(projectContextSection)) !== null) {
+    const rawPath = unescapeXmlEntities(m[1] || '').trim();
+    if (!rawPath) continue;
+    const norm = normalizeWinPath(rawPath);
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    paths.push(rawPath);
+  }
+  return paths;
 }
 
 /** 格式化字节大小（B / KB / MB） */
@@ -581,12 +787,23 @@ function extractTargetPath(args: Record<string, unknown>): string {
   return '';
 }
 
-/** 根据归一化路径匹配环境快照中的 Skill 名称 */
+/** 根据归一化路径匹配已持久化技能列表或环境快照中的 Skill 名称（兼容 D:\aiwork\agent-shared\skills 等跨目录公共库） */
 function matchSkillNameNormalized(
   rawPath: string,
-  envSnapshot: PiEnvironmentSnapshot | null
+  envSnapshot: PiEnvironmentSnapshot | null,
+  knownSkills?: ReadonlyArray<{ name: string; filePath: string }>
 ): string {
   const normTarget = normalizeWinPath(rawPath);
+  if (knownSkills && knownSkills.length > 0) {
+    const matchedPersisted = knownSkills.find((s) => {
+      const sNorm = normalizeWinPath(s.filePath);
+      return (
+        (Boolean(sNorm) && sNorm === normTarget) ||
+        normTarget.endsWith(`/${s.name.toLowerCase()}/skill.md`)
+      );
+    });
+    if (matchedPersisted) return matchedPersisted.name;
+  }
   if (envSnapshot?.skills) {
     const matched = envSnapshot.skills.find((s) => {
       const sNorm = normalizeWinPath(s.filePath);
@@ -596,8 +813,18 @@ function matchSkillNameNormalized(
   }
   const parts = normTarget.split('/').filter(Boolean);
   if (parts.length >= 2 && parts[parts.length - 1] === 'skill.md') {
-    // 返回保留原始大小写的目录名
-    const rawParts = rawPath.replace(/\\/g, '/').split('/').filter(Boolean);
+    // 剥离 file:///、URL 编码与 #L 行号锚点后，返回保留原始大小写的父目录名
+    let cleanRaw = rawPath.trim();
+    if (/^file:\/\//i.test(cleanRaw)) {
+      cleanRaw = cleanRaw.replace(/^file:\/\/\//i, '').replace(/^file:\/\//i, '');
+      try {
+        cleanRaw = decodeURIComponent(cleanRaw);
+      } catch {
+        // 保留原串
+      }
+    }
+    cleanRaw = cleanRaw.replace(/#L\d+(?:-L?\d+)?$/i, '').replace(/\\/g, '/');
+    const rawParts = cleanRaw.split('/').filter(Boolean);
     return rawParts[rawParts.length - 2] || parts[parts.length - 2];
   }
   return getBaseName(rawPath);
@@ -615,6 +842,7 @@ interface ClassifiedToolAction {
   fileAction?: 'read' | 'write' | 'edit';
   mcpServerHit?: string;
   skillHit?: string;
+  skillHitPath?: string;
   ruleHitPath?: string;
 }
 
@@ -622,7 +850,8 @@ interface ClassifiedToolAction {
 function classifyToolAction(
   name: string,
   args: Record<string, unknown>,
-  envSnapshot: PiEnvironmentSnapshot | null
+  envSnapshot: PiEnvironmentSnapshot | null,
+  knownSkills?: ReadonlyArray<{ name: string; filePath: string }>
 ): ClassifiedToolAction {
   const targetPath = extractTargetPath(args);
   const normTargetPath = normalizeWinPath(targetPath);
@@ -646,9 +875,9 @@ function classifyToolAction(
     };
   }
 
-  // 2. 读取 Skill 指南（基于归一化路径匹配，兼容 Windows 大小写、file:/// 与 #L 行号锚点）
+  // 2. 读取 Skill 指南（基于归一化路径匹配，兼容 Windows 大小写、共享技能库、file:/// 与 #L 行号锚点）
   if (name === 'read' && /(^|\/)skill\.md$/.test(normTargetPath)) {
-    const skillName = matchSkillNameNormalized(targetPath, envSnapshot);
+    const skillName = matchSkillNameNormalized(targetPath, envSnapshot, knownSkills);
     return {
       category: 'skill',
       timeCategory: 'core_tool',
@@ -660,6 +889,7 @@ function classifyToolAction(
       filePath: targetPath,
       fileAction: 'read',
       skillHit: skillName.toLowerCase(),
+      skillHitPath: normTargetPath,
     };
   }
 
@@ -855,10 +1085,11 @@ function buildArgEntries(args: Record<string, unknown>): Array<{
 /** 翻译 nestedCalls 里的每条子工具调用 */
 function decorateNestedCalls(
   calls: PiNestedToolCallRecord[],
-  envSnapshot: PiEnvironmentSnapshot | null
+  envSnapshot: PiEnvironmentSnapshot | null,
+  knownSkills?: ReadonlyArray<{ name: string; filePath: string }>
 ): TraceNestedCallItem[] {
   return calls.map((call) => {
-    const cls = classifyToolAction(call.name, call.arguments || {}, envSnapshot);
+    const cls = classifyToolAction(call.name, call.arguments || {}, envSnapshot, knownSkills);
     return {
       ...call,
       humanTitle: cls.title,
@@ -1144,6 +1375,7 @@ export function buildPersistedSessionTrace(input: BuildPersistedTraceInput): Ses
     sessionState = null,
     fallbackMessages = [],
     liveTelemetry = null,
+    committedLoadout = null,
   } = input;
 
   const sessionId =
@@ -1443,11 +1675,15 @@ export function buildPersistedSessionTrace(input: BuildPersistedTraceInput): Ses
 
   // 命中计数与文件汇总（使用归一化 Windows 路径作为唯一键）
   const mcpHits = new Map<string, number>();
+  const mcpHitsByCanon = new Map<string, number>();
   const skillHits = new Map<string, number>();
+  const skillPathHits = new Map<string, number>();
   const ruleHits = new Map<string, number>(); // key 为归一化路径或小写文件名
   const toolHitsByName = new Map<string, number>();
   const readFileMap = new Map<string, TraceFileSummary>();
   const modifiedFileMap = new Map<string, TraceFileSummary>();
+  let currentPersistedSkills: ParsedPersistedSkillItem[] = [];
+  let currentPersistedMcps: ParsedPersistedMcpServerItem[] = [];
 
   const recordFileAccess = (
     rawPath: string,
@@ -1777,6 +2013,15 @@ export function buildPersistedSessionTrace(input: BuildPersistedTraceInput): Ses
     if (isInitial) {
       initialSystemNodeId = nodeId;
     }
+
+    // 实时同步当前分支重放后的权威 Skills / MCP 清单，供后续轮次工具调用精准匹配名称与点亮计数
+    currentPersistedSkills = parsePersistedSkillsFromSection(
+      replayedSections.get('skills')?.cleanContent || (isForcedPrompt ? forcedPromptContent || '' : '')
+    );
+    currentPersistedMcps = collectPersistedMcpServers(
+      replayedSections.get('mcp_servers')?.cleanContent || '',
+      replayedSections.get('codemode')?.cleanContent || ''
+    );
 
     const snapshotSections = Array.from(replayedSections.values());
     nodeMap[nodeId] = {
@@ -3268,12 +3513,32 @@ export function buildPersistedSessionTrace(input: BuildPersistedTraceInput): Ses
           turn.counts.errors += 1;
         }
 
-        const classified = classifyToolAction(tcName, tcArgs, envSnapshot);
+        const recordMcpHit = (serverKey: string) => {
+          const lower = serverKey.toLowerCase();
+          mcpHits.set(lower, (mcpHits.get(lower) || 0) + 1);
+          const canon = normalizeMcpServerKey(lower);
+          if (canon) {
+            mcpHitsByCanon.set(canon, (mcpHitsByCanon.get(canon) || 0) + 1);
+          }
+        };
+
+        const classified = classifyToolAction(
+          tcName,
+          tcArgs,
+          envSnapshot,
+          currentPersistedSkills
+        );
         if (classified.mcpServerHit) {
-          mcpHits.set(classified.mcpServerHit, (mcpHits.get(classified.mcpServerHit) || 0) + 1);
+          recordMcpHit(classified.mcpServerHit);
         }
         if (classified.skillHit) {
           skillHits.set(classified.skillHit, (skillHits.get(classified.skillHit) || 0) + 1);
+        }
+        if (classified.skillHitPath) {
+          skillPathHits.set(
+            classified.skillHitPath,
+            (skillPathHits.get(classified.skillHitPath) || 0) + 1
+          );
         }
         if (classified.ruleHitPath) {
           const normRule = normalizeWinPath(classified.ruleHitPath);
@@ -3285,33 +3550,74 @@ export function buildPersistedSessionTrace(input: BuildPersistedTraceInput): Ses
           recordFileAccess(classified.filePath, classified.fileAction, false);
         }
 
-        // codemode 静态代码与 nestedCalls 交叉点亮 MCP
-        if (tcName === 'codemode' && typeof tcArgs.code === 'string' && envSnapshot?.mcpServers) {
+        // codemode 静态代码与 nestedCalls 交叉点亮已挂载 MCP（绝不误点亮未挂载的磁盘静态服务）
+        if (tcName === 'codemode' && typeof tcArgs.code === 'string') {
           const code = tcArgs.code;
-          for (const srv of envSnapshot.mcpServers) {
+          const hitCanonInThisCall = new Set<string>();
+          const nsCallRegex = /\bmcp__([a-zA-Z0-9_-]+?)__/g;
+          let nsMatch: RegExpExecArray | null;
+          while ((nsMatch = nsCallRegex.exec(code)) !== null) {
+            const srv = nsMatch[1];
+            const canon = normalizeMcpServerKey(srv);
+            if (srv && canon && !hitCanonInThisCall.has(canon)) {
+              hitCanonInThisCall.add(canon);
+              recordMcpHit(srv);
+            }
+          }
+          const candidateServers = hasPersistedSystemMessage
+            ? currentPersistedMcps.map((m) => m.name)
+            : (envSnapshot?.mcpServers || []).filter((s) => s.enabled).map((s) => s.name);
+          for (const srvName of candidateServers) {
+            const canon = normalizeMcpServerKey(srvName);
+            if (hitCanonInThisCall.has(canon)) continue;
             if (
-              code.includes(`mcp__${srv.name}`) ||
-              code.includes(`"${srv.name}"`) ||
-              code.includes(`'${srv.name}'`)
+              code.includes(`mcp__${srvName}`) ||
+              code.includes(`"${srvName}"`) ||
+              code.includes(`'${srvName}'`)
             ) {
-              const key = srv.name.toLowerCase();
-              mcpHits.set(key, (mcpHits.get(key) || 0) + 1);
+              hitCanonInThisCall.add(canon);
+              recordMcpHit(srvName);
             }
           }
         }
 
-        // 处理 nestedCalls 与嵌套工具用量
+        // 处理 nestedCalls 与嵌套工具用量（同步归集嵌套 Skill / 规则 / MCP 调用计数）
         let decoratedNested:
           | { calls: TraceNestedCallItem[]; complete: boolean; nestedUsage?: PiUsage }
           | undefined;
         if (resultMsg?.nestedCalls && Array.isArray(resultMsg.nestedCalls.calls)) {
-          const nestedList = decorateNestedCalls(resultMsg.nestedCalls.calls, envSnapshot);
-          for (const nc of nestedList) {
-            if (nc.name.startsWith('mcp__')) {
-              const rest = nc.name.slice('mcp__'.length);
-              const sep = rest.indexOf('__');
-              const srv = (sep >= 0 ? rest.slice(0, sep) : rest).toLowerCase();
-              mcpHits.set(srv, (mcpHits.get(srv) || 0) + 1);
+          const nestedList = decorateNestedCalls(
+            resultMsg.nestedCalls.calls,
+            envSnapshot,
+            currentPersistedSkills
+          );
+          for (const rawNc of resultMsg.nestedCalls.calls) {
+            const nestedCls = classifyToolAction(
+              rawNc.name,
+              rawNc.arguments || {},
+              envSnapshot,
+              currentPersistedSkills
+            );
+            if (nestedCls.mcpServerHit) {
+              recordMcpHit(nestedCls.mcpServerHit);
+            }
+            if (nestedCls.skillHit) {
+              skillHits.set(nestedCls.skillHit, (skillHits.get(nestedCls.skillHit) || 0) + 1);
+            }
+            if (nestedCls.skillHitPath) {
+              skillPathHits.set(
+                nestedCls.skillHitPath,
+                (skillPathHits.get(nestedCls.skillHitPath) || 0) + 1
+              );
+            }
+            if (nestedCls.ruleHitPath) {
+              const normRule = normalizeWinPath(nestedCls.ruleHitPath);
+              ruleHits.set(normRule, (ruleHits.get(normRule) || 0) + 1);
+              const baseKey = getBaseName(nestedCls.ruleHitPath).toLowerCase();
+              ruleHits.set(baseKey, (ruleHits.get(baseKey) || 0) + 1);
+            }
+            if (nestedCls.filePath && nestedCls.fileAction) {
+              recordFileAccess(nestedCls.filePath, nestedCls.fileAction, false);
             }
           }
           decoratedNested = {
@@ -3704,12 +4010,34 @@ export function buildPersistedSessionTrace(input: BuildPersistedTraceInput): Ses
   finalizeCurrentTurn();
 
   // ------------------------------------------------------------
-  // 9. 汇总 Layer 0：开局装备底座（System Replay × envSnapshot 交叉印证）
+  // 9. 汇总 Layer 0：开局装备底座（严格按动态真值优先级：System Replay > committedLoadout > envSnapshot）
   // ------------------------------------------------------------
-  const envMcpMap = new Map<string, PiMcpExposure>();
+  const envMcpByCanon = new Map<string, PiMcpServerItem>();
   if (envSnapshot?.mcpServers) {
     for (const srv of envSnapshot.mcpServers) {
-      envMcpMap.set(srv.name.toLowerCase(), srv.exposure);
+      envMcpByCanon.set(normalizeMcpServerKey(srv.name), srv);
+    }
+  }
+
+  const envSkillByPath = new Map<string, PiSkillItem>();
+  const envSkillByDir = new Map<string, PiSkillItem>();
+  const envSkillByName = new Map<string, PiSkillItem>();
+  if (envSnapshot?.skills) {
+    for (const sk of envSnapshot.skills) {
+      const normFile = normalizeWinPath(sk.filePath);
+      if (normFile) {
+        envSkillByPath.set(normFile, sk);
+        envSkillByDir.set(normFile.replace(/\/skill\.md$/, ''), sk);
+      }
+      envSkillByName.set(sk.name.toLowerCase(), sk);
+    }
+  }
+
+  const envRuleByPath = new Map<string, PiContextRuleFile>();
+  if (envSnapshot?.ruleFiles) {
+    for (const rf of envSnapshot.ruleFiles) {
+      const normRf = normalizeWinPath(rf.filePath);
+      if (normRf) envRuleByPath.set(normRf, rf);
     }
   }
 
@@ -3723,8 +4051,10 @@ export function buildPersistedSessionTrace(input: BuildPersistedTraceInput): Ses
         group = 'mcp';
         const rest = decl.name.slice('mcp__'.length);
         const sep = rest.indexOf('__');
-        serverName = sep >= 0 ? rest.slice(0, sep) : rest;
-        exposure = envMcpMap.get(serverName.toLowerCase()) || 'direct';
+        const rawServer = sep >= 0 ? rest.slice(0, sep) : rest;
+        const matchedEnvSrv = envMcpByCanon.get(normalizeMcpServerKey(rawServer));
+        serverName = matchedEnvSrv?.name || rawServer;
+        exposure = matchedEnvSrv?.exposure || 'direct';
       } else if (PI_CORE_TOOLS.has(decl.name)) {
         group = 'builtin';
       }
@@ -3742,25 +4072,340 @@ export function buildPersistedSessionTrace(input: BuildPersistedTraceInput): Ses
     }
   );
 
+  const cwdFromSection = replayedSections.get('cwd')?.cleanContent;
+  const effectiveCwdNorm = normalizeWinPath(cwdFromSection || envSnapshot?.cwd || '');
+  const inferScopeFromPath = (targetPath: string): 'global' | 'project' => {
+    const norm = normalizeWinPath(targetPath);
+    if (effectiveCwdNorm && norm && (norm === effectiveCwdNorm || norm.startsWith(`${effectiveCwdNorm}/`))) {
+      return 'project';
+    }
+    return 'global';
+  };
+
   const projectContextSection = replayedSections.get('project_context')?.cleanContent || '';
   const skillsSection = replayedSections.get('skills')?.cleanContent || '';
+  const mcpServersSection = replayedSections.get('mcp_servers')?.cleanContent || '';
+  const codemodeSection = replayedSections.get('codemode')?.cleanContent || '';
 
   const capabilities: TraceCapabilityCheckItem[] = [];
-  const seenMcpKeys = new Set<string>();
+  const seenMcpCanonKeys = new Set<string>();
   const seenSkillKeys = new Set<string>();
 
   const loadoutRuleFiles: TraceLoadoutLayer['ruleFiles'] = [];
   const loadoutMcpServers: TraceLoadoutLayer['mcpServers'] = [];
   const loadoutSkills: TraceLoadoutLayer['skills'] = [];
 
-  if (envSnapshot) {
-    // MCP 交叉印证
+  if (hasPersistedSystemMessage) {
+    // ========== A. 权威持久化态：100% 严格反映本会话实际注入给模型的 System Prompt 与工具集 ==========
+
+    // A1. MCP Servers：sections.mcp_servers + sections.codemode 命名空间 + activeTools(group === 'mcp') 并集（--no-mcp 时皆空 -> 结果为空）
+    const parsedSectionMcps = collectPersistedMcpServers(mcpServersSection, codemodeSection);
+    const activeToolCountByCanon = new Map<string, number>();
+    const activeToolServerNamesByCanon = new Map<string, string>();
+    for (const tool of activeTools) {
+      if (tool.group === 'mcp' && tool.serverName) {
+        const canon = normalizeMcpServerKey(tool.serverName);
+        if (!canon) continue;
+        activeToolCountByCanon.set(canon, (activeToolCountByCanon.get(canon) || 0) + 1);
+        if (!activeToolServerNamesByCanon.has(canon)) {
+          activeToolServerNamesByCanon.set(canon, tool.serverName);
+        }
+      }
+    }
+
+    const mergedMcpByCanon = new Map<
+      string,
+      { name: string; exposure?: PiMcpExposure; description?: string; fromCodemode?: boolean }
+    >();
+    for (const item of parsedSectionMcps) {
+      const canon = normalizeMcpServerKey(item.name);
+      if (!canon) continue;
+      mergedMcpByCanon.set(canon, {
+        name: item.name,
+        exposure: item.exposure,
+        description: item.description,
+        fromCodemode: item.fromCodemode,
+      });
+    }
+    for (const [canon, srvName] of activeToolServerNamesByCanon.entries()) {
+      if (!mergedMcpByCanon.has(canon)) {
+        mergedMcpByCanon.set(canon, {
+          name: srvName,
+          exposure: 'direct',
+        });
+      }
+    }
+
+    for (const [canon, item] of mergedMcpByCanon.entries()) {
+      seenMcpCanonKeys.add(canon);
+      const envMeta = envMcpByCanon.get(canon);
+      const displayName = envMeta?.name || item.name;
+      const activeToolCount = activeToolCountByCanon.get(canon) || 0;
+      const exposure: PiMcpExposure =
+        item.exposure ||
+        envMeta?.exposure ||
+        (activeToolCount > 0 ? 'direct' : item.fromCodemode ? 'codemode' : 'deferred');
+      const description = item.description || envMeta?.description;
+      const hits = Math.max(
+        mcpHits.get(displayName.toLowerCase()) || 0,
+        mcpHits.get(item.name.toLowerCase()) || 0,
+        mcpHitsByCanon.get(canon) || 0
+      );
+
+      loadoutMcpServers.push({
+        name: displayName,
+        enabled: true,
+        exposure,
+        exposureLabel: formatMcpExposureLabel(exposure),
+        description,
+        hitCount: hits,
+        activeToolCount,
+      });
+
+      capabilities.push({
+        id: `mcp:${displayName}`,
+        kind: 'mcp',
+        name: displayName,
+        hint: description || envMeta?.target,
+        status: hits > 0 ? 'hit' : 'standby',
+        hitCount: hits,
+        meta: exposure,
+      });
+    }
+
+    // A2. Skills：严格以 replayedSections.get('skills') 解析出的列表为唯一权威来源（为空则绝不塞入 envSnapshot 假技能）
+    const persistedSkills = parsePersistedSkillsFromSection(
+      skillsSection || (isForcedPrompt ? forcedPromptContent || '' : '')
+    );
+    for (const psk of persistedSkills) {
+      const key = psk.name.toLowerCase();
+      const normPath = normalizeWinPath(psk.filePath);
+      seenSkillKeys.add(key);
+
+      const envMeta =
+        (normPath ? envSkillByPath.get(normPath) : undefined) || envSkillByName.get(key);
+      const filePath = psk.filePath || envMeta?.filePath || '';
+      const scope = envMeta?.scope || (filePath ? inferScopeFromPath(filePath) : 'global');
+      const description = psk.description || envMeta?.description || '';
+      const hits = Math.max(
+        skillHits.get(key) || 0,
+        normPath ? skillPathHits.get(normPath) || 0 : 0
+      );
+
+      loadoutSkills.push({
+        name: psk.name,
+        scope,
+        description,
+        filePath,
+        inSystemPrompt: true,
+        hitCount: hits,
+      });
+
+      capabilities.push({
+        id: `skill:${psk.name}`,
+        kind: 'skill',
+        name: psk.name,
+        hint: description || filePath,
+        status: hits > 0 ? 'hit' : 'standby',
+        hitCount: hits,
+        meta: scope === 'global' ? '全局' : '项目',
+      });
+    }
+
+    // A3. Rule Files：严格以 project_context 为准，仅展示真实注入的规则文件（--no-context-files 时为空）
+    if (projectContextSection.trim()) {
+      const persistedRulePaths = parsePersistedRulePathsFromSection(projectContextSection);
+      if (persistedRulePaths.length > 0) {
+        for (const rawRulePath of persistedRulePaths) {
+          const normPath = normalizeWinPath(rawRulePath);
+          const envRule = envRuleByPath.get(normPath);
+          const filePath = envRule?.filePath || rawRulePath;
+          const label = envRule?.label || getBaseName(filePath);
+          const scope = envRule?.scope || inferScopeFromPath(filePath);
+          const baseLower = getBaseName(filePath).toLowerCase();
+          const hits = Math.max(ruleHits.get(normPath) || 0, ruleHits.get(baseLower) || 0);
+
+          loadoutRuleFiles.push({
+            label,
+            filePath,
+            scope,
+            inSystemPrompt: true,
+            hitCount: hits,
+          });
+
+          capabilities.push({
+            id: `rule:${filePath}`,
+            kind: 'rule',
+            name: label,
+            hint: filePath,
+            status: hits > 0 ? 'hit' : 'assembled',
+            hitCount: hits,
+            meta: scope === 'global' ? '全局' : '项目',
+          });
+        }
+      } else if (envSnapshot?.ruleFiles) {
+        const normCtx = normalizeWinPath(unescapeXmlEntities(projectContextSection));
+        for (const rf of envSnapshot.ruleFiles) {
+          const normPath = normalizeWinPath(rf.filePath);
+          if (!normPath || !normCtx.includes(normPath)) continue;
+
+          const baseLower = getBaseName(rf.filePath).toLowerCase();
+
+          const hits = Math.max(ruleHits.get(normPath) || 0, ruleHits.get(baseLower) || 0);
+          loadoutRuleFiles.push({
+            label: rf.label,
+            filePath: rf.filePath,
+            scope: rf.scope,
+            inSystemPrompt: true,
+            hitCount: hits,
+          });
+
+          capabilities.push({
+            id: `rule:${rf.filePath}`,
+            kind: 'rule',
+            name: rf.label,
+            hint: rf.filePath,
+            status: hits > 0 ? 'hit' : 'assembled',
+            hitCount: hits,
+            meta: rf.scope === 'global' ? '全局' : '项目',
+          });
+        }
+      }
+    }
+  } else if (committedLoadout) {
+    // ========== B. 0 消息空白新会话（已传入 committedLoadout）：按会话已提交清单过滤，绝不虚报未挂载项 ==========
+
+    // B1. MCP Servers
+    for (const rawMcpName of committedLoadout.mcpServers || []) {
+      const trimmed = (rawMcpName || '').trim();
+      if (!trimmed) continue;
+      const canon = normalizeMcpServerKey(trimmed);
+      if (!canon || seenMcpCanonKeys.has(canon)) continue;
+      seenMcpCanonKeys.add(canon);
+
+      const envMeta = envMcpByCanon.get(canon);
+      const displayName = envMeta?.name || trimmed;
+      const exposure: PiMcpExposure = envMeta?.exposure || 'deferred';
+      const enabled = envMeta ? envMeta.enabled : true;
+      const hits = Math.max(
+        mcpHits.get(displayName.toLowerCase()) || 0,
+        mcpHitsByCanon.get(canon) || 0
+      );
+
+      loadoutMcpServers.push({
+        name: displayName,
+        enabled,
+        exposure,
+        exposureLabel: formatMcpExposureLabel(exposure),
+        description: envMeta?.description,
+        hitCount: hits,
+        activeToolCount: 0,
+      });
+
+      capabilities.push({
+        id: `mcp:${displayName}`,
+        kind: 'mcp',
+        name: displayName,
+        hint: envMeta?.description || envMeta?.target,
+        status: !enabled ? 'disabled' : hits > 0 ? 'hit' : 'standby',
+        hitCount: hits,
+        meta: exposure,
+      });
+    }
+
+    // B2. Skills（兼容传入 Skill 目录路径、SKILL.md 文件路径或名称，支持 D:\aiwork\agent-shared\skills）
+    const seenCommittedSkillPaths = new Set<string>();
+    for (const rawSkillEntry of committedLoadout.skills || []) {
+      const trimmed = (rawSkillEntry || '').trim();
+      if (!trimmed) continue;
+      const normEntry = normalizeWinPath(trimmed);
+      if (!normEntry || seenCommittedSkillPaths.has(normEntry)) continue;
+      seenCommittedSkillPaths.add(normEntry);
+
+      const looksLikePath = /[\\/:]/.test(trimmed);
+      const isSkillMdFile = normEntry.endsWith('/skill.md');
+      const derivedFilePath = !looksLikePath
+        ? ''
+        : isSkillMdFile
+          ? trimmed
+          : `${trimmed.replace(/[\\/]+$/, '')}${trimmed.includes('\\') ? '\\SKILL.md' : '/SKILL.md'}`;
+      const normDerivedFile = normalizeWinPath(derivedFilePath);
+      const fallbackName = isSkillMdFile
+        ? matchSkillNameNormalized(trimmed, envSnapshot)
+        : getBaseName(trimmed);
+
+      const envMeta =
+        (normDerivedFile ? envSkillByPath.get(normDerivedFile) : undefined) ||
+        envSkillByDir.get(normEntry) ||
+        envSkillByName.get(fallbackName.toLowerCase());
+
+      const name = envMeta?.name || fallbackName;
+      const key = name.toLowerCase();
+      if (seenSkillKeys.has(key)) continue;
+      seenSkillKeys.add(key);
+
+      const filePath = envMeta?.filePath || derivedFilePath;
+      const scope = envMeta?.scope || (filePath ? inferScopeFromPath(filePath) : 'global');
+      const hits = Math.max(
+        skillHits.get(key) || 0,
+        normDerivedFile ? skillPathHits.get(normDerivedFile) || 0 : 0
+      );
+
+      loadoutSkills.push({
+        name,
+        scope,
+        description: envMeta?.description || '',
+        filePath,
+        inSystemPrompt: false,
+        hitCount: hits,
+      });
+
+      capabilities.push({
+        id: `skill:${name}`,
+        kind: 'skill',
+        name,
+        hint: envMeta?.description || filePath,
+        status: hits > 0 ? 'hit' : 'standby',
+        hitCount: hits,
+        meta: scope === 'global' ? '全局' : '项目',
+      });
+    }
+
+    // B3. Rule Files（仅当 committedLoadout.contextFiles !== false 时展示待装配规则）
+    if (committedLoadout.contextFiles !== false && envSnapshot?.ruleFiles) {
+      for (const rf of envSnapshot.ruleFiles) {
+        const normPath = normalizeWinPath(rf.filePath);
+        const baseLower = getBaseName(rf.filePath).toLowerCase();
+        const hits = Math.max(ruleHits.get(normPath) || 0, ruleHits.get(baseLower) || 0);
+
+        loadoutRuleFiles.push({
+          label: rf.label,
+          filePath: rf.filePath,
+          scope: rf.scope,
+          inSystemPrompt: true,
+          hitCount: hits,
+        });
+
+        capabilities.push({
+          id: `rule:${rf.filePath}`,
+          kind: 'rule',
+          name: rf.label,
+          hint: rf.filePath,
+          status: hits > 0 ? 'hit' : 'assembled',
+          hitCount: hits,
+          meta: rf.scope === 'global' ? '全局' : '项目',
+        });
+      }
+    }
+  } else if (envSnapshot) {
+    // ========== C. 兜底降级态（既无持久化 system 又未传入 committedLoadout）：回退 envSnapshot ==========
     for (const srv of envSnapshot.mcpServers) {
       const key = srv.name.toLowerCase();
-      seenMcpKeys.add(key);
-      const hits = mcpHits.get(key) || 0;
+      const canon = normalizeMcpServerKey(srv.name);
+      seenMcpCanonKeys.add(canon);
+      const hits = Math.max(mcpHits.get(key) || 0, mcpHitsByCanon.get(canon) || 0);
       const activeToolCount = activeTools.filter(
-        (t) => t.group === 'mcp' && t.serverName?.toLowerCase() === key
+        (t) => t.group === 'mcp' && normalizeMcpServerKey(t.serverName || '') === canon
       ).length;
 
       loadoutMcpServers.push({
@@ -3784,21 +4429,21 @@ export function buildPersistedSessionTrace(input: BuildPersistedTraceInput): Ses
       });
     }
 
-    // Skills 交叉印证（Windows 路径已归一化）
     for (const sk of envSnapshot.skills) {
       const key = sk.name.toLowerCase();
+      const normPath = normalizeWinPath(sk.filePath);
       seenSkillKeys.add(key);
-      const hits = skillHits.get(key) || 0;
-      const inSystemPrompt =
-        skillsSection.toLowerCase().includes(key) ||
-        normalizeWinPath(skillsSection).includes(normalizeWinPath(sk.filePath));
+      const hits = Math.max(
+        skillHits.get(key) || 0,
+        normPath ? skillPathHits.get(normPath) || 0 : 0
+      );
 
       loadoutSkills.push({
         name: sk.name,
         scope: sk.scope,
         description: sk.description,
         filePath: sk.filePath,
-        inSystemPrompt,
+        inSystemPrompt: false,
         hitCount: hits,
       });
 
@@ -3813,21 +4458,16 @@ export function buildPersistedSessionTrace(input: BuildPersistedTraceInput): Ses
       });
     }
 
-    // 规则文件交叉印证（AGENTS.md / CLAUDE.md）
     for (const rf of envSnapshot.ruleFiles) {
       const normPath = normalizeWinPath(rf.filePath);
       const baseLower = getBaseName(rf.filePath).toLowerCase();
       const hits = Math.max(ruleHits.get(normPath) || 0, ruleHits.get(baseLower) || 0);
-      const inSystemPrompt =
-        Boolean(projectContextSection) &&
-        (projectContextSection.toLowerCase().includes(baseLower) ||
-          normalizeWinPath(projectContextSection).includes(normPath));
 
       loadoutRuleFiles.push({
         label: rf.label,
         filePath: rf.filePath,
         scope: rf.scope,
-        inSystemPrompt: inSystemPrompt || !hasPersistedSystemMessage,
+        inSystemPrompt: true,
         hitCount: hits,
       });
 
@@ -3843,9 +4483,11 @@ export function buildPersistedSessionTrace(input: BuildPersistedTraceInput): Ses
     }
   }
 
-  // 补充运行时动态发现但不在 envSnapshot 中的 MCP / Skill
+  // 补充运行时真实发生了调用、但当前未在静态列表中的动态 MCP / Skill 留痕到能力矩阵
   for (const [mcpKey, hits] of mcpHits.entries()) {
-    if (!seenMcpKeys.has(mcpKey)) {
+    const canon = normalizeMcpServerKey(mcpKey);
+    if (!seenMcpCanonKeys.has(canon)) {
+      seenMcpCanonKeys.add(canon);
       capabilities.push({
         id: `mcp-rt:${mcpKey}`,
         kind: 'mcp',
@@ -3857,6 +4499,7 @@ export function buildPersistedSessionTrace(input: BuildPersistedTraceInput): Ses
   }
   for (const [skillKey, hits] of skillHits.entries()) {
     if (!seenSkillKeys.has(skillKey)) {
+      seenSkillKeys.add(skillKey);
       capabilities.push({
         id: `skill-rt:${skillKey}`,
         kind: 'skill',
@@ -3871,8 +4514,6 @@ export function buildPersistedSessionTrace(input: BuildPersistedTraceInput): Ses
   const totalPromptEstimatedTokens = isForcedPrompt
     ? estimateTokens(forcedPromptContent || '')
     : sectionsArray.reduce((acc, s) => acc + s.estimatedTokens, 0);
-
-  const cwdFromSection = replayedSections.get('cwd')?.cleanContent;
   const loadout: TraceLoadoutLayer = {
     identity: {
       modelId: currentModelId || sessionState?.model?.id,
@@ -4365,7 +5006,12 @@ export function overlayLiveStreamingTrace(
         const liveToolState = liveTools[tcId];
         const liveTelTool = liveTelemetry?.toolsByCallId[tcId];
         const args = liveToolState?.args || tc.arguments || {};
-        const classified = classifyToolAction(tc.name, args, envSnapshot);
+        const classified = classifyToolAction(
+          tc.name,
+          args,
+          envSnapshot,
+          persistedModel.loadout.skills
+        );
         const status = liveToolState?.status || liveTelTool?.status || 'running';
         const output = liveToolState?.outputText || liveTelTool?.partialOutput || '';
         const dur = liveToolState?.durationMs ?? liveTelTool?.durationMs;
@@ -4561,7 +5207,12 @@ export function overlayLiveStreamingTrace(
         };
       }
     } else if (!nextNodeMap[nodeId]) {
-      const classified = classifyToolAction(lt.toolName, lt.args || {}, envSnapshot);
+      const classified = classifyToolAction(
+        lt.toolName,
+        lt.args || {},
+        envSnapshot,
+        persistedModel.loadout.skills
+      );
       addedToolCount += 1;
       targetTurn.counts.tools += 1;
 

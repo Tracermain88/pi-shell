@@ -10,10 +10,8 @@
  *      一键勾选进当前会话、回收站安全删除，以及新建空白 / Git 克隆 / 挂载本地目录三种导入方式。
  * ============================================================
  */
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle,
-  ArrowLeft,
   Check,
   ChevronDown,
   ChevronRight,
@@ -63,6 +61,19 @@ function formatTokenCount(n: number): string {
   return `${n}`;
 }
 
+/**
+ * SKILL.md 顶部 YAML Frontmatter（预览时剥离，避免与上方标题/简介重复；编辑时仍保留完整原文）。
+ * 兼容 BOM，且要求首行为 `key:` 形式，避免误吞正文中以 `---` 水平线开头的内容。
+ */
+const FRONTMATTER_RE = /^\uFEFF?---\r?\n[A-Za-z0-9_-]+:[\s\S]*?\r?\n---\r?\n?/;
+
+function stripFrontmatter(content: string): string {
+  const m = content.match(FRONTMATTER_RE);
+  if (!m) return content;
+  // 仅剥离紧随 Frontmatter 的空行，不吞正文缩进
+  return content.slice(m[0].length).replace(/^(?:[ \t]*\r?\n)+/, '');
+}
+
 export const SkillsManagerView: React.FC<SkillsManagerViewProps> = ({
   cwd,
   skills,
@@ -71,7 +82,6 @@ export const SkillsManagerView: React.FC<SkillsManagerViewProps> = ({
   stagedSkillPaths,
   onRefresh,
   onToggleSkillInSession,
-  onBackToChat,
   onNotify,
 }) => {
   const api = window.piShell;
@@ -90,6 +100,11 @@ export const SkillsManagerView: React.FC<SkillsManagerViewProps> = ({
   const [isSavingEdit, setIsSavingEdit] = useState(false);
   const [showAssets, setShowAssets] = useState(false);
   const [confirmDeleteDir, setConfirmDeleteDir] = useState<string | null>(null);
+
+  // 阅读预览：剥离顶部 YAML Frontmatter（编辑模式仍使用完整 detail.content）
+  const previewContent = useMemo(() => stripFrontmatter(detail?.content || ''), [detail?.content]);
+  /** 详情请求序号：快速切换技能时丢弃过期响应，防止旧详情覆盖新选中项的 editDraft */
+  const detailReqSeqRef = useRef(0);
 
   // 顶部弹窗：导入/新建技能 & 来源目录管理
   const [importModalTab, setImportModalTab] = useState<'none' | 'blank' | 'git' | 'folder'>('none');
@@ -152,22 +167,31 @@ export const SkillsManagerView: React.FC<SkillsManagerViewProps> = ({
   // 选中技能切换时自动读取完整 SKILL.md 正文与资源清单
   const loadDetail = useCallback(
     async (skill: SkillLibraryItem | null) => {
+      const reqSeq = ++detailReqSeqRef.current;
       if (!skill || !api?.readSkillDetail) {
         setDetail(null);
+        setIsLoadingDetail(false);
         return;
       }
+      // 切换到不同技能时先清空旧详情（同一技能保存后重载则保留，避免闪烁）
+      setDetail((prev) => (prev && prev.filePath === skill.filePath ? prev : null));
       setIsLoadingDetail(true);
       setIsEditing(false);
       setConfirmDeleteDir(null);
       setShowAssets(false);
       try {
         const res = await api.readSkillDetail(skill.filePath, cwd);
+        if (reqSeq !== detailReqSeqRef.current) return;
         setDetail(res);
         setEditDraft(res.content || '');
       } catch {
+        if (reqSeq !== detailReqSeqRef.current) return;
         setDetail(null);
+        setEditDraft('');
       } finally {
-        setIsLoadingDetail(false);
+        if (reqSeq === detailReqSeqRef.current) {
+          setIsLoadingDetail(false);
+        }
       }
     },
     [api, cwd]
@@ -176,6 +200,13 @@ export const SkillsManagerView: React.FC<SkillsManagerViewProps> = ({
   useEffect(() => {
     void loadDetail(selectedSkill);
   }, [selectedSkill?.id, loadDetail]);
+
+  // 当前来源筛选下技能数归零（如移除自定义目录后）时自动回退「全部」，避免隐藏胶囊导致的空白死角
+  useEffect(() => {
+    if (sourceFilter !== 'all' && !skills.some((s) => s.sourceKind === sourceFilter)) {
+      setSourceFilter('all');
+    }
+  }, [skills, sourceFilter]);
 
   const handleRefreshAll = async () => {
     setIsRefreshing(true);
@@ -292,94 +323,90 @@ export const SkillsManagerView: React.FC<SkillsManagerViewProps> = ({
     await onRefresh();
   };
 
-  const renderSkillCard = (item: SkillLibraryItem, compact = false) => {
+  /** 左栏扁平列表行：名称 + 必要微标 + 1 行截断描述 + 悬停星标与紧凑 +/✓ 按钮（Token 与来源收进 title） */
+  const renderSkillRow = (item: SkillLibraryItem, inSuite = false) => {
     const isSelected = selectedSkill?.id === item.id;
     const isInSession = stagedSet.has(normPath(item.dirPath));
+    const tooltip = [
+      item.name,
+      item.description,
+      `开局目录 ~${formatTokenCount(item.catalogTokensEst)} tok · 完整正文 ~${formatTokenCount(item.bodyTokensEst)} tok · 来源 ${item.sourceLabel}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
     return (
       <div
         key={item.id}
         data-skill-card={item.name}
         onClick={() => setSelectedSkillId(item.id)}
-        className={`group rounded-lg border transition-all cursor-pointer ${
-          compact ? 'px-2.5 py-2' : 'px-3 py-2.5'
-        } ${
-          isSelected
-            ? 'bg-white border-zinc-900/80 shadow-[0_1px_4px_rgba(0,0,0,0.06)]'
-            : 'bg-white border-[#ECECEE] hover:border-zinc-300'
+        title={tooltip}
+        className={`group flex items-center gap-1.5 ${inSuite ? 'pl-7' : 'pl-2.5'} pr-1.5 py-1.5 rounded-md cursor-pointer transition-colors ${
+          isSelected ? 'bg-zinc-900/[0.07]' : 'hover:bg-zinc-100/80'
         }`}
       >
-        <div className="flex items-start justify-between gap-2">
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5 flex-wrap">
-              <span className="text-[12.5px] font-semibold text-zinc-900 truncate">
-                {item.name}
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1 min-w-0">
+            <span
+              className={`text-[12.5px] truncate ${
+                isSelected ? 'font-semibold text-zinc-900' : 'font-medium text-zinc-800'
+              }`}
+            >
+              {item.name}
+            </span>
+            {item.isSuiteEntry && (
+              <span className="px-1 rounded bg-zinc-200/70 text-zinc-600 text-[9.5px] leading-[15px] shrink-0">
+                单入口
               </span>
-              {item.isSuiteEntry && (
-                <span className="px-1.5 py-px rounded bg-zinc-900 text-white text-[10px] font-medium shrink-0">
-                  推荐单入口
-                </span>
-              )}
-              <span className="px-1.5 py-px rounded bg-zinc-100 text-zinc-500 text-[10px] shrink-0">
-                {item.sourceLabel}
-              </span>
-            </div>
-            <p className="mt-1 text-[11.5px] text-zinc-500 line-clamp-2 leading-relaxed">
-              {item.description}
-            </p>
-          </div>
-
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              void handleToggleStar(item);
-            }}
-            className={`p-1 rounded-md transition-colors cursor-pointer shrink-0 ${
-              item.starred
-                ? 'text-amber-500 hover:bg-amber-50'
-                : 'text-zinc-300 opacity-0 group-hover:opacity-100 hover:text-zinc-600 hover:bg-zinc-100'
-            }`}
-            title={item.starred ? '取消置顶常用' : '置顶到右侧能力栏顶部'}
-          >
-            <Star className={`w-3.5 h-3.5 ${item.starred ? 'fill-amber-400' : ''}`} />
-          </button>
-        </div>
-
-        <div className="mt-2 flex items-center justify-between gap-1.5 text-[10.5px] text-zinc-400">
-          <div className="flex items-center gap-1.5 font-mono whitespace-nowrap overflow-hidden min-w-0">
-            <span title="挂载到当前会话时的开局目录开销">目录 ~{formatTokenCount(item.catalogTokensEst)}t</span>
-            <span>·</span>
-            <span title="触发按需加载后的完整正文体量">正文 ~{formatTokenCount(item.bodyTokensEst)}t</span>
+            )}
             {item.assetCount > 0 && (
-              <>
-                <span>·</span>
-                <span className="text-blue-600">{item.assetCount}资源</span>
-              </>
+              <span className="px-1 rounded bg-blue-50 text-blue-600 text-[9.5px] leading-[15px] shrink-0">
+                +{item.assetCount}资源
+              </span>
             )}
           </div>
-
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleSkillInSession(item.dirPath);
-            }}
-            className={`px-2 py-0.5 rounded-md text-[10.5px] font-medium whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
-              isInSession
-                ? 'bg-zinc-900 text-white'
-                : 'bg-zinc-100 text-zinc-600 hover:bg-zinc-200 hover:text-zinc-900'
-            }`}
-          >
-            {isInSession ? '已选入本会话' : '+ 本会话'}
-          </button>
+          {item.description && (
+            <p className="text-[11px] text-zinc-400 truncate leading-snug">{item.description}</p>
+          )}
         </div>
+
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            void handleToggleStar(item);
+          }}
+          className={`p-1 rounded transition-colors cursor-pointer shrink-0 ${
+            item.starred
+              ? 'text-amber-500 hover:bg-amber-50'
+              : 'text-zinc-300 opacity-0 group-hover:opacity-100 hover:text-zinc-600 hover:bg-zinc-200/60'
+          }`}
+          title={item.starred ? '取消置顶常用' : '置顶到右侧能力栏顶部'}
+        >
+          <Star className={`w-3 h-3 ${item.starred ? 'fill-amber-400' : ''}`} />
+        </button>
+
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleSkillInSession(item.dirPath);
+          }}
+          className={`w-5 h-5 rounded flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
+            isInSession
+              ? 'bg-zinc-900 text-white'
+              : 'text-zinc-400 opacity-60 group-hover:opacity-100 hover:bg-zinc-200 hover:text-zinc-900'
+          }`}
+          title={isInSession ? '已选入本会话（点击移出）' : '选入本会话（发送消息后生效）'}
+        >
+          {isInSession ? <Check className="w-3 h-3" /> : <Plus className="w-3 h-3" />}
+        </button>
       </div>
     );
   };
 
   // 去重统计可用筛选来源
   const sourceFilterOptions: Array<{ key: 'all' | SkillSourceKind; label: string }> = [
-    { key: 'all', label: `全部 (${skills.length})` },
+    { key: 'all', label: '全部' },
     { key: 'shared', label: 'D盘公共' },
     { key: 'agent', label: 'Pi 内置' },
     { key: 'plugins', label: 'pi-plugins' },
@@ -391,82 +418,27 @@ export const SkillsManagerView: React.FC<SkillsManagerViewProps> = ({
     (s) => s.kind === 'shared' || s.kind === 'agent' || s.kind === 'plugins' || s.kind === 'custom'
   );
 
+  const existingSourceCount = sources.filter((s) => s.exists).length;
+
   return (
     <div
       data-skills-manager-view="true"
       className="flex-1 min-w-0 h-full flex flex-col bg-white overflow-hidden"
     >
-      {/* 1. 顶栏操作区 */}
-      <div className="shrink-0 px-5 py-3 border-b border-[#ECECEE] bg-white flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <button
-            type="button"
-            onClick={onBackToChat}
-            className="inline-flex items-center gap-1 h-7 px-2 rounded-md text-[12px] text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 transition-colors cursor-pointer"
-            title="返回当前对话"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" />
-            <span>返回对话</span>
-          </button>
-          <span className="h-4 w-px bg-[#E4E4E7]" />
-          <div className="flex items-center gap-2">
-            <Layers className="w-4 h-4 text-zinc-800" />
-            <h1 className="text-[14px] font-semibold text-zinc-900">技能库管理</h1>
-            <span className="px-1.5 py-0.5 rounded-full bg-zinc-100 text-zinc-500 text-[11px] font-mono">
-              {skills.length}
-            </span>
-          </div>
+      {/* 1. 唯一一条极简顶栏：标题/数量 + 来源筛选胶囊 + 搜索 + 来源目录 + 导入 + 刷新 */}
+      <div className="h-12 shrink-0 px-4 border-b border-[#ECECEE] bg-white flex items-center gap-3">
+        <div
+          className="flex items-center gap-1.5 shrink-0"
+          title="默认不随新会话加载（0 Token 占位），需要时在右侧「能力」栏按会话勾选即可"
+        >
+          <Layers className="w-4 h-4 text-zinc-800" />
+          <h1 className="text-[13.5px] font-semibold text-zinc-900">技能库</h1>
+          <span className="text-[11.5px] font-mono text-zinc-400 tabular-nums">{skills.length}</span>
         </div>
 
-        <div className="flex items-center gap-2">
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="搜索技能、用途或套件…"
-              className="w-52 h-8 pl-8 pr-2.5 rounded-lg bg-[#F8F9FA] border border-[#E4E4E7] text-[12px] text-zinc-800 placeholder:text-zinc-400 focus:outline-none focus:bg-white focus:border-zinc-900 transition-colors"
-            />
-          </div>
+        <span className="h-4 w-px bg-[#E4E4E7] shrink-0" />
 
-          <button
-            type="button"
-            onClick={() => setIsSourcesModalOpen(true)}
-            className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg bg-white border border-zinc-200 hover:bg-zinc-50 text-[12px] text-zinc-700 cursor-pointer transition-colors"
-            title="管理本地扫描的外部技能目录"
-          >
-            <FolderOpen className="w-3.5 h-3.5 text-zinc-500" />
-            <span>来源目录 ({sources.filter((s) => s.exists).length})</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setBlankTargetRoot(sharedSkillsDir);
-              setImportModalTab('blank');
-            }}
-            className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#18181B] hover:bg-zinc-800 text-white text-[12px] font-medium cursor-pointer transition-colors"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>导入 / 新建</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={isRefreshing}
-            onClick={() => void handleRefreshAll()}
-            className="h-8 w-8 rounded-lg bg-white border border-zinc-200 hover:bg-zinc-50 text-zinc-600 flex items-center justify-center cursor-pointer transition-colors"
-            title="重新扫描全部技能目录"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
-          </button>
-        </div>
-      </div>
-
-      {/* 2. 来源筛选胶囊条 */}
-      <div className="shrink-0 px-5 py-2 border-b border-[#F1F2F4] bg-[#FAFAFA] flex items-center justify-between gap-3">
-        <div className="flex items-center gap-1.5 overflow-x-auto">
+        <div className="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto [scrollbar-width:none]">
           {sourceFilterOptions.map((opt) => {
             const count =
               opt.key === 'all'
@@ -479,27 +451,73 @@ export const SkillsManagerView: React.FC<SkillsManagerViewProps> = ({
                 key={opt.key}
                 type="button"
                 onClick={() => setSourceFilter(opt.key)}
-                className={`h-6 px-2.5 rounded-full text-[11.5px] transition-colors cursor-pointer shrink-0 ${
+                className={`h-6 px-2 rounded-full text-[11.5px] whitespace-nowrap transition-colors cursor-pointer shrink-0 ${
                   active
                     ? 'bg-[#18181B] text-white font-medium'
-                    : 'bg-white border border-zinc-200/80 text-zinc-600 hover:text-zinc-900'
+                    : 'text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900'
                 }`}
               >
-                {opt.key === 'all' ? opt.label : `${opt.label} (${count})`}
+                {opt.label}
+                {opt.key !== 'all' && (
+                  <span className={`ml-1 tabular-nums ${active ? 'text-white/70' : 'text-zinc-400'}`}>
+                    {count}
+                  </span>
+                )}
               </button>
             );
           })}
         </div>
 
-        <span className="text-[11px] text-zinc-400 hidden lg:inline truncate">
-          默认不随新会话加载（0 Token 占位），需要时在右侧「能力」栏按会话勾选即可
-        </span>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="搜索技能…"
+              className="w-44 h-7 pl-7 pr-2 rounded-md bg-[#F6F6F7] border border-transparent text-[12px] text-zinc-800 placeholder:text-zinc-400 focus:outline-none focus:bg-white focus:border-zinc-300 transition-colors"
+            />
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setIsSourcesModalOpen(true)}
+            className="relative h-7 w-7 rounded-md text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 flex items-center justify-center cursor-pointer transition-colors"
+            title={`管理本地扫描的技能来源目录（${existingSourceCount} 个）`}
+          >
+            <FolderOpen className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => void handleRefreshAll()}
+            disabled={isRefreshing}
+            className="h-7 w-7 rounded-md text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900 flex items-center justify-center cursor-pointer transition-colors disabled:opacity-50"
+            title="重新扫描全部技能目录"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setBlankTargetRoot(sharedSkillsDir);
+              setImportModalTab('blank');
+            }}
+            className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-[#18181B] hover:bg-zinc-800 text-white text-[12px] font-medium cursor-pointer transition-colors"
+            title="新建空白技能 / Git 克隆 / 挂载本地目录"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>导入</span>
+          </button>
+        </div>
       </div>
 
-      {/* 3. 主体双栏：左技能目录 + 右详情/正文阅读与编辑 */}
+      {/* 2. 主体双栏：左技能扁平列表 + 右详情/正文阅读与编辑 */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
-        {/* 左栏列表 */}
-        <div className="w-[320px] xl:w-[360px] shrink-0 border-r border-[#ECECEE] bg-[#F8F9FA]/60 overflow-y-auto p-3 space-y-2.5">
+        {/* 左栏扁平列表 */}
+        <div className="w-[300px] xl:w-[340px] shrink-0 border-r border-[#ECECEE] bg-[#FAFAFA] overflow-y-auto p-2 space-y-2">
           {filteredSkills.length === 0 ? (
             <div className="py-12 text-center space-y-2">
               <Sparkles className="w-6 h-6 text-zinc-300 mx-auto" />
@@ -517,14 +535,14 @@ export const SkillsManagerView: React.FC<SkillsManagerViewProps> = ({
             </div>
           ) : (
             <>
-              {/* 套件折叠组 */}
+              {/* 套件折叠组：套件头只标一次来源与数量 */}
               {groupedList.suites.map((suite) => {
                 const isCollapsed = Boolean(collapsedSuites[suite.suiteId]);
+                const suiteSources = Array.from(new Set(suite.items.map((i) => i.sourceLabel))).join(
+                  ' / '
+                );
                 return (
-                  <div
-                    key={suite.suiteId}
-                    className="rounded-xl border border-[#E4E4E7] bg-[#F4F4F5]/60 p-2 space-y-2"
-                  >
+                  <div key={suite.suiteId}>
                     <button
                       type="button"
                       onClick={() =>
@@ -533,36 +551,43 @@ export const SkillsManagerView: React.FC<SkillsManagerViewProps> = ({
                           [suite.suiteId]: !isCollapsed,
                         }))
                       }
-                      className="w-full px-1 flex items-center justify-between text-left cursor-pointer"
+                      className="w-full h-7 px-1.5 rounded-md flex items-center gap-1.5 text-left hover:bg-zinc-100/80 cursor-pointer transition-colors"
+                      title="多技能套件：挂载总纲单入口后按文档懒加载其余子技能"
                     >
-                      <div className="flex items-center gap-1.5">
-                        {isCollapsed ? (
-                          <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
-                        ) : (
-                          <ChevronDown className="w-3.5 h-3.5 text-zinc-500" />
-                        )}
-                        <Package className="w-3.5 h-3.5 text-zinc-700" />
-                        <span className="text-[12px] font-semibold text-zinc-800">
-                          {suite.suiteLabel}
-                        </span>
-                        <span className="text-[11px] font-mono text-zinc-400">
-                          ({suite.items.length})
-                        </span>
-                      </div>
-                      <span className="text-[10.5px] text-zinc-400">按需懒加载套件</span>
+                      {isCollapsed ? (
+                        <ChevronRight className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                      )}
+                      <Package className="w-3.5 h-3.5 text-zinc-600 shrink-0" />
+                      <span className="text-[12px] font-semibold text-zinc-800 truncate">
+                        {suite.suiteLabel}
+                      </span>
+                      <span className="text-[11px] text-zinc-400 whitespace-nowrap shrink-0">
+                        · {suiteSources} · {suite.items.length}
+                      </span>
                     </button>
 
                     {!isCollapsed && (
-                      <div className="space-y-1.5">
-                        {suite.items.map((item) => renderSkillCard(item, true))}
+                      <div className="mt-px space-y-px">
+                        {suite.items.map((item) => renderSkillRow(item, true))}
                       </div>
                     )}
                   </div>
                 );
               })}
 
-              {/* 独立技能卡片 */}
-              {groupedList.standalone.map((item) => renderSkillCard(item))}
+              {/* 独立技能扁平列表 */}
+              {groupedList.standalone.length > 0 && (
+                <div className="space-y-px">
+                  {groupedList.suites.length > 0 && (
+                    <div className="h-6 px-2 flex items-center text-[11px] text-zinc-400">
+                      独立技能 · {groupedList.standalone.length}
+                    </div>
+                  )}
+                  {groupedList.standalone.map((item) => renderSkillRow(item))}
+                </div>
+              )}
             </>
           )}
         </div>
@@ -620,11 +645,12 @@ export const SkillsManagerView: React.FC<SkillsManagerViewProps> = ({
                     {!isEditing ? (
                       <button
                         type="button"
+                        disabled={isLoadingDetail || !detail?.ok}
                         onClick={() => {
                           setEditDraft(detail?.content || '');
                           setIsEditing(true);
                         }}
-                        className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg bg-white border border-zinc-200 hover:bg-zinc-50 text-[12px] text-zinc-700 cursor-pointer"
+                        className="inline-flex items-center gap-1 h-8 px-2.5 rounded-lg bg-white border border-zinc-200 hover:bg-zinc-50 text-[12px] text-zinc-700 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-white"
                       >
                         <Pencil className="w-3.5 h-3.5" />
                         <span>编辑</span>
@@ -701,10 +727,20 @@ export const SkillsManagerView: React.FC<SkillsManagerViewProps> = ({
                   {selectedSkill.description}
                 </p>
 
-                {/* 路径与共享提示行 */}
-                <div className="flex flex-wrap items-center gap-3 text-[11.5px] text-zinc-500">
-                  <span className="font-mono truncate max-w-[520px]" title={selectedSkill.filePath}>
-                    {selectedSkill.filePath}
+                {/* 路径行：共享库仅以克制的内联徽章提示 */}
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-zinc-500">
+                  <span className="inline-flex items-center gap-1.5 min-w-0">
+                    <span className="font-mono truncate max-w-[520px]" title={selectedSkill.filePath}>
+                      {selectedSkill.filePath}
+                    </span>
+                    {selectedSkill.sharedWithExternal && (
+                      <span
+                        className="px-1.5 rounded bg-amber-50 border border-amber-200/70 text-amber-700 text-[10.5px] leading-[16px] whitespace-nowrap shrink-0 cursor-help"
+                        title={`位于跨 Agent 共享库（${sharedSkillsDir}），编辑或删除将同步影响 DSH 及所有共享此目录的 Agent。`}
+                      >
+                        DSH 共享
+                      </span>
+                    )}
                   </span>
                   <span className="font-mono text-zinc-400">
                     开局目录 ~{formatTokenCount(selectedSkill.catalogTokensEst)} tok · 完整正文 ~
@@ -725,15 +761,6 @@ export const SkillsManagerView: React.FC<SkillsManagerViewProps> = ({
                     </button>
                   )}
                 </div>
-
-                {selectedSkill.sharedWithExternal && (
-                  <div className="px-3 py-1.5 rounded-lg bg-amber-50/70 border border-amber-200/60 text-[11.5px] text-amber-800 flex items-center gap-2">
-                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                    <span>
-                      位于跨 Agent 共享库（D:\aiwork\agent-shared\skills），编辑或删除将同步影响 DSH 及所有共享此目录的 Agent。
-                    </span>
-                  </div>
-                )}
 
                 {showAssets && detail && detail.assets.length > 0 && (
                   <div className="p-2.5 rounded-lg bg-[#F8F9FA] border border-[#ECECEE] max-h-32 overflow-y-auto flex flex-wrap gap-1.5">
@@ -770,7 +797,7 @@ export const SkillsManagerView: React.FC<SkillsManagerViewProps> = ({
                   />
                 ) : detail?.ok ? (
                   <div className="max-w-[820px]">
-                    <MarkdownRenderer text={detail.content} />
+                    <MarkdownRenderer text={previewContent} />
                   </div>
                 ) : (
                   <div className="text-[12.5px] text-red-600">

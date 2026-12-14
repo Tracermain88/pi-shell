@@ -54,7 +54,6 @@ import {
 import type {
   AutocompactConfig,
   BridgeRuntimeInfo,
-  BuiltinToolGroupId,
   CodemodeStatus,
   ContextWindowSource,
   DefaultSafetyMode,
@@ -3808,50 +3807,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         }`}
                       />
                     </button>
-                  </div>
-
-                  {/* 6. 新会话默认内置工具基线（默认全部关闭 = 100% 纯 4 工具裸机） */}
-                  <div className="px-4 py-3 space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="text-[13px] font-medium text-[#18181B]">新会话默认内置工具</div>
-                        <div className="text-[12px] text-zinc-500">
-                          默认全不选（纯 4 工具裸机）；可按习惯为新会话预设常开工具，Skills 与 MCP 仍默认全关
-                        </div>
-                      </div>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {(
-                        [
-                          { id: 'web', label: '联网搜索与抓取' },
-                          { id: 'browser', label: '内置浏览器' },
-                          { id: 'codemode', label: '代码编排沙箱' },
-                          { id: 'subagent', label: '只读子代理' },
-                          { id: 'interactive', label: '交互卡片与进度灯' },
-                        ] as Array<{ id: BuiltinToolGroupId; label: string }>
-                      ).map((g) => {
-                        const active = sessionPrefs.defaultToolGroups.includes(g.id);
-                        return (
-                          <button
-                            key={g.id}
-                            type="button"
-                            onClick={() => {
-                              const next = active
-                                ? sessionPrefs.defaultToolGroups.filter((id) => id !== g.id)
-                                : [...sessionPrefs.defaultToolGroups, g.id];
-                              void handleUpdateSessionPrefs({ defaultToolGroups: next });
-                            }}
-                            className={`h-7 px-2.5 rounded-lg text-[11.5px] border transition-colors cursor-pointer ${
-                              active
-                                ? 'bg-[#18181B] border-[#18181B] text-white font-medium'
-                                : 'bg-white border-zinc-200 text-zinc-600 hover:border-zinc-300 hover:text-zinc-900'
-                            }`}
-                          >
-                            {g.label}
-                          </button>
-                        );
-                      })}
-                    </div>
                   </div>
                 </div>
               </div>
