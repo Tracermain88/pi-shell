@@ -1454,6 +1454,7 @@ function getShellMetaFilePath(): string {
 interface ShellMetaDoc {
   repoSlug?: string;
   workspaces?: string[];
+  lastWorkspace?: string;
   archivedSessionIds?: string[];
   desktopNotifyEnabled?: boolean;
   bundledFileHashes?: Record<string, string>;
@@ -1476,6 +1477,7 @@ function readShellMeta(): ShellMetaDoc {
     workspaces: Array.isArray(raw.workspaces)
       ? raw.workspaces.filter((w): w is string => typeof w === 'string' && w.trim().length > 0)
       : [],
+    lastWorkspace: typeof raw.lastWorkspace === 'string' ? raw.lastWorkspace.trim() : '',
     archivedSessionIds: Array.isArray(raw.archivedSessionIds)
       ? raw.archivedSessionIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
       : [],
@@ -1491,6 +1493,8 @@ function updateShellMeta(patch: Partial<ShellMetaDoc>): ShellMetaDoc {
   const next: ShellMetaDoc = {
     repoSlug: patch.repoSlug !== undefined ? patch.repoSlug : current.repoSlug || '',
     workspaces: patch.workspaces !== undefined ? patch.workspaces : current.workspaces || [],
+    lastWorkspace:
+      patch.lastWorkspace !== undefined ? patch.lastWorkspace : current.lastWorkspace || '',
     archivedSessionIds:
       patch.archivedSessionIds !== undefined
         ? patch.archivedSessionIds
@@ -1535,35 +1539,149 @@ function normalizeFsPathKey(p: string): string {
   return path.resolve(p).toLowerCase();
 }
 
-/** 获取用户已收藏的多工作区目录列表（自动确保当前活动目录在内并过滤已失效路径） */
+/** 判断目标路径是否为已存在的真实目录 */
+function isExistingDirectory(dirPath?: string): boolean {
+  if (!dirPath || !dirPath.trim()) return false;
+  try {
+    return fs.statSync(path.resolve(dirPath.trim())).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** 确保目录存在且当前进程具备真实写入权限（通过探针文件可靠规避 Windows Program Files ACL 假阳性） */
+function ensureWritableDirectory(dirPath: string): boolean {
+  try {
+    const resolved = path.resolve(dirPath);
+    fs.mkdirSync(resolved, { recursive: true });
+    const probe = path.join(resolved, `.pi-shell-write-probe-${process.pid}-${Date.now()}`);
+    fs.writeFileSync(probe, '', 'utf-8');
+    fs.unlinkSync(probe);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 获取 Pi Shell 专属默认工作区目录（仅在首次安装或工作区列表为空时使用）：
+ * 1. 优先在客户端自身安装目录下自动创建独立 `workspace` 子目录（便携版取 PORTABLE_EXECUTABLE_DIR，安装版取 exe 所在目录，开发态取项目根目录）；
+ * 2. 若安装目录位于只读位置（如受系统保护的 C:\Program Files），自动降级到 `<agent-dir>\workspace`；
+ * 3. 绝不擅自把用户电脑上某个外部根目录（如 D:\aiwork）塞进默认工作区。
+ */
+export function getDedicatedDefaultWorkspaceDir(): string {
+  const candidates: string[] = [];
+
+  const portableDir = (process.env.PORTABLE_EXECUTABLE_DIR || '').trim();
+  if (portableDir) {
+    candidates.push(path.join(portableDir, 'workspace'));
+  } else {
+    const electron = getElectronModule();
+    if (electron?.app) {
+      try {
+        if (electron.app.isPackaged) {
+          candidates.push(path.join(path.dirname(electron.app.getPath('exe')), 'workspace'));
+        } else {
+          candidates.push(path.join(electron.app.getAppPath(), 'workspace'));
+        }
+      } catch {
+        // 忽略 Electron app 尚未就绪异常
+      }
+    } else {
+      // 纯 Node/测试环境回退至仓库根目录下 workspace
+      candidates.push(path.join(path.resolve(__dirname, '..'), 'workspace'));
+    }
+  }
+
+  candidates.push(path.join(resolvePiAgentDir(), 'workspace'));
+  candidates.push(path.join(os.homedir(), 'PiShellWorkspace'));
+
+  for (const dir of candidates) {
+    if (ensureWritableDirectory(dir)) {
+      return path.resolve(dir);
+    }
+  }
+  return path.resolve(candidates[candidates.length - 1]);
+}
+
+/** 记录用户当前主动选用的工作区，供下次重启/更新后原样恢复 */
+export function setLastWorkspace(dirPath: string): void {
+  if (!isExistingDirectory(dirPath)) return;
+  const resolved = path.resolve(dirPath.trim());
+  const current = readShellMeta();
+  if (
+    current.lastWorkspace &&
+    normalizeFsPathKey(current.lastWorkspace) === normalizeFsPathKey(resolved)
+  ) {
+    return;
+  }
+  updateShellMeta({ lastWorkspace: resolved });
+}
+
+/**
+ * 解析客户端启动时的目标工作区：
+ * 1. 若用户已有保存的工作区列表，优先恢复上次使用的 `lastWorkspace`（且仍在列表中）；
+ * 2. 否则使用工作区列表中的首个有效目录（绝不复活用户已删除的旧目录）；
+ * 3. 仅当列表为空时，才在安装目录下创建并启用专属默认 `workspace` 文件夹。
+ */
+export function resolveStartupWorkspaceDir(): string {
+  const meta = readShellMeta();
+  const validWorkspaces: string[] = [];
+  const seen = new Set<string>();
+
+  for (const raw of meta.workspaces || []) {
+    if (!isExistingDirectory(raw)) continue;
+    const resolved = path.resolve(raw.trim());
+    const key = normalizeFsPathKey(resolved);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    validWorkspaces.push(resolved);
+  }
+
+  if (meta.lastWorkspace && isExistingDirectory(meta.lastWorkspace)) {
+    const lastResolved = path.resolve(meta.lastWorkspace.trim());
+    const lastKey = normalizeFsPathKey(lastResolved);
+    if (seen.has(lastKey)) {
+      return lastResolved;
+    }
+  }
+
+  if (validWorkspaces.length > 0) {
+    return validWorkspaces[0];
+  }
+
+  return getDedicatedDefaultWorkspaceDir();
+}
+
+/** 获取用户已收藏的多工作区目录列表（过滤失效路径；仅在列表为空时兜底安装目录专属 workspace） */
 export function getWorkspaces(activeCwd?: string): string[] {
   const meta = readShellMeta();
   const seen = new Set<string>();
   const result: string[] = [];
 
   const appendIfValid = (rawDir?: string) => {
-    if (!rawDir || !rawDir.trim()) return;
-    const resolved = path.resolve(rawDir.trim());
+    if (!isExistingDirectory(rawDir)) return;
+    const resolved = path.resolve(rawDir!.trim());
     const key = normalizeFsPathKey(resolved);
     if (seen.has(key)) return;
-    if (fs.existsSync(resolved)) {
-      seen.add(key);
-      result.push(resolved);
-    }
+    seen.add(key);
+    result.push(resolved);
   };
 
   for (const w of meta.workspaces || []) {
     appendIfValid(w);
   }
-  appendIfValid(activeCwd);
 
-  // 如果列表为空，兜底加入默认 D:\aiwork 或当前进程目录
+  // 仅当用户尚未保存任何有效工作区时，才兜底当前活动目录或安装目录专属 workspace；
+  // 绝不把临时查看历史会话时的外部目录静默复活写回用户的收藏列表
   if (result.length === 0) {
-    appendIfValid('D:\\aiwork');
-    if (result.length === 0) appendIfValid(process.cwd());
+    appendIfValid(activeCwd);
+  }
+  if (result.length === 0) {
+    appendIfValid(getDedicatedDefaultWorkspaceDir());
   }
 
-  // 若列表有自动补齐变化，顺手写回保持一致
+  // 若列表有过滤失效路径或首次自动补齐变化，顺手写回保持一致
   const savedKeys = (meta.workspaces || []).map(normalizeFsPathKey).join('|');
   const nextKeys = result.map(normalizeFsPathKey).join('|');
   if (savedKeys !== nextKeys) {
@@ -1575,25 +1693,31 @@ export function getWorkspaces(activeCwd?: string): string[] {
 
 /** 添加一个新的工作区目录到收藏列表并去重返回 */
 export function addWorkspace(dirPath: string, activeCwd?: string): string[] {
-  const current = getWorkspaces(activeCwd);
-  if (!dirPath || !dirPath.trim()) return current;
+  const current = getWorkspaces(activeCwd || dirPath);
+  if (!isExistingDirectory(dirPath)) return current;
   const resolved = path.resolve(dirPath.trim());
-  if (!fs.existsSync(resolved)) return current;
 
   const key = normalizeFsPathKey(resolved);
   const exists = current.some((w) => normalizeFsPathKey(w) === key);
   const next = exists ? current : [resolved, ...current];
-  updateShellMeta({ workspaces: next });
+  if (!exists) {
+    updateShellMeta({ workspaces: next });
+  }
   return next;
 }
 
-/** 从多工作区收藏列表中移除指定目录（不删除硬盘上的真实文件夹） */
+/** 从多工作区收藏列表中移除指定目录（不删除硬盘上的真实文件夹，并同步清理过期的 lastWorkspace） */
 export function removeWorkspace(dirPath: string, activeCwd?: string): string[] {
   const current = getWorkspaces(activeCwd);
   if (!dirPath || !dirPath.trim()) return current;
   const targetKey = normalizeFsPathKey(dirPath.trim());
   const next = current.filter((w) => normalizeFsPathKey(w) !== targetKey);
-  updateShellMeta({ workspaces: next });
+  const meta = readShellMeta();
+  const patch: Partial<ShellMetaDoc> = { workspaces: next };
+  if (meta.lastWorkspace && normalizeFsPathKey(meta.lastWorkspace) === targetKey) {
+    patch.lastWorkspace = next[0] || '';
+  }
+  updateShellMeta(patch);
   return next;
 }
 

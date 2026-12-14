@@ -246,6 +246,19 @@
   - 新增 `MathRenderer.tsx` 动态懒加载 KaTeX（独立异步分包 + 严格 `trust: false` 防 XSS），支持行内 `$...$`/`\(...\)` 与居中块级 `$$...$$`/`\[...\]`（内置价格 `$0.05` 防误判与悬停复制 LaTeX）；
   - 代码块顶栏新增「折行」开关，表格右上角新增悬停「复制表格」按钮，流式输出末尾自动补齐未闭合 `**`/`\`` 标记防闪烁并配柔和呼吸光标；通过 `QA_TYPOGRAPHY_UPGRADE_PASS=true`、`AUDIT_FIXES_ALL_PASS=true`、`QA_PASTE_AND_CLEAN_REPLY_PASS=true`。
 
+### 第十九阶段：渐进式 HTML/SVG 沙箱预览（方案 B+）、排版微调与安装目录专属默认工作区
+- [x] **根除每次更新/重启强制复活 `D:\aiwork` 为默认工作区的底层缺陷（`electron/updaterAndAuth.ts` / `electron/main.ts` / `src/App.tsx` / `SettingsModal.tsx` / `.gitignore`）**：
+  - 彻底移除主进程与前端初始态中硬编码的 `D:\aiwork` 默认兜底逻辑；
+  - `ShellMetaDoc` 新增 `lastWorkspace` 字段与 `resolveStartupWorkspaceDir()`：启动/更新后优先恢复用户上次选用的工作区或收藏列表首位有效目录；在「全部」视图点开旧历史会话时不再把已删除目录静默写回收藏列表；
+  - 新增 `getDedicatedDefaultWorkspaceDir()`：仅在全新安装或工作区列表为空时，自动在客户端安装目录下创建专属 `workspace` 子目录（只读安装目录自动降级至 `<agent-dir>\workspace`，开发态加入 `.gitignore` 避免污染仓库）。
+- [x] **方案 B+ 纯前端渐进增强——HTML / SVG 沙箱预览卡片（`src/components/ArtifactPreviewBlock.tsx` / `MarkdownRenderer.tsx`）**：
+  - 零系统提示词改动、零额外 Token 消耗、不强制 AI 输出特定格式；
+  - **` ```svg `**（及含完整 `<svg>` 的 ` ```xml `）：流式输出完成后自动默认展示矢量「预览」，采用静态去脚本消毒 + 零脚本 `<iframe sandbox="">` + 严格 CSP 双层防护，内置「预览 | 源码」切换、全屏缩放灯箱（`40%~240%` + `Esc` 捕获关闭）、导出 `.svg` 与复制源码；
+  - **` ```html ` / ` ```htm `**：默认保持语法高亮「源码」（零打扰），顶栏提供「预览 | 源码」切换、`折行`、刷新重演、全屏灯箱与导出 `.html`；预览运行在严格隔离的 `<iframe sandbox="allow-scripts">`（严禁 `allow-same-origin` / `allow-top-navigation` / `allow-popups`），无法访问宿主与本地权限。
+- [x] **两处对话排版精细打磨（`src/components/MarkdownRenderer.tsx`）**：
+  - 自动识别模型常写的单行纯加粗短小节行（如 `**唯一实质改动**`、`**连带变化**`，自动排除带句末陈述标点的整句总结），赋予清晰的“上疏下密”小节留白；
+  - 无序列表改用柔和 `4.5px` 细圆点（二级嵌套自动切换空心细环），与中文正文基线精准垂直居中对齐；通过 `QA_ARTIFACTS_AND_WORKSPACE_PASS=true`、`QA_TYPOGRAPHY_UPGRADE_PASS=true`、`QA_PASTE_AND_CLEAN_REPLY_PASS=true`、`AUDIT_FIXES_ALL_PASS=true`。
+
 ---
 
 ## 🚧 后续可选演进方向

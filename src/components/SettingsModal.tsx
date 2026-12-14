@@ -353,7 +353,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       } else {
         // 浏览器纯预览态演示数据
         setEnvSnapshot({
-          cwd: runtime.cwd || 'D:\\aiwork',
+          cwd: runtime.cwd || 'workspace',
           agentDir: runtime.agentDir || 'D:\\aiwork\\piwork\\pi-agent',
           ruleFiles: [],
           skills: [
@@ -1836,7 +1836,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const agentDirPath =
     piUpdateStatus?.agentDir || runtime.agentDir || 'D:\\aiwork\\piwork\\pi-agent';
-  const cwdPath = runtime.cwd || 'D:\\aiwork';
+  const cwdPath = runtime.cwd || '';
   const currentPiVersion = normalizeVersion(
     piUpdateStatus?.currentVersion || runtime.piVersion,
     '1.9.1'
@@ -3018,8 +3018,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div className="px-4 py-3.5 flex items-center justify-between gap-4">
                   <div className="min-w-0 space-y-0.5">
                     <div className="text-[13px] font-medium text-[#18181B]">当前工作区位置</div>
-                    <div className="text-[12px] font-mono text-zinc-500 truncate" title={cwdPath}>
-                      {cwdPath}
+                    <div className="text-[12px] font-mono text-zinc-500 truncate" title={cwdPath || '未选择工作区'}>
+                      {cwdPath || '未选择工作区'}
                     </div>
                   </div>
 

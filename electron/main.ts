@@ -15,7 +15,6 @@
 import { app, BrowserWindow, dialog, ipcMain } from 'electron';
 import crypto from 'crypto';
 import fs from 'fs';
-import os from 'os';
 import path from 'path';
 import { resolvePiAgentDir } from './piRpcBridge';
 import { getPoolIconPath, PiWorkerPool, type ActivateSessionOptions } from './piWorkerPool';
@@ -78,6 +77,7 @@ import {
   readFileForPreview,
   removeProviderAuth,
   removeWorkspace,
+  resolveStartupWorkspaceDir,
   revealFileInExplorer,
   runPiUpdate,
   runShellUpdate,
@@ -88,6 +88,7 @@ import {
   saveShellPathConfig,
   saveShellRepoConfig,
   setDesktopNotifyEnabled,
+  setLastWorkspace,
   setSessionArchived,
   setShellToolModeConfig,
   updateMcpServer,
@@ -135,21 +136,8 @@ const bridge = new PiWorkerPool(() => mainWindow, getPoolIconPath());
 bridge.setNotificationsEnabled(getDesktopNotifyEnabled());
 const builtinBrowserBridge = new BuiltinBrowserBridge(
   () => mainWindow,
-  () => bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir()
+  () => bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir()
 );
-
-/** 决定启动时的默认工作目录（兼容所有 Windows 电脑：优先 D:\aiwork，其次用户文档目录/主目录，绝不落到只读 Program Files） */
-function getDefaultWorkspaceDir(): string {
-  const preferred = 'D:\\aiwork';
-  if (fs.existsSync(preferred)) return preferred;
-  try {
-    const docs = app.getPath('documents');
-    if (docs && fs.existsSync(docs)) return docs;
-  } catch {
-    // 忽略
-  }
-  return os.homedir() || process.cwd();
-}
 
 /** 计算缓冲区 SHA-256 十六进制摘要 */
 function sha256Hex(buf: Buffer): string {
@@ -412,14 +400,29 @@ bridge.on('focus-session', (payload) => {
 function registerIpcHandlers(): void {
   // --- 1. 核心 Pi RPC 进程桥与会话控制 ---
   ipcMain.handle('pi:start-bridge', async (_e, cwd?: string, sessionPath?: string) => {
-    const dir = cwd || getDefaultWorkspaceDir();
-    addWorkspace(dir, dir);
+    const dir = cwd || resolveStartupWorkspaceDir();
+    const savedList = getWorkspaces(dir);
+    const isSaved = savedList.some(
+      (w) => path.resolve(w).toLowerCase() === path.resolve(dir).toLowerCase()
+    );
+    if (!sessionPath || isSaved) {
+      addWorkspace(dir, dir);
+      setLastWorkspace(dir);
+    }
     return bridge.start(dir, sessionPath);
   });
 
   ipcMain.handle('pi:activate-session', async (_e, opts: ActivateSessionOptions) => {
-    const dir = opts?.cwd || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
-    addWorkspace(dir, dir);
+    const dir = opts?.cwd || bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir();
+    const savedList = getWorkspaces();
+    const isSaved = savedList.some(
+      (w) => path.resolve(w).toLowerCase() === path.resolve(dir).toLowerCase()
+    );
+    // 仅当用户主动新建/切换工作区或目标目录已在收藏列表中时持久化，避免在「全部」视图误点旧会话复活已删目录
+    if (opts?.isNew || isSaved) {
+      addWorkspace(dir, dir);
+      setLastWorkspace(dir);
+    }
     return bridge.activateSession({ ...opts, cwd: dir });
   });
 
@@ -466,7 +469,7 @@ function registerIpcHandlers(): void {
     if (!mainWindow) return null;
     const result = await dialog.showOpenDialog(mainWindow, {
       title: '选择 Pi 工作区文件夹',
-      defaultPath: bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir(),
+      defaultPath: bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir(),
       properties: ['openDirectory'],
     });
     if (result.canceled || result.filePaths.length === 0) return null;
@@ -576,7 +579,7 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('pi:run-pi-update', async () => {
     const prevRuntime = bridge.getRuntimeInfo();
-    const targetCwd = prevRuntime.cwd || getDefaultWorkspaceDir();
+    const targetCwd = prevRuntime.cwd || resolveStartupWorkspaceDir();
     let activeSessionFile = bridge.getLastSessionPath();
 
     // 更新前若前台在线先读取当前会话文件，随后无条件停止全部前/后台 Worker 以彻底释放 Windows 文件锁
@@ -636,36 +639,36 @@ function registerIpcHandlers(): void {
 
   // --- 4. 对话框原生附件/图片选择、拖拽文件解析与 `@` 工作区文件检索 ---
   ipcMain.handle('pi:pick-attachments', async () => {
-    const cwd = bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    const cwd = bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir();
     return pickAttachments(mainWindow, cwd);
   });
 
   ipcMain.handle('pi:read-dropped-file-paths', async (_e, filePaths: string[]) => {
-    const cwd = bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    const cwd = bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir();
     return readDroppedFilePaths(filePaths, cwd);
   });
 
   ipcMain.handle('pi:read-clipboard-attachments', async () => {
-    const cwd = bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    const cwd = bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir();
     return readClipboardAttachments(cwd);
   });
 
   ipcMain.handle('pi:list-workspace-files', async (_e, query?: string) => {
-    const cwd = bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    const cwd = bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir();
     return listWorkspaceFiles(query, cwd);
   });
 
   // --- 5. 多工作区管理与原生会话删除 / 归档 ---
   ipcMain.handle('pi:get-workspaces', async () => {
-    return getWorkspaces(bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir());
+    return getWorkspaces();
   });
 
   ipcMain.handle('pi:add-workspace', async (_e, dirPath: string) => {
-    return addWorkspace(dirPath, bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir());
+    return addWorkspace(dirPath);
   });
 
   ipcMain.handle('pi:remove-workspace', async (_e, dirPath: string) => {
-    return removeWorkspace(dirPath, bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir());
+    return removeWorkspace(dirPath);
   });
 
   ipcMain.handle('pi:set-session-archived', async (_e, sessionId: string, archived: boolean) => {
@@ -680,7 +683,7 @@ function registerIpcHandlers(): void {
 
   // --- 6. 原生环境快照（第 0 步规则/Skills/MCP）、MCP 启停与全局 AGENTS.md 编辑 ---
   ipcMain.handle('pi:get-environment-snapshot', async (_e, cwdOverride?: string) => {
-    const cwd = cwdOverride || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    const cwd = cwdOverride || bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir();
     return getEnvironmentSnapshot(cwd);
   });
 
@@ -717,17 +720,17 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('pi:read-file-preview', async (_e, targetPath: string, cwdOverride?: string) => {
-    const cwd = cwdOverride || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    const cwd = cwdOverride || bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir();
     return readFileForPreview(targetPath, cwd);
   });
 
   ipcMain.handle('pi:reveal-file-in-explorer', async (_e, filePath: string) => {
-    const cwd = bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    const cwd = bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir();
     return revealFileInExplorer(filePath, cwd);
   });
 
   ipcMain.handle('pi:open-file-external', async (_e, filePath: string) => {
-    const cwd = bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    const cwd = bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir();
     return openFileExternal(filePath, cwd);
   });
 
@@ -790,14 +793,14 @@ function registerIpcHandlers(): void {
 
   // --- 10. 工作区 Git 改动总览、单文件 Diff、安全撤销与本地提交 ---
   ipcMain.handle('pi:git-status', async (_e, cwd?: string) => {
-    const targetCwd = cwd || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    const targetCwd = cwd || bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir();
     return getGitWorkspaceStatus(targetCwd);
   });
 
   ipcMain.handle(
     'pi:git-diff',
     async (_e, relPath: string, status: GitFileChangeKind, cwd?: string, oldPath?: string) => {
-      const targetCwd = cwd || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+      const targetCwd = cwd || bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir();
       return getGitFileDiff(targetCwd, relPath, status, oldPath);
     }
   );
@@ -805,13 +808,13 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     'pi:git-discard',
     async (_e, relPath: string, status: GitFileChangeKind, cwd?: string, oldPath?: string) => {
-      const targetCwd = cwd || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+      const targetCwd = cwd || bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir();
       return discardGitFileChanges(targetCwd, relPath, status, oldPath);
     }
   );
 
   ipcMain.handle('pi:git-commit', async (_e, message: string, cwd?: string) => {
-    const targetCwd = cwd || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    const targetCwd = cwd || bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir();
     return commitGitChanges(targetCwd, message);
   });
 
@@ -827,7 +830,7 @@ function registerIpcHandlers(): void {
       _e,
       opts: { cwd?: string; sessionId: string; promptPreview: string; turnIndex: number }
     ) => {
-      const targetCwd = opts?.cwd || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+      const targetCwd = opts?.cwd || bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir();
       return createGitCheckpoint({
         cwd: targetCwd,
         sessionId: opts.sessionId,
@@ -844,7 +847,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     'pi:restore-checkpoint',
     async (_e, opts: { cwd?: string; treeHash: string; sessionId?: string }) => {
-      const targetCwd = opts?.cwd || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+      const targetCwd = opts?.cwd || bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir();
       return restoreGitCheckpoint({
         cwd: targetCwd,
         treeHash: opts.treeHash,
@@ -855,22 +858,22 @@ function registerIpcHandlers(): void {
 
   // --- 13. D 盘 Git Worktree 并发隔离工作区 ---
   ipcMain.handle('pi:git-worktree-inspect', async (_e, cwd?: string) => {
-    const targetCwd = cwd || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    const targetCwd = cwd || bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir();
     return inspectGitWorktree(targetCwd);
   });
 
   ipcMain.handle('pi:git-worktree-create', async (_e, cwd?: string) => {
-    const targetCwd = cwd || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    const targetCwd = cwd || bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir();
     return createGitWorktree(targetCwd);
   });
 
   ipcMain.handle('pi:git-worktree-merge', async (_e, worktreePath?: string) => {
-    const targetCwd = worktreePath || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    const targetCwd = worktreePath || bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir();
     return mergeGitWorktreeToMain(targetCwd);
   });
 
   ipcMain.handle('pi:git-worktree-remove', async (_e, worktreePath?: string) => {
-    const targetCwd = worktreePath || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    const targetCwd = worktreePath || bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir();
     // 先解析真实 Worktree 根目录，停掉该根目录及其子目录下全部 Worker，彻底消除 Windows 目录锁 Permission denied
     const wtInfo = await inspectGitWorktree(targetCwd);
     const stopRoot = wtInfo.isManagedWorktree && wtInfo.repoRoot ? wtInfo.repoRoot : targetCwd;
@@ -905,7 +908,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     'pi:open-external-tool',
     async (_e, targetPath: string, tool: 'vscode' | 'terminal' | 'explorer') => {
-      const resolved = targetPath || bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+      const resolved = targetPath || bridge.getRuntimeInfo().cwd || resolveStartupWorkspaceDir();
       return openInExternalTool(resolved, tool);
     }
   );

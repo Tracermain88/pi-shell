@@ -139,8 +139,8 @@ export function App() {
   // ========== 1. 原生运行态与会话核心数据 ==========
   const [runtime, setRuntime] = useState<BridgeRuntimeInfo>({
     connected: false,
-    cwd: 'D:\\aiwork',
-    agentDir: 'D:\\aiwork\\piwork\\pi-agent',
+    cwd: api ? '' : 'workspace',
+    agentDir: api ? '' : 'pi-agent',
     piVersion: 'v1.9.1',
   });
   const runtimeRef = useRef<BridgeRuntimeInfo>(runtime);
@@ -229,7 +229,7 @@ export function App() {
   }, [layoutWidths]);
 
   // 磁盘原生会话列表、多工作区列表 & 树状分支数据
-  const [workspaces, setWorkspaces] = useState<string[]>(['D:\\aiwork']);
+  const [workspaces, setWorkspaces] = useState<string[]>([]);
   const [sessions, setSessions] = useState<NativeSessionSummary[]>([]);
   const [showAllWorkspaces, setShowAllWorkspaces] = useState<boolean>(false);
 

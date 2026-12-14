@@ -21,6 +21,7 @@ import {
   Sparkles,
   WrapText,
 } from 'lucide-react';
+import { ArtifactPreviewBlock } from './ArtifactPreviewBlock';
 import { MermaidBlock } from './MermaidBlock';
 import { InlineMath, MathBlock } from './MathRenderer';
 
@@ -694,6 +695,22 @@ function tableBlockToMarkdown(headers: string[], aligns: TableAlign[], rows: str
   return [headRow, sepRow, ...bodyRows].join('\n');
 }
 
+/**
+ * 识别模型常写的独立加粗短小节行（如 `**唯一实质改动**` / `**连带变化**` / `**完全没变**`）：
+ * - 必须是单行、纯 `**...**` 包裹且字数不超过 36 字；
+ * - 排除句末含陈述标点（。！？.!?;；）的整句总结，避免误把摘要句当小节标题。
+ */
+function extractStandaloneBoldSubheading(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('\n')) return null;
+  const m = /^\*\*([^*\n]{1,36})\*\*$/.exec(trimmed);
+  if (!m) return null;
+  const inner = m[1].trim();
+  if (!inner || inner.includes('**')) return null;
+  if (/[。！？.!?;；]$/.test(inner)) return null;
+  return inner;
+}
+
 export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
   text,
   isStreaming = false,
@@ -750,7 +767,8 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
         }
 
         if (block.type === 'code') {
-          if (block.lang.toLowerCase() === 'mermaid') {
+          const lowerLang = block.lang.toLowerCase();
+          if (lowerLang === 'mermaid') {
             const diagramHead =
               block.value
                 .replace(/%%\{[\s\S]*?\}%%/g, '')
@@ -760,6 +778,21 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
                 ?.split(/[\s{:]/)[0]
                 ?.toLowerCase() || 'mmd';
             return <MermaidBlock key={`mermaid-${idx}-${diagramHead}`} code={block.value} />;
+          }
+          const isSvgArtifact =
+            lowerLang === 'svg' || (lowerLang === 'xml' && /<svg[\s>]/i.test(block.value));
+          const isHtmlArtifact = lowerLang === 'html' || lowerLang === 'htm';
+          if (isSvgArtifact || isHtmlArtifact) {
+            return (
+              <ArtifactPreviewBlock
+                key={`artifact-${idx}-${isSvgArtifact ? 'svg' : 'html'}`}
+                kind={isSvgArtifact ? 'svg' : 'html'}
+                code={block.value}
+                langLabel={block.lang}
+                isStreaming={isStreaming && isLastBlock}
+                highlightedCode={highlightCodeLines(block.value, block.lang)}
+              />
+            );
           }
           const isWrapped = Boolean(wrappedCodeMap[idx]);
           return (
@@ -983,27 +1016,15 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
             );
           }
 
-          const hasTasks = block.items.some((it) => typeof it.checked === 'boolean');
           return (
-            <ul
-              key={idx}
-              className={
-                hasTasks
-                  ? 'my-2 space-y-1.5 pl-1'
-                  : 'my-2 pl-5 space-y-1.5 list-disc marker:text-zinc-400/90'
-              }
-            >
+            <ul key={idx} className="my-2 space-y-1.5 pl-1 list-none">
               {block.items.map((item, itemIdx) => (
                 <li
                   key={itemIdx}
                   style={{ marginLeft: item.indent ? `${item.indent * 16}px` : undefined }}
-                  className={
-                    typeof item.checked === 'boolean'
-                      ? 'flex items-start gap-2 list-none'
-                      : 'pl-1'
-                  }
+                  className="flex items-start gap-2.5"
                 >
-                  {typeof item.checked === 'boolean' && (
+                  {typeof item.checked === 'boolean' ? (
                     <span
                       className={`mt-[5px] w-3.5 h-3.5 rounded-[4px] border flex items-center justify-center shrink-0 ${
                         item.checked
@@ -1013,8 +1034,18 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
                     >
                       {item.checked && <Check className="w-2.5 h-2.5" />}
                     </span>
+                  ) : (
+                    <span
+                      aria-hidden="true"
+                      data-refined-bullet={item.indent > 0 ? 'nested' : 'root'}
+                      className={
+                        item.indent > 0
+                          ? 'mt-[0.74em] w-[4.5px] h-[4.5px] rounded-full border border-zinc-400/90 bg-transparent shrink-0'
+                          : 'mt-[0.74em] w-[4.5px] h-[4.5px] rounded-full bg-zinc-400/85 shrink-0'
+                      }
+                    />
                   )}
-                  <span className={item.checked ? 'text-zinc-500' : undefined}>
+                  <span className={`min-w-0 flex-1 ${item.checked ? 'text-zinc-500' : ''}`}>
                     {renderInlineMarkdown(item.text, callbacks)}
                     {isStreaming && isLastBlock && itemIdx === block.items.length - 1 && (
                       <span className="pi-streaming-caret" aria-hidden="true" />
@@ -1023,6 +1054,22 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
                 </li>
               ))}
             </ul>
+          );
+        }
+
+        const boldSubheading = extractStandaloneBoldSubheading(block.text);
+        if (boldSubheading) {
+          return (
+            <div
+              key={idx}
+              data-bold-subheading="true"
+              className="mt-4 mb-1.5 text-[1.02em] font-semibold text-[#18181B] tracking-[-0.005em] leading-snug"
+            >
+              {renderInlineMarkdown(boldSubheading, callbacks)}
+              {isStreaming && isLastBlock && (
+                <span className="pi-streaming-caret" aria-hidden="true" />
+              )}
+            </div>
           );
         }
 
