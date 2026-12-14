@@ -1,4 +1,4 @@
-# Pi Shell (`v1.3.1`)
+# Pi Shell (`v1.4.0`)
 
 > **一款极简高审美、100% 忠于 `Pi (@earendil-works/pi-coding-agent)` 原生协议的 Windows 桌面客户端。**
 >
@@ -46,6 +46,12 @@
 - **只读规划模式 (Plan) + 高危操作安全护栏（`/mode auto | guard | plan`）**：底部微下拉 0 Token 瞬时切换三档安全模式；`plan` 模式通过官方 `pi.setActiveTools()` 物理锁定只读并在调研完弹出 `submit_plan` 审批卡片，批准后自动解锁；`guard` 模式拦截 `rm -rf` / `git reset --hard` / 跨工作区写文件等高危动作弹窗确认；
 - **Mermaid 流程图 / 思维导图 / 时序图原生矢量渲染**：动态懒加载独立分包（首屏零膨胀），支持 `图表 | 源码` 切换、全屏缩放灯箱、一键复制与导出 SVG。
 
+### 8. 杂志级阅读体验 · HTML/SVG 沙箱预览 · 4 级上游上下文自动识别 · 原生增强闭环（v1.4.0 新增）
+- **杂志级中文排版与渐进式沙箱预览**：修复 Windows 反引号中文字体发虚、支持三档阅读密度（`紧凑 14px` / `舒适 15px` / `宽松 16px`）、GitHub Callout 卡片、动态懒加载 KaTeX 数学公式、流式防闪烁、独立加粗小节与柔和细圆点；` ```svg `（零脚本 `sandbox=""`）与 ` ```html `（隔离 `sandbox="allow-scripts"`）支持内联/全屏沙箱预览与一键导出；
+- **Windows `Ctrl+V` 全能粘贴与回复去噪**：支持快捷键直接粘贴资源管理器多文件、中文路径、文件夹与截图；回复底部文件卡片严格去噪，仅呈现真实 `write`/`edit` 产出与显式 `file://` 链接；
+- **4 级上游上下文窗口自动识别链**：按「上游实时接口全字段 & Ollama `/api/show` → Pi 官方云端目录 → `models.dev` / OpenRouter 公开规格库 → 手动指定保护」自动识别任何现存及未来导入模型的真实 `contextWindow` 与 `maxTokens`，杜绝静默回退 `128K`；
+- **原生增强闭环 + 安装目录专属默认工作区**：内置托管 `builtin:codemode` 开关与 4 个官方原生扩展（按上游真实窗口自适应缩放的 `trigger-compact` / `/autocompact`、RPC 宽屏审阅版 `/handoff`、带右侧分支树徽章与过滤的 `/bookmark`、含 Windows NTFS ADS 防绕过的 `protected-paths` / `/protect`）；彻底移除硬编码根目录，默认记住上次工作区，全新安装自动在安装目录下创建独立 `workspace`。
+
 ---
 
 ## 📦 Windows 快速安装与使用
@@ -59,8 +65,8 @@
 
 ### 安装方式（二选一）
 前往本仓库 **Releases** 页面下载最新版本：
-- **`Pi Shell-Setup-1.3.1-x64.exe`（推荐安装版）**：支持自定义安装目录（可自由选择 D 盘等非系统盘），自动创建桌面快捷方式与开始菜单入口；
-- **`Pi Shell-Portable-1.3.1-x64.exe`（便携免安装版）**：单文件即下即用，无需安装。
+- **`Pi Shell-Setup-1.4.0-x64.exe`（推荐安装版）**：支持自定义安装目录（可自由选择 D 盘等非系统盘），自动创建桌面快捷方式与开始菜单入口；
+- **`Pi Shell-Portable-1.4.0-x64.exe`（便携免安装版）**：单文件即下即用，无需安装。
 
 首次启动后，点击左下角 **「设置」→「模型与账号」** 登录订阅账号或填入 API Key 即可开始对话。
 
