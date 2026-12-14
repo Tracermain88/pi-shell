@@ -127,6 +127,9 @@ contextBridge.exposeInMainWorld('piShell', {
   readDroppedFilePaths: (filePaths: string[]) =>
     ipcRenderer.invoke('pi:read-dropped-file-paths', filePaths),
 
+  readClipboardAttachments: () =>
+    ipcRenderer.invoke('pi:read-clipboard-attachments'),
+
   listWorkspaceFiles: (query?: string) =>
     ipcRenderer.invoke('pi:list-workspace-files', query),
 

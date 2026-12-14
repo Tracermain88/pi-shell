@@ -176,6 +176,8 @@ export function isLikelyLocalFilePath(s: string): boolean {
   if (/[\s()[\]{}=<>'"*?|]/.test(t)) return false;
   if (/^https?:\/\//i.test(t)) return false;
   if (COMMON_FRAMEWORK_NAMES.has(t.toLowerCase())) return false;
+  // 必须包含明确目录分隔符或盘符，避免把正文中随口提到的裸文件名（如 `fontTable.xml`、`settings.xml`、`package.json`）误转为文件按钮
+  if (!/[\\/]/.test(t)) return false;
   const withoutDrive = t.replace(/^[a-zA-Z]:[\\/]/, '');
   if (withoutDrive.includes(':')) return false;
   if (!FILE_EXT_WHITELIST.test(withoutDrive)) return false;
@@ -207,11 +209,10 @@ function renderInlineMarkdown(raw: string, callbacks: InlineCallbacks): React.Re
             type="button"
             data-file-path={codeInner}
             onClick={() => callbacks.onPreviewFile?.(codeInner)}
-            className="inline-flex items-center gap-1 px-1.5 py-[1px] mx-0.5 rounded-md bg-zinc-100 hover:bg-zinc-200/80 border border-zinc-200/80 text-[12px] font-mono text-zinc-800 align-baseline cursor-pointer transition-colors"
-            title={`点击在右侧预览：${codeInner}`}
+            className="inline px-1.5 py-[1px] mx-0.5 rounded-md bg-zinc-100 hover:bg-zinc-200/80 border border-zinc-200/70 text-[12.5px] leading-[1.35] font-mono text-zinc-800 hover:underline decoration-zinc-400 underline-offset-2 align-baseline cursor-pointer transition-colors"
+            title={`点击在右侧尝试预览：${codeInner}`}
           >
-            <FileText className="w-3 h-3 text-zinc-500 shrink-0" />
-            <span>{codeInner}</span>
+            {codeInner}
           </button>
         );
       } else {

@@ -628,22 +628,102 @@ export const Composer: React.FC<ComposerProps> = ({
     mergeAttachments(parsedAll);
   };
 
-  const handlePaste = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    const pastedFiles: File[] = [];
-    for (const item of Array.from(items)) {
-      if (item.type.startsWith('image/')) {
-        const f = item.getAsFile();
-        if (f) pastedFiles.push(f);
+  const handlePastePayload = useCallback(
+    async (
+      dt: DataTransfer | null,
+      preventDefault: () => void,
+      options?: { focusTextarea?: boolean }
+    ) => {
+      if (!dt) return;
+      const plainText = dt.getData('text/plain') || '';
+      const rawFiles: File[] = [];
+      if (dt.files && dt.files.length > 0) {
+        rawFiles.push(...Array.from(dt.files));
+      } else if (dt.items) {
+        for (const item of Array.from(dt.items)) {
+          if (item.kind === 'file') {
+            const f = item.getAsFile();
+            if (f) rawFiles.push(f);
+          }
+        }
       }
-    }
-    if (pastedFiles.length > 0) {
-      e.preventDefault();
-      const parsed = await Promise.all(pastedFiles.map(readFileViaBrowser));
-      mergeAttachments(parsed);
-    }
+
+      const api = window.piShell;
+      const hasNonImageFile =
+        rawFiles.some((f) => !f.type.startsWith('image/')) ||
+        Array.from(dt.items || []).some((it) => it.kind === 'file' && !it.type.startsWith('image/'));
+      const hasRealFilePath = rawFiles.some((f) =>
+        Boolean(api?.getPathForFile?.(f) || api?.getFilePath?.(f) || (f as unknown as { path?: string }).path)
+      );
+      const hasFilesType = Array.from(dt.types || []).includes('Files');
+
+      // 若剪贴板携带普通/富文本文字（如从 Word/Excel/网页复制文字顺带附带图片预览）且无真实磁盘文件，优先走常规文字粘贴
+      if (plainText && !hasNonImageFile && !hasRealFilePath) {
+        return;
+      }
+
+      // 既无文字也无 Electron 桥也无浏览器文件时直接忽略
+      if (!plainText && !hasFilesType && rawFiles.length === 0 && !api?.readClipboardAttachments) {
+        return;
+      }
+
+      // 命中文件/多文件/文件夹/纯截图粘贴：同步阻止默认行为
+      if (hasFilesType || rawFiles.length > 0 || (!plainText && api?.readClipboardAttachments)) {
+        preventDefault();
+      }
+
+      // 1. Electron 桌面端优先通过主进程读取完整剪贴板（100% 支持资源管理器 Ctrl+C 多选文件、文件夹、中文路径及截图）
+      if (api?.readClipboardAttachments) {
+        try {
+          const nativeAttachments = await api.readClipboardAttachments();
+          if (nativeAttachments.length > 0) {
+            mergeAttachments(nativeAttachments);
+            if (options?.focusTextarea) {
+              textareaRef.current?.focus();
+            }
+            return;
+          }
+        } catch {
+          // 失败时回退到渲染进程 DataTransfer 解析
+        }
+      }
+
+      // 2. 回退：解析浏览器 clipboardData 中的全部文件/图片（不再局限于 image/*）
+      if (rawFiles.length > 0) {
+        await handleBrowserFilesSelected(rawFiles);
+        if (options?.focusTextarea) {
+          textareaRef.current?.focus();
+        }
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+
+  const handlePaste = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    await handlePastePayload(e.clipboardData, () => e.preventDefault());
   };
+
+  // 全局对话区快捷粘贴兜底：即使焦点不在输入框内，在主界面直接 Ctrl+V 粘贴文件或截图也能立刻添加附件并聚焦输入框
+  useEffect(() => {
+    const onWindowPaste = (e: ClipboardEvent) => {
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (
+        activeEl &&
+        (activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'TEXTAREA' ||
+          activeEl.tagName === 'SELECT' ||
+          activeEl.tagName === 'WEBVIEW' ||
+          activeEl.isContentEditable)
+      ) {
+        return;
+      }
+      if (document.querySelector('[role="dialog"]')) return;
+      void handlePastePayload(e.clipboardData, () => e.preventDefault(), { focusTextarea: true });
+    };
+    window.addEventListener('paste', onWindowPaste);
+    return () => window.removeEventListener('paste', onWindowPaste);
+  }, [handlePastePayload]);
 
   const handleDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -1143,24 +1223,38 @@ export const Composer: React.FC<ComposerProps> = ({
             ))}
 
             {fileAttachments.map((file) => {
-              const sizeText = formatFileSize(file.sizeBytes);
+              const isDir = file.mimeType === 'inode/directory';
+              const sizeText = isDir ? '文件夹' : formatFileSize(file.sizeBytes);
               const relHint = file.relativePath?.replace(/\\/g, '/');
               const previewTarget = file.filePath || relHint;
               return (
                 <div
                   key={file.id}
                   data-file-path={previewTarget || undefined}
-                  title={previewTarget ? `点击在右侧预览\n${previewTarget}` : file.name}
+                  title={
+                    previewTarget
+                      ? isDir
+                        ? `点击在资源管理器中打开目录\n${previewTarget}`
+                        : `点击在右侧预览\n${previewTarget}`
+                      : file.name
+                  }
                   className="group inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-xl bg-white border border-zinc-200/90 hover:border-zinc-300 text-xs max-w-[240px] transition-colors"
                 >
                   <button
                     type="button"
                     onClick={() => {
-                      if (previewTarget) onPreviewFile?.(previewTarget);
+                      if (!previewTarget) return;
+                      if (isDir) {
+                        void window.piShell?.openPathInExplorer?.(previewTarget);
+                      } else {
+                        onPreviewFile?.(previewTarget);
+                      }
                     }}
                     className="inline-flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer"
                   >
-                    {isCodeFileName(file.name) ? (
+                    {isDir ? (
+                      <FolderSearch className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                    ) : isCodeFileName(file.name) ? (
                       <FileCode2 className="w-3.5 h-3.5 text-blue-600 shrink-0" />
                     ) : (
                       <FileText className="w-3.5 h-3.5 text-violet-600 shrink-0" />

@@ -227,6 +227,15 @@
   - **修复 Git 重命名 Diff（`oldPath`）、Windows `git.exe` 探测、Worker 池 `taskkill` 等待与新会话通知补全、`sessionScanner` `>4MB` 含图会话检索、护栏「阻止执行」安全聚焦、`submit_plan` `Esc` 保留意见及流式 `/mode` 拦截**；
   - 10/10 自动化套组全部全绿（5 套新真机破坏性复验 19/19 PASS + `VERIFY_5EXTENSIONS_ALL_PASS` + `AUDIT_FIXES_ALL_PASS` + `QA_5AGENT_TOOLS_PASS` + `POOL_TEST_ALL_PASS` + `BACKEND_6UPGRADES_PASS`），升级至 **`v1.3.1`** 并发布至 GitHub。
 
+### 第十七阶段：Windows 快捷键多文件/文件夹/截图全能粘贴与回复文件卡片去噪
+- [x] **完整打通 Windows `Ctrl+V` 快捷键粘贴任意文件、多文件、文件夹与截图（`electron/updaterAndAuth.ts` / `main.ts` / `preload.ts` / `Composer.tsx`）**：
+  - 主进程新增 `readClipboardAttachments()`（IPC `pi:read-clipboard-attachments`）：检测到系统剪贴板包含 `FileNameW` / `text/uri-list` 时通过 PowerShell STA `GetFileDropList`（UTF-8 Base64 传输防中文乱码，原生 `FileNameW` 兜底）一次性读取多选文件与文件夹真实路径，无文件时回退读取位图截图；普通纯文本与 Word/Excel 富文本复制 0 干扰；
+  - `readDroppedFilePaths()` 同步支持文件夹以轻量目录路径胶囊挂载（点击直接定位打开资源管理器）；
+  - `Composer.tsx` 同步支持输入框内 `Ctrl+V` 与主界面空白区全局 `Ctrl+V` 快捷粘贴并自动聚焦输入框。
+- [x] **回复正文行内路径排版统一与底部假文件卡片彻底去噪（`MessageList.tsx` / `MarkdownRenderer.tsx`）**：
+  - `collectAssistantFileCards()` 不再从回复正文普通反引号中盲目抓取虚构文件（如 `.docx` 内部 `word/document.xml`、`styles.xml`、`fontTable.xml`、`settings.xml`），也不再为纯 `read` 查看重复铺设大卡片，仅保留 `write`（已写入）/ `edit`（已修改）真实产出文件及明确 `file://` 链接；
+  - `isLikelyLocalFilePath()` 要求包含明确路径分隔符，裸文件名一律保持纯净行内 `<code>`，带路径分隔符的行内路径采用与 `<code>` 等高对齐的轻盈无图标样式（仅悬停下划线提示可预览）。
+
 ---
 
 ## 🚧 后续可选演进方向

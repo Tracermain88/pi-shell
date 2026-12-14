@@ -841,6 +841,8 @@ export interface PiShellApi {
   pickAttachments: () => Promise<ComposerAttachment[]>;
   /** 将从 Windows 资源管理器拖入窗口的本地文件路径数组解析为附件对象列表 */
   readDroppedFilePaths: (filePaths: string[]) => Promise<ComposerAttachment[]>;
+  /** 读取系统剪贴板中复制的本地文件/多文件/文件夹或截图，转为原生附件列表（支持 Ctrl+V 快捷粘贴） */
+  readClipboardAttachments?: () => Promise<ComposerAttachment[]>;
   /** 快速扫描当前工作目录（cwd）下的文件相对路径列表，供输入框 `@` 菜单模糊检索 */
   listWorkspaceFiles: (query?: string) => Promise<string[]>;
   /** Electron 32+ WebUtils 辅助方法：从拖拽的浏览器 File 对象提取本地磁盘真实路径（可选） */

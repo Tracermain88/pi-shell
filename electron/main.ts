@@ -73,6 +73,7 @@ import {
   openFileExternal,
   openPathInExplorer,
   pickAttachments,
+  readClipboardAttachments,
   readDroppedFilePaths,
   readFileForPreview,
   removeProviderAuth,
@@ -642,6 +643,11 @@ function registerIpcHandlers(): void {
   ipcMain.handle('pi:read-dropped-file-paths', async (_e, filePaths: string[]) => {
     const cwd = bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
     return readDroppedFilePaths(filePaths, cwd);
+  });
+
+  ipcMain.handle('pi:read-clipboard-attachments', async () => {
+    const cwd = bridge.getRuntimeInfo().cwd || getDefaultWorkspaceDir();
+    return readClipboardAttachments(cwd);
   });
 
   ipcMain.handle('pi:list-workspace-files', async (_e, query?: string) => {

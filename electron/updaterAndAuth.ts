@@ -960,12 +960,32 @@ export async function readDroppedFilePaths(
     } catch {
       continue;
     }
-    if (!stat.isFile()) continue;
+    if (!stat.isFile() && !stat.isDirectory()) continue;
 
-    const ext = path.extname(absPath).toLowerCase();
-    const name = path.basename(absPath);
-    const relativePath = toWorkspaceDisplayPath(absPath, workspaceCwd);
+    const ext = stat.isDirectory() ? '' : path.extname(absPath).toLowerCase();
+    const rawName = path.basename(absPath) || absPath;
+    const name = stat.isDirectory() ? `${rawName}/` : rawName;
+    const rawRelativePath = toWorkspaceDisplayPath(absPath, workspaceCwd);
+    const relativePath = stat.isDirectory()
+      ? rawRelativePath.endsWith('/')
+        ? rawRelativePath
+        : `${rawRelativePath}/`
+      : rawRelativePath;
     const id = `att-${Date.now()}-${++seq}-${Math.random().toString(36).slice(2, 7)}`;
+
+    // 0. 文件夹附件：以目录路径轻量挂载，交由 Pi 原生 ls / find / read 按需探索
+    if (stat.isDirectory()) {
+      attachments.push({
+        id,
+        kind: 'file',
+        name,
+        filePath: absPath,
+        relativePath,
+        sizeBytes: 0,
+        mimeType: 'inode/directory',
+      });
+      continue;
+    }
 
     // 1. 光栅图片附件：读取 Base64 用于缩略图预览与 Pi 原生 ImageContent 透传
     if (ext in IMAGE_MIME_BY_EXT) {
@@ -1017,6 +1037,136 @@ export async function readDroppedFilePaths(
   }
 
   return attachments;
+}
+
+/**
+ * 读取 Windows 系统剪贴板中复制的文件/文件夹列表（支持资源管理器多选 Ctrl+C 与中文路径）
+ * - 仅在剪贴板确实包含文件列表格式（text/uri-list 或 FileNameW）时调用，普通纯文本粘贴 0 开销；
+ * - 优先通过 PowerShell STA 读取完整 FileDropList（UTF-8 Base64 传输防中文乱码），失败时自动回退原生 FileNameW。
+ */
+async function readWindowsClipboardFilePaths(): Promise<string[]> {
+  const electron = getElectronModule();
+  const clip = electron?.clipboard;
+  if (!clip) return [];
+
+  const formats = clip.availableFormats();
+  const hasFileNameW = process.platform === 'win32' && clip.has('FileNameW');
+  const hasUriList = formats.includes('text/uri-list');
+  if (!hasFileNameW && !hasUriList) return [];
+
+  if (process.platform === 'win32') {
+    // 1. 优先读取完整多选文件列表（FileNameW 仅含首个文件，GetFileDropList 支持多选文件与文件夹）
+    const psScript = [
+      'Add-Type -AssemblyName System.Windows.Forms;',
+      '$list = [System.Windows.Forms.Clipboard]::GetFileDropList();',
+      '$arr = @();',
+      'if ($list -ne $null) { foreach ($item in $list) { $arr += [string]$item } }',
+      '$json = ConvertTo-Json -InputObject $arr -Compress;',
+      '[Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($json));',
+    ].join(' ');
+
+    try {
+      const b64 = await new Promise<string>((resolve) => {
+        execFile(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-STA', '-Command', psScript],
+          { windowsHide: true, timeout: 4000, maxBuffer: 2 * 1024 * 1024 },
+          (err, stdout) => {
+            if (err) {
+              resolve('');
+              return;
+            }
+            resolve((stdout || '').trim());
+          }
+        );
+      });
+      if (b64) {
+        const parsed = JSON.parse(Buffer.from(b64, 'base64').toString('utf8')) as unknown;
+        const list = Array.isArray(parsed)
+          ? parsed.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          : typeof parsed === 'string' && parsed.trim()
+            ? [parsed.trim()]
+            : [];
+        if (list.length > 0) return list;
+      }
+    } catch {
+      // 回退原生 FileNameW 缓冲读取
+    }
+
+    // 2. 兜底回退读取原生 FileNameW（0.1ms，至少覆盖单文件场景）
+    if (hasFileNameW) {
+      try {
+        const raw = clip.readBuffer('FileNameW').toString('utf16le').replace(/\0+$/, '').trim();
+        if (raw) return [raw];
+      } catch {
+        // 忽略
+      }
+    }
+    return [];
+  }
+
+  // 非 Windows 平台：解析标准 text/uri-list
+  try {
+    const uriText = clip.read('text/uri-list') || '';
+    const out: string[] = [];
+    for (const line of uriText.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      if (/^file:\/\//i.test(trimmed)) {
+        try {
+          out.push(new URL(trimmed).pathname);
+        } catch {
+          // 忽略非法 URI
+        }
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * 读取系统剪贴板中的文件、文件夹或位图截图，并转为原生 `ComposerAttachment[]`
+ * （供对话框 `Ctrl+V` 快捷键粘贴使用）
+ */
+export async function readClipboardAttachments(
+  workspaceCwd?: string
+): Promise<ComposerAttachment[]> {
+  const electron = getElectronModule();
+  const clip = electron?.clipboard;
+  if (!clip) return [];
+
+  // 1. 优先识别资源管理器/桌面复制的 1 个或多个本地文件/文件夹
+  const filePaths = await readWindowsClipboardFilePaths();
+  if (filePaths.length > 0) {
+    return readDroppedFilePaths(filePaths, workspaceCwd);
+  }
+
+  // 2. 回退识别剪贴板位图截图（Win+Shift+S / 微信截图 / 浏览器复制图片）
+  try {
+    const img = clip.readImage();
+    if (img && !img.isEmpty()) {
+      const pngBuf = img.toPNG();
+      if (pngBuf.length > 0) {
+        const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        return [
+          {
+            id: `att-${Date.now()}-clip-${Math.random().toString(36).slice(2, 7)}`,
+            kind: 'image',
+            name: `screenshot-${ts}.png`,
+            sizeBytes: pngBuf.length,
+            mimeType: 'image/png',
+            base64Data: pngBuf.toString('base64'),
+          },
+        ];
+      }
+    }
+  } catch {
+    // 忽略位图读取异常
+  }
+
+  return [];
 }
 
 /**

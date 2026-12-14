@@ -39,7 +39,7 @@ import type {
 import { ToolCallCard } from './ToolCallCard';
 import { FileCard } from './FileCard';
 import { describeToolStep } from './TaskStepsTracker';
-import { isLikelyLocalFilePath, MarkdownRenderer } from './MarkdownRenderer';
+import { MarkdownRenderer } from './MarkdownRenderer';
 
 export interface MessageListProps {
   messages: PiAgentMessage[];
@@ -125,7 +125,12 @@ function computeUserTurnOrdinals(items: Array<{ msg: PiAgentMessage }>): Map<num
   return map;
 }
 
-/** 从一条 AI 回复（正文 file:// 链接 + read/write/edit 工具调用）中收集去重后的关联文件卡片 */
+/**
+ * 从一条 AI 回复中收集去重后的【真正交付/改动】本地文件卡片：
+ * - 仅收集本轮 `write`（已写入）/ `edit`（已修改）工具实际产出的本地文件，以及正文明确给出的 `[名称](file:///...)` 交付链接；
+ * - 绝不再从普通反引号正文（如 `.docx` 内部结构 `word/document.xml`、`styles.xml`、`fontTable.xml`）盲目抓取虚构文件卡片，
+ *   也绝不为仅 `read` 过的只读查看文件在回复底部重复铺大卡片，保持回答视觉克制干净。
+ */
 function collectAssistantFileCards(
   blocks: Array<PiTextContent | PiThinkingContent | PiToolCallContent | { type: string }>
 ): Array<{ filePath: string; label?: string; badge?: string }> {
@@ -151,7 +156,7 @@ function collectAssistantFileCards(
   for (const blk of blocks) {
     if (blk.type === 'toolCall') {
       const tc = blk as PiToolCallContent;
-      if (tc.name === 'read' || tc.name === 'write' || tc.name === 'edit') {
+      if (tc.name === 'write' || tc.name === 'edit') {
         const args = tc.arguments || {};
         const p =
           (typeof args.path === 'string' && args.path) ||
@@ -159,7 +164,7 @@ function collectAssistantFileCards(
           (typeof args.file === 'string' && args.file) ||
           '';
         if (p) {
-          const badge = tc.name === 'write' ? '已写入' : tc.name === 'edit' ? '已修改' : '已读取';
+          const badge = tc.name === 'write' ? '已写入' : '已修改';
           register(p, undefined, badge);
         }
       }
@@ -169,15 +174,6 @@ function collectAssistantFileCards(
       let m: RegExpExecArray | null;
       while ((m = fileLinkRe.exec(text)) !== null) {
         register(m[2], m[1], '文件');
-      }
-      // 同步识别回复正文中反引号包裹的明确本地文件路径，生成可点击预览卡片
-      const withoutCodeBlocks = text.replace(/```[\s\S]*?```/g, '');
-      const inlineFileRe = /`([^`\n]+)`/g;
-      while ((m = inlineFileRe.exec(withoutCodeBlocks)) !== null) {
-        const candidate = m[1].trim();
-        if (isLikelyLocalFilePath(candidate)) {
-          register(candidate, undefined, '文件');
-        }
       }
     }
   }
