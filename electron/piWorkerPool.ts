@@ -772,7 +772,26 @@ export class PiWorkerPool extends EventEmitter {
       const method = String(record.method || '');
       const reqId = typeof record.id === 'string' ? record.id : '';
       if (method === 'setStatus' && typeof record.statusKey === 'string') {
-        if (typeof record.statusText === 'string' && record.statusText.length > 0) {
+        if (record.statusKey === '__pi_shell_session_replaced__') {
+          // 内部换会话瞬态信号（如 /handoff ctx.newSession）：绝不持久化到 slot.statuses，并在非空时同步新会话身份
+          slot.statuses.delete('__pi_shell_session_replaced__');
+          if (typeof record.statusText === 'string' && record.statusText.length > 0) {
+            try {
+              const parsed = JSON.parse(record.statusText) as {
+                sessionId?: string;
+                sessionFile?: string;
+              };
+              if (parsed.sessionId) slot.sessionId = parsed.sessionId;
+              if (parsed.sessionFile) slot.sessionFile = parsed.sessionFile;
+              slot.title = '新对话';
+            } catch {
+              // 忽略非 JSON 字符串容错
+            }
+            void this.refreshSlotIdentity(slot).finally(() => {
+              this.emitPoolStatus();
+            });
+          }
+        } else if (typeof record.statusText === 'string' && record.statusText.length > 0) {
           slot.statuses.set(record.statusKey, record.statusText);
         } else {
           slot.statuses.delete(record.statusKey);

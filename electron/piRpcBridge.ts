@@ -599,9 +599,18 @@ export class PiRpcBridge extends EventEmitter {
       return Promise.reject(new Error('Pi 进程未连接，请点击重连或检查本机 pi 安装状态'));
     }
 
-    // 针对 compact / bash 这类耗时操作自动放宽超时时间到 120 秒
+    const isSlashPrompt =
+      command.type === 'prompt' &&
+      typeof command.message === 'string' &&
+      command.message.trim().startsWith('/');
+    // 针对交互式扩展斜杠命令（如 /handoff 需收集目标、生成摘要并打开编辑器审阅）放宽至 600 秒；compact / bash 放宽至 120 秒
     const effectiveTimeout =
-      timeoutMs ?? (command.type === 'compact' || command.type === 'bash' ? 120000 : 45000);
+      timeoutMs ??
+      (isSlashPrompt
+        ? 600_000
+        : command.type === 'compact' || command.type === 'bash'
+          ? 120_000
+          : 45_000);
 
     const id = `req-${++this.reqSeq}`;
     const payload = { ...command, id };

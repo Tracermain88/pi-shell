@@ -260,7 +260,7 @@ function stripAnsi(text: string): string {
 function readJsonObjectSafe(filePath: string): Record<string, unknown> {
   if (!fs.existsSync(filePath)) return {};
   try {
-    const raw = fs.readFileSync(filePath, 'utf8').trim();
+    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '').trim();
     if (!raw) return {};
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
@@ -1458,6 +1458,7 @@ interface ShellMetaDoc {
   archivedSessionIds?: string[];
   desktopNotifyEnabled?: boolean;
   bundledFileHashes?: Record<string, string>;
+  codemodeInitialized?: boolean;
 }
 
 /** 安全读取壳子元数据 */
@@ -1484,6 +1485,7 @@ function readShellMeta(): ShellMetaDoc {
     desktopNotifyEnabled:
       typeof raw.desktopNotifyEnabled === 'boolean' ? raw.desktopNotifyEnabled : true,
     bundledFileHashes,
+    codemodeInitialized: raw.codemodeInitialized === true,
   };
 }
 
@@ -1507,6 +1509,10 @@ function updateShellMeta(patch: Partial<ShellMetaDoc>): ShellMetaDoc {
       patch.bundledFileHashes !== undefined
         ? patch.bundledFileHashes
         : current.bundledFileHashes || {},
+    codemodeInitialized:
+      patch.codemodeInitialized !== undefined
+        ? patch.codemodeInitialized
+        : Boolean(current.codemodeInitialized),
   };
   writeJsonObjectAtomic(getShellMetaFilePath(), next as unknown as Record<string, unknown>);
   return next;
@@ -3042,9 +3048,18 @@ export function getShellEnvironmentStatus(): ShellEnvironmentStatus {
   const defaultTools = Array.isArray(settings.defaultTools)
     ? settings.defaultTools.filter((t): t is string => typeof t === 'string')
     : [];
-  const isPowerShellMode =
-    (defaultTools.includes('+powershell') && defaultTools.includes('-bash')) ||
-    (defaultTools.includes('powershell') && !defaultTools.includes('bash'));
+  const plainToolNames = defaultTools.filter((t) => !t.startsWith('+') && !t.startsWith('-'));
+  const effectiveTools = new Set<string>(
+    plainToolNames.length > 0 ? plainToolNames : ['read', 'bash', 'edit', 'write']
+  );
+  for (const entry of defaultTools) {
+    if (entry.startsWith('+') && entry.length > 1) {
+      effectiveTools.add(entry.slice(1));
+    } else if (entry.startsWith('-') && entry.length > 1) {
+      effectiveTools.delete(entry.slice(1));
+    }
+  }
+  const isPowerShellMode = effectiveTools.has('powershell') && !effectiveTools.has('bash');
 
   let resolvedBashPath: string | null = null;
   let minGitOnlyDetected = false;
@@ -3190,7 +3205,14 @@ export function setShellToolModeConfig(mode: 'bash' | 'powershell'): {
     if (mode === 'powershell') {
       const hasPlainNames = existing.some((t) => !t.startsWith('+') && !t.startsWith('-'));
       if (hasPlainNames) {
-        const next = existing.filter((t) => t !== 'bash');
+        const next = existing.filter(
+          (t) =>
+            t !== 'bash' &&
+            t !== '-bash' &&
+            t !== '+bash' &&
+            t !== '-powershell' &&
+            t !== '+powershell'
+        );
         if (!next.includes('powershell')) next.push('powershell');
         settings.defaultTools = next;
       } else {
@@ -3202,11 +3224,24 @@ export function setShellToolModeConfig(mode: 'bash' | 'powershell'): {
     } else {
       const hasPlainNames = existing.some((t) => !t.startsWith('+') && !t.startsWith('-'));
       if (hasPlainNames) {
-        const next = existing.filter((t) => t !== 'powershell');
+        const next = existing.filter(
+          (t) =>
+            t !== 'powershell' &&
+            t !== '-bash' &&
+            t !== '+bash' &&
+            t !== '-powershell' &&
+            t !== '+powershell'
+        );
         if (!next.includes('bash')) next.push('bash');
         settings.defaultTools = next;
       } else {
-        const next = existing.filter((t) => t !== '-bash' && t !== '+powershell');
+        const next = existing.filter(
+          (t) =>
+            t !== '-bash' &&
+            t !== '+bash' &&
+            t !== '-powershell' &&
+            t !== '+powershell'
+        );
         if (next.length === 0) {
           delete settings.defaultTools;
         } else {
@@ -3223,5 +3258,332 @@ export function setShellToolModeConfig(mode: 'bash' | 'powershell'): {
       status: getShellEnvironmentStatus(),
       error: err instanceof Error ? err.message : '更新 settings.json 失败',
     };
+  }
+}
+
+// ============================================================================
+// 九、Pi 原生增强能力配置（Codemode 沙箱开关 / 自适应自动压缩 / 敏感路径保护）
+// ============================================================================
+
+export interface AutocompactConfig {
+  mode: 'auto' | 'percent' | 'tokens' | 'off';
+  value?: number;
+}
+
+export interface ProtectedPathsConfig {
+  enabled: boolean;
+  paths: string[];
+  configPath: string;
+}
+
+export interface CodemodeStatus {
+  enabled: boolean;
+  settingsPath: string;
+}
+
+const DEFAULT_PROTECTED_PATHS: readonly string[] = [
+  '.env',
+  '.env.*',
+  '.git/',
+  'node_modules/',
+  'auth.json',
+  'mcp-auth.json',
+];
+
+function getAutocompactConfigPath(): string {
+  return path.join(resolvePiAgentDir(), 'pi-shell-autocompact.json');
+}
+
+/** 读取自适应上下文自动压缩配置（默认 `{ mode: 'auto' }`） */
+export function getAutocompactConfig(): AutocompactConfig {
+  const filePath = getAutocompactConfigPath();
+  const raw = readJsonObjectSafe(filePath);
+  const mode = raw.mode;
+  const val = raw.value;
+
+  if (mode === 'off') {
+    return { mode: 'off' };
+  }
+  if (mode === 'percent') {
+    if (typeof val === 'number' && Number.isFinite(val) && val >= 20 && val <= 95) {
+      return { mode: 'percent', value: Math.round(val) };
+    }
+    return { mode: 'auto' };
+  }
+  if (mode === 'tokens') {
+    if (typeof val === 'number' && Number.isFinite(val) && val >= 16384) {
+      return { mode: 'tokens', value: Math.round(val) };
+    }
+    return { mode: 'auto' };
+  }
+  return { mode: 'auto' };
+}
+
+/** 校验并原子保存自适应上下文自动压缩配置（percent 限定 20~95，tokens >= 16384） */
+export function saveAutocompactConfig(cfg: AutocompactConfig): {
+  success: boolean;
+  config: AutocompactConfig;
+  error?: string;
+} {
+  const fallback = getAutocompactConfig();
+  if (!cfg || typeof cfg !== 'object') {
+    return { success: false, config: fallback, error: '无效的自动压缩配置参数' };
+  }
+
+  const mode = cfg.mode;
+  if (mode !== 'auto' && mode !== 'percent' && mode !== 'tokens' && mode !== 'off') {
+    return { success: false, config: fallback, error: '不支持的自动压缩模式' };
+  }
+
+  let normalized: AutocompactConfig;
+  if (mode === 'percent') {
+    const num = typeof cfg.value === 'number' ? cfg.value : Number.NaN;
+    if (!Number.isFinite(num) || num < 20 || num > 95) {
+      return {
+        success: false,
+        config: fallback,
+        error: '按比例触发压缩的百分比必须在 20% ~ 95% 之间',
+      };
+    }
+    normalized = { mode: 'percent', value: Math.round(num) };
+  } else if (mode === 'tokens') {
+    const num = typeof cfg.value === 'number' ? cfg.value : Number.NaN;
+    if (!Number.isFinite(num) || num < 16384) {
+      return {
+        success: false,
+        config: fallback,
+        error: '固定触发 Token 阈值不能低于 16384',
+      };
+    }
+    normalized = { mode: 'tokens', value: Math.round(num) };
+  } else {
+    normalized = { mode };
+  }
+
+  try {
+    writeJsonObjectAtomic(
+      getAutocompactConfigPath(),
+      normalized as unknown as Record<string, unknown>
+    );
+    return { success: true, config: normalized };
+  } catch (err) {
+    return {
+      success: false,
+      config: fallback,
+      error: err instanceof Error ? err.message : '写入 pi-shell-autocompact.json 失败',
+    };
+  }
+}
+
+function getProtectedPathsConfigPath(): string {
+  return path.join(resolvePiAgentDir(), 'pi-shell-protected-paths.json');
+}
+
+function normalizeProtectedPathsList(rawList: unknown[]): string[] {
+  const seen = new Set<string>();
+  const cleaned: string[] = [];
+  for (const item of rawList) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    if (seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    cleaned.push(trimmed);
+  }
+  return cleaned;
+}
+
+/** 读取敏感路径防误写配置（默认开启并保护 `.env`、`.git/`、`auth.json` 等核心文件） */
+export function getProtectedPathsConfig(): ProtectedPathsConfig {
+  const configPath = getProtectedPathsConfigPath();
+  if (!fs.existsSync(configPath)) {
+    return {
+      enabled: true,
+      paths: [...DEFAULT_PROTECTED_PATHS],
+      configPath,
+    };
+  }
+
+  const raw = readJsonObjectSafe(configPath);
+  const enabled = typeof raw.enabled === 'boolean' ? raw.enabled : true;
+  const paths = Array.isArray(raw.paths)
+    ? normalizeProtectedPathsList(raw.paths)
+    : [...DEFAULT_PROTECTED_PATHS];
+
+  return {
+    enabled,
+    paths,
+    configPath,
+  };
+}
+
+/** 增量更新并原子保存敏感路径防误写配置 */
+export function saveProtectedPathsConfig(patch: {
+  enabled?: boolean;
+  paths?: string[];
+}): {
+  success: boolean;
+  config: ProtectedPathsConfig;
+  error?: string;
+} {
+  const current = getProtectedPathsConfig();
+  if (!patch || typeof patch !== 'object') {
+    return { success: false, config: current, error: '无效的敏感路径配置参数' };
+  }
+
+  const nextEnabled = typeof patch.enabled === 'boolean' ? patch.enabled : current.enabled;
+  const nextPaths = Array.isArray(patch.paths)
+    ? normalizeProtectedPathsList(patch.paths)
+    : current.paths;
+
+  try {
+    writeJsonObjectAtomic(current.configPath, {
+      enabled: nextEnabled,
+      paths: nextPaths,
+    });
+    return {
+      success: true,
+      config: {
+        enabled: nextEnabled,
+        paths: nextPaths,
+        configPath: current.configPath,
+      },
+    };
+  } catch (err) {
+    return {
+      success: false,
+      config: current,
+      error: err instanceof Error ? err.message : '写入 pi-shell-protected-paths.json 失败',
+    };
+  }
+}
+
+/** 读取 Pi 官方 `<agent-dir>/settings.json` 中原生 `codemode` 工具启用状态 */
+export function getCodemodeStatus(): CodemodeStatus {
+  const settingsPath = getPiSettingsJsonPath();
+  const settings = readPiSettingsJson();
+
+  const extensions = Array.isArray(settings.extensions)
+    ? settings.extensions.filter((e): e is string => typeof e === 'string')
+    : [];
+  if (extensions.includes('-builtin:codemode')) {
+    return { enabled: false, settingsPath };
+  }
+
+  const defaultTools = Array.isArray(settings.defaultTools)
+    ? settings.defaultTools.filter((t): t is string => typeof t === 'string')
+    : [];
+
+  let active = defaultTools.includes('codemode');
+  for (const entry of defaultTools) {
+    if (entry === '+codemode') active = true;
+    else if (entry === '-codemode') active = false;
+  }
+
+  return { enabled: active, settingsPath };
+}
+
+/**
+ * 切换 Pi 官方 `<agent-dir>/settings.json` 中的原生 `codemode` 开关
+ * 严格保留用户其他配置字段（如 `shellPath`、`packages`、`+powershell`、`-bash` 等）
+ */
+export function setCodemodeEnabled(enabled: boolean): {
+  success: boolean;
+  enabled: boolean;
+  settingsPath: string;
+  error?: string;
+} {
+  const settingsPath = getPiSettingsJsonPath();
+  try {
+    const settings = readPiSettingsJson();
+    const hadEmptyArray =
+      Array.isArray(settings.defaultTools) && settings.defaultTools.length === 0;
+    const existingTools = Array.isArray(settings.defaultTools)
+      ? settings.defaultTools.filter((t): t is string => typeof t === 'string')
+      : [];
+
+    if (enabled) {
+      const nextTools = existingTools.filter((t) => t !== '-codemode');
+      if (!nextTools.includes('+codemode')) {
+        nextTools.push('+codemode');
+      }
+      settings.defaultTools = nextTools;
+
+      if (Array.isArray(settings.extensions)) {
+        const filteredExts = settings.extensions.filter((e) => e !== '-builtin:codemode');
+        if (filteredExts.length !== settings.extensions.length) {
+          if (filteredExts.length === 0) {
+            delete settings.extensions;
+          } else {
+            settings.extensions = filteredExts;
+          }
+        }
+      }
+    } else {
+      const nextTools = existingTools.filter((t) => t !== '+codemode' && t !== 'codemode');
+      if (nextTools.length === 0 && !hadEmptyArray) {
+        // 避免写入空数组 defaultTools: [] 导致 Pi 禁用全部默认内置工具（read/bash/edit/write）
+        delete settings.defaultTools;
+      } else {
+        settings.defaultTools = nextTools;
+      }
+    }
+
+    writePiSettingsJson(settings);
+    const latest = getCodemodeStatus();
+    return {
+      success: true,
+      enabled: latest.enabled,
+      settingsPath,
+    };
+  } catch (err) {
+    const current = getCodemodeStatus();
+    return {
+      success: false,
+      enabled: current.enabled,
+      settingsPath,
+      error: err instanceof Error ? err.message : '更新 settings.json 失败',
+    };
+  }
+}
+
+/**
+ * 首次启动无感开启原生 `+codemode`：
+ * 仅在 `ShellMetaDoc.codemodeInitialized !== true` 时检查一次 `settings.json`，
+ * 若用户尚未显式配置过 `codemode`（无 `+codemode`/`codemode`/`-codemode` 且无 `-builtin:codemode`），
+ * 自动写入 `+codemode` 并落盘 `codemodeInitialized: true`，确保用户日后若手动关闭绝不复活。
+ */
+export function ensureDefaultCodemodeConfigured(): void {
+  try {
+    const meta = readShellMeta();
+    if (meta.codemodeInitialized === true) {
+      return;
+    }
+
+    const settings = readPiSettingsJson();
+    const hasEmptyDefaultTools =
+      Array.isArray(settings.defaultTools) && settings.defaultTools.length === 0;
+    const defaultTools = Array.isArray(settings.defaultTools)
+      ? settings.defaultTools.filter((t): t is string => typeof t === 'string')
+      : [];
+    const extensions = Array.isArray(settings.extensions)
+      ? settings.extensions.filter((e): e is string => typeof e === 'string')
+      : [];
+
+    const hasExplicitCodemode =
+      defaultTools.includes('+codemode') ||
+      defaultTools.includes('-codemode') ||
+      defaultTools.includes('codemode') ||
+      extensions.includes('-builtin:codemode') ||
+      extensions.includes('+builtin:codemode') ||
+      extensions.includes('builtin:codemode');
+
+    if (!hasExplicitCodemode && !hasEmptyDefaultTools) {
+      setCodemodeEnabled(true);
+    }
+
+    updateShellMeta({ codemodeInitialized: true });
+  } catch {
+    // 静默容错，绝不阻断主进程启动
   }
 }

@@ -491,9 +491,15 @@ export const ExtensionUiHost: React.FC<ExtensionUiHostProps> = ({
       {/* 2C. 通用阻塞型扩展交互弹窗（select / confirm / input / editor，含安全护栏高危确认） */}
       {activeDialog && !askPayload && !planPayload && (
         <div className="fixed inset-0 z-50 bg-black/30 backdrop-blur-[1px] flex items-center justify-center p-4">
-          <div className="w-full max-w-md rounded-2xl bg-white border border-[#E5E5E3] shadow-2xl overflow-hidden">
+          <div
+            className={`w-full ${
+              activeDialog.method === 'editor'
+                ? 'max-w-2xl max-h-[84vh] flex flex-col'
+                : 'max-w-md'
+            } rounded-2xl bg-white border border-[#E5E5E3] shadow-2xl overflow-hidden`}
+          >
             {/* 弹窗头部 */}
-            <div className="px-5 py-4 border-b border-[#EFEFED] flex items-center justify-between gap-2">
+            <div className="px-5 py-4 border-b border-[#EFEFED] flex items-center justify-between gap-2 shrink-0">
               <div className="flex items-center gap-2.5 min-w-0">
                 {isGuardConfirm && (
                   <div className="w-7 h-7 rounded-lg bg-rose-50 border border-rose-200 flex items-center justify-center text-rose-600 shrink-0">
@@ -519,7 +525,11 @@ export const ExtensionUiHost: React.FC<ExtensionUiHostProps> = ({
             </div>
 
             {/* 弹窗内容区：按 method 渲染对应原生控件 */}
-            <div className="p-5 space-y-4">
+            <div
+              className={`p-5 space-y-4 ${
+                activeDialog.method === 'editor' ? 'flex-1 min-h-0 overflow-y-auto' : ''
+              }`}
+            >
               {activeDialog.message && (
                 <p
                   className={`text-xs leading-relaxed whitespace-pre-wrap break-all ${
@@ -583,7 +593,12 @@ export const ExtensionUiHost: React.FC<ExtensionUiHostProps> = ({
                     value={textValue}
                     onChange={(e) => setTextValue(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
+                      if (
+                        e.key === 'Enter' &&
+                        !e.nativeEvent.isComposing &&
+                        e.keyCode !== 229
+                      ) {
+                        e.preventDefault();
                         onRespond({ id: activeDialog.id, value: textValue });
                       }
                     }}
@@ -613,27 +628,43 @@ export const ExtensionUiHost: React.FC<ExtensionUiHostProps> = ({
               {activeDialog.method === 'editor' && (
                 <div className="space-y-3">
                   <textarea
-                    rows={8}
+                    rows={14}
                     autoFocus
                     value={textValue}
                     onChange={(e) => setTextValue(e.target.value)}
-                    className="w-full p-3 rounded-lg border border-[#D0D7DE] font-mono text-xs text-[#1F2328] focus:border-[#1F2328] focus:outline-none resize-y"
+                    onKeyDown={(e) => {
+                      if (
+                        (e.ctrlKey || e.metaKey) &&
+                        e.key === 'Enter' &&
+                        !e.nativeEvent.isComposing &&
+                        e.keyCode !== 229
+                      ) {
+                        e.preventDefault();
+                        onRespond({ id: activeDialog.id, value: textValue });
+                      }
+                    }}
+                    className="w-full max-h-[52vh] p-3 rounded-lg border border-[#D0D7DE] font-mono text-xs leading-relaxed text-[#1F2328] focus:border-[#1F2328] focus:outline-none resize-y"
                   />
-                  <div className="flex justify-end gap-2">
-                    <button
-                      type="button"
-                      onClick={() => onRespond({ id: activeDialog.id, cancelled: true })}
-                      className="px-3 py-1.5 rounded-lg border border-[#E5E5E3] text-xs text-[#57606A] hover:bg-[#F7F7F5] cursor-pointer"
-                    >
-                      取消
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onRespond({ id: activeDialog.id, value: textValue })}
-                      className="px-4 py-1.5 rounded-lg bg-[#1F2328] text-white text-xs font-medium hover:bg-[#32383F] cursor-pointer"
-                    >
-                      保存并返回
-                    </button>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-[#9B9A97]">
+                      可按 Ctrl+Enter 快捷确认提交
+                    </span>
+                    <div className="flex justify-end gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => onRespond({ id: activeDialog.id, cancelled: true })}
+                        className="px-3 py-1.5 rounded-lg border border-[#E5E5E3] text-xs text-[#57606A] hover:bg-[#F7F7F5] cursor-pointer"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onRespond({ id: activeDialog.id, value: textValue })}
+                        className="px-4 py-1.5 rounded-lg bg-[#1F2328] text-white text-xs font-medium hover:bg-[#32383F] cursor-pointer"
+                      >
+                        保存并返回
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}

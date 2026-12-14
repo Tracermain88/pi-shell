@@ -98,6 +98,7 @@ contextBridge.exposeInMainWorld('piShell', {
       maxTokens?: number;
       reasoning?: boolean;
       baseUrl?: string;
+      manualContextWindow?: boolean;
     }
   ) => ipcRenderer.invoke('pi:update-provider-custom-models', providerId, action, model),
 
@@ -308,4 +309,17 @@ contextBridge.exposeInMainWorld('piShell', {
     apiKey?: string;
     clearKey?: boolean;
   }) => ipcRenderer.invoke('pi:save-web-search-config', opts),
+
+  // --- 新增：Pi 原生增强能力（Codemode 开关 / 自适应自动压缩 / 敏感路径防误写） ---
+  getCodemodeStatus: () => ipcRenderer.invoke('pi:get-codemode-status'),
+  setCodemodeEnabled: (enabled: boolean) =>
+    ipcRenderer.invoke('pi:set-codemode-enabled', enabled),
+  getAutocompactConfig: () => ipcRenderer.invoke('pi:get-autocompact-config'),
+  saveAutocompactConfig: (cfg: {
+    mode: 'auto' | 'percent' | 'tokens' | 'off';
+    value?: number;
+  }) => ipcRenderer.invoke('pi:save-autocompact-config', cfg),
+  getProtectedPathsConfig: () => ipcRenderer.invoke('pi:get-protected-paths'),
+  saveProtectedPathsConfig: (patch: { enabled?: boolean; paths?: string[] }) =>
+    ipcRenderer.invoke('pi:save-protected-paths', patch),
 });

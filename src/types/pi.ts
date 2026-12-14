@@ -568,6 +568,14 @@ export interface ProviderCatalogItem {
   docHint?: string;
 }
 
+/** 模型上下文窗口大小识别来源（4 级上游识别链 + 默认兜底） */
+export type ContextWindowSource =
+  | 'live_api'
+  | 'pi_catalog'
+  | 'upstream_registry'
+  | 'custom_manual'
+  | 'default_fallback';
+
 /** 提供商目录中的单个模型摘要（来自 Pi 内置目录 / pi.dev 云端目录 / 原生 models.json） */
 export interface ProviderModelSummary {
   /** 模型唯一 ID（发往厂商 API 的真实标识） */
@@ -576,13 +584,20 @@ export interface ProviderModelSummary {
   name: string;
   /** 上下文窗口上限（Token 数） */
   contextWindow?: number;
+  /** 上下文窗口识别来源 */
+  contextWindowSource?: ContextWindowSource;
   /** 最大输出上限（Token 数） */
   maxTokens?: number;
   /** 是否支持深度思考推理 */
   reasoning?: boolean;
+  /** 支持的输入模态（文本 / 图片） */
+  input?: Array<'text' | 'image'>;
   /** 来源：Pi 内置目录 / pi.dev 云端目录 / 用户原生 models.json 动态拉取或手动添加 */
   source: 'builtin' | 'cloud' | 'custom';
 }
+
+/** 兼容后端模型目录预览单项类型别名 */
+export type CatalogModelPreview = ProviderModelSummary;
 
 /** 单个提供商的动态模型目录预览（用于设置中心卡片实时展示，彻底告别过时硬编码） */
 export interface ProviderCatalogPreview {
@@ -606,12 +621,16 @@ export interface LiveDiscoveredModel {
   name: string;
   /** 模型发布/创建时间戳（秒或毫秒，可选） */
   created?: number;
-  /** 上下文窗口大小（若厂商接口返回） */
+  /** 上下文窗口大小（若厂商接口或上游规格库识别到） */
   contextWindow?: number;
+  /** 上下文窗口识别来源 */
+  contextWindowSource?: ContextWindowSource;
   /** 最大输出 Token（若厂商接口返回） */
   maxTokens?: number;
   /** 推断或接口声明的推理思考能力 */
   reasoning?: boolean;
+  /** 支持的输入模态（文本 / 图片） */
+  input?: Array<'text' | 'image'>;
   /** 是否已收录在 Pi 原生内置或 pi.dev 云端目录中 */
   inBuiltinCatalog: boolean;
   /** 是否已写入原生 <agent-dir>/models.json */
@@ -813,6 +832,7 @@ export interface PiShellApi {
       maxTokens?: number;
       reasoning?: boolean;
       baseUrl?: string;
+      manualContextWindow?: boolean;
     }
   ) => Promise<{ success: boolean; customModelIds: string[]; error?: string }>;
 
@@ -1015,6 +1035,43 @@ export interface PiShellApi {
     apiKey?: string;
     clearKey?: boolean;
   }) => Promise<{ success: boolean; status: WebSearchConfigStatus; error?: string }>;
+
+  // --- 新增：Pi 原生增强能力（Codemode 开关 / 自适应自动压缩 / 敏感路径防误写） ---
+  getCodemodeStatus: () => Promise<CodemodeStatus>;
+  setCodemodeEnabled: (
+    enabled: boolean
+  ) => Promise<{ success: boolean; enabled: boolean; settingsPath: string; error?: string }>;
+  getAutocompactConfig: () => Promise<AutocompactConfig>;
+  saveAutocompactConfig: (
+    cfg: AutocompactConfig
+  ) => Promise<{ success: boolean; config: AutocompactConfig; error?: string }>;
+  getProtectedPathsConfig: () => Promise<ProtectedPathsConfig>;
+  saveProtectedPathsConfig: (patch: {
+    enabled?: boolean;
+    paths?: string[];
+  }) => Promise<{ success: boolean; config: ProtectedPathsConfig; error?: string }>;
+}
+
+/** 预加载桥接 API 标准别名 */
+export type PiShellBridgeApi = PiShellApi;
+
+/** Pi 原生 Codemode 沙箱编排（builtin:codemode）开关状态 */
+export interface CodemodeStatus {
+  enabled: boolean;
+  settingsPath: string;
+}
+
+/** 自适应上下文自动压缩（/autocompact）配置 */
+export interface AutocompactConfig {
+  mode: 'auto' | 'percent' | 'tokens' | 'off';
+  value?: number;
+}
+
+/** 敏感路径防误写（protected-paths）配置 */
+export interface ProtectedPathsConfig {
+  enabled: boolean;
+  paths: string[];
+  configPath: string;
 }
 
 /** 联网搜索可选服务商配置状态（脱敏返回，绝不含明文 Key） */

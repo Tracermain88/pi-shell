@@ -58,11 +58,15 @@ import {
   checkShellUpdate,
   createDesktopShortcut,
   deleteNativeSession,
+  ensureDefaultCodemodeConfigured,
   getArchivedSessionIdSet,
+  getAutocompactConfig,
   getBundledFileHashes,
+  getCodemodeStatus,
   getDesktopNotifyEnabled,
   getEnvironmentSnapshot,
   getGlobalAgentsMd,
+  getProtectedPathsConfig,
   getProviderStatuses,
   getShellEnvironmentStatus,
   getWorkspaces,
@@ -81,12 +85,15 @@ import {
   revealFileInExplorer,
   runPiUpdate,
   runShellUpdate,
+  saveAutocompactConfig,
   saveBundledFileHashes,
   saveGlobalAgentsMd,
   saveLocalProviderEndpoint,
+  saveProtectedPathsConfig,
   saveProviderApiKey,
   saveShellPathConfig,
   saveShellRepoConfig,
+  setCodemodeEnabled,
   setDesktopNotifyEnabled,
   setLastWorkspace,
   setSessionArchived,
@@ -173,6 +180,10 @@ function ensureBundledExtensions(): void {
     'web-tools.ts',
     'subagent.ts',
     'safety-and-plan.ts',
+    'trigger-compact.ts',
+    'handoff.ts',
+    'bookmark.ts',
+    'protected-paths.ts',
   ];
   const skillNames = ['ui-browser-verify'];
   try {
@@ -562,6 +573,7 @@ function registerIpcHandlers(): void {
         maxTokens?: number;
         reasoning?: boolean;
         baseUrl?: string;
+        manualContextWindow?: boolean;
       }
     ) => {
       const res = await updateProviderCustomModels(providerId, action, model);
@@ -927,6 +939,41 @@ function registerIpcHandlers(): void {
       return saveWebSearchConfig(opts);
     }
   );
+
+  // --- 16. Pi 原生增强能力（Codemode 沙箱编排 / 自适应自动压缩 / 敏感路径防误写） ---
+  ipcMain.handle('pi:get-codemode-status', async () => {
+    return getCodemodeStatus();
+  });
+
+  ipcMain.handle('pi:set-codemode-enabled', async (_e, enabled: boolean) => {
+    const res = setCodemodeEnabled(Boolean(enabled));
+    if (res.success) {
+      await hotReloadBridgeIfIdle();
+    }
+    return res;
+  });
+
+  ipcMain.handle('pi:get-autocompact-config', async () => {
+    return getAutocompactConfig();
+  });
+
+  ipcMain.handle(
+    'pi:save-autocompact-config',
+    async (_e, cfg: { mode: 'auto' | 'percent' | 'tokens' | 'off'; value?: number }) => {
+      return saveAutocompactConfig(cfg);
+    }
+  );
+
+  ipcMain.handle('pi:get-protected-paths', async () => {
+    return getProtectedPathsConfig();
+  });
+
+  ipcMain.handle(
+    'pi:save-protected-paths',
+    async (_e, patch: { enabled?: boolean; paths?: string[] }) => {
+      return saveProtectedPathsConfig(patch);
+    }
+  );
 }
 
 // ============================================================================
@@ -935,6 +982,7 @@ function registerIpcHandlers(): void {
 app.whenReady().then(async () => {
   if (!gotSingleInstanceLock) return;
   ensureBundledExtensions();
+  ensureDefaultCodemodeConfigured();
   // 先启动仅监听 127.0.0.1 的内置浏览器控制桥，并将端口与随机密钥写入当前进程环境供 Pi 扩展直连
   try {
     const { apiUrl, token } = await builtinBrowserBridge.start();

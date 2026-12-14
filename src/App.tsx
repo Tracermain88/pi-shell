@@ -202,6 +202,7 @@ export function App() {
   const activeSessionIdRef = useRef<string>('__default__');
   const sessionGenRef = useRef<number>(0);
   const entriesReqSeqRef = useRef<number>(0);
+  const isStreamingRef = useRef<boolean>(false);
 
   const [jumpTarget, setJumpTarget] = useState<
     (TraceJumpAnchor & { nonce: number }) | null
@@ -414,6 +415,7 @@ export function App() {
   /** 重置当前会话的持久化轨迹条目缓存（切换会话/新建/分叉/切工作区时调用，防止跨会话串味） */
   const resetSessionTraceCache = useCallback((nextSessionId?: string) => {
     sessionGenRef.current += 1;
+    isStreamingRef.current = false;
     entriesRef.current = [];
     entriesLeafIdRef.current = undefined;
     const resolvedId = nextSessionId || '__default__';
@@ -530,8 +532,16 @@ export function App() {
           }
         }
 
-        setSessionState(st);
-        setMessages(msgRes?.messages || []);
+        const currentlyStreaming = Boolean(st?.isStreaming || isStreamingRef.current);
+        isStreamingRef.current = currentlyStreaming;
+        setSessionState(
+          st ? { ...st, isStreaming: currentlyStreaming } : st
+        );
+        if (!currentlyStreaming) {
+          setMessages(msgRes?.messages || []);
+        } else {
+          setMessages((prev) => (prev.length > 0 ? prev : msgRes?.messages || []));
+        }
         setModels(modelRes?.models || []);
         setThinkingLevels(thinkRes?.levels || ['off']);
         setCommands(cmdRes?.commands || []);
@@ -766,6 +776,103 @@ export function App() {
         } else if (req.method === 'notify' && req.message) {
           pushToast(req.message, req.notifyType || 'info');
         } else if (req.method === 'setStatus' && req.statusKey) {
+          // 捕获扩展内建新会话（如 /handoff ctx.newSession）发出的瞬态换会话信号：绝不写入底栏状态，并在非空时立即清屏同步新会话元信息
+          if (req.statusKey === '__pi_shell_session_replaced__') {
+            if (req.statusText) {
+              let nextSessionId: string | undefined;
+              let nextSessionFile: string | undefined;
+              try {
+                const parsed = JSON.parse(req.statusText) as {
+                  sessionId?: string;
+                  sessionFile?: string;
+                };
+                if (parsed.sessionId) nextSessionId = parsed.sessionId;
+                if (parsed.sessionFile) nextSessionFile = parsed.sessionFile;
+              } catch {
+                // 忽略非 JSON 负载容错
+              }
+              setMessages([]);
+              setStreamingMessage(null);
+              setLiveTools({});
+              setCheckpoints([]);
+              setLiveUserBash(null);
+              setSteeringQueue([]);
+              setFollowUpQueue([]);
+              setPerfMetrics({
+                tokensPerSecond: null,
+                ttftMs: null,
+                elapsedMs: null,
+                cacheHitRate: null,
+              });
+              streamingBlocksRef.current = [];
+              toolArgBuffersRef.current = {};
+              toolStartTimesRef.current = {};
+              resetSessionTraceCache(nextSessionId);
+              setSessionState((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      ...(nextSessionId ? { sessionId: nextSessionId } : {}),
+                      ...(nextSessionFile ? { sessionFile: nextSessionFile } : {}),
+                      sessionName: undefined,
+                      messageCount: 0,
+                      pendingMessageCount: 0,
+                    }
+                  : prev
+              );
+
+              // 异步同步新会话元信息（sessionState / tree / entries / sessions），严禁调用 get_messages 覆盖紧随其后起跑的新会话流式消息
+              const replacedGen = sessionGenRef.current;
+              void (async () => {
+                try {
+                  const [st, treeRes, entriesRes] = await Promise.all([
+                    api.sendCommand<PiSessionState>({ type: 'get_state' }).catch(() => null),
+                    api
+                      .sendCommand<{ tree: PiTreeNode[]; leafId: string | null }>({
+                        type: 'get_tree',
+                      })
+                      .catch(() => null),
+                    api
+                      .sendCommand<{ entries?: PiSessionEntry[]; leafId?: string | null }>({
+                        type: 'get_entries',
+                      })
+                      .catch(() => null),
+                  ]);
+                  if (replacedGen !== sessionGenRef.current) return;
+                  if (st) {
+                    if (st.sessionId) {
+                      activeSessionIdRef.current = st.sessionId;
+                      setTelemetrySessionId(st.sessionId);
+                    }
+                    setSessionState((prev) => ({
+                      ...st,
+                      isStreaming: Boolean(
+                        st.isStreaming || isStreamingRef.current || prev?.isStreaming
+                      ),
+                    }));
+                  }
+                  if (treeRes) {
+                    setTreeData(treeRes);
+                  }
+                  if (entriesRes && Array.isArray(entriesRes.entries)) {
+                    if (
+                      entriesRef.current.length === 0 ||
+                      entriesRes.entries.length >= entriesRef.current.length
+                    ) {
+                      entriesRef.current = entriesRes.entries;
+                      entriesLeafIdRef.current = entriesRes.leafId ?? null;
+                      setSessionEntries(entriesRes.entries);
+                      setEntriesLeafId(entriesRes.leafId ?? null);
+                    }
+                  }
+                  await refreshNativeSessionsRef.current();
+                } catch {
+                  // 忽略偶发刷新异常
+                }
+              })();
+            }
+            return;
+          }
           setExtensionStatuses((prev) => {
             const next = { ...prev };
             if (!req.statusText) {
@@ -799,11 +906,13 @@ export function App() {
 
       // ---------- B. 运行生命周期与排队状态 ----------
       if (type === 'agent_start') {
+        isStreamingRef.current = true;
         setSessionState((prev) => (prev ? { ...prev, isStreaming: true } : prev));
         return;
       }
 
       if (type === 'agent_settled') {
+        isStreamingRef.current = false;
         setStreamingMessage(null);
         streamingBlocksRef.current = [];
         toolArgBuffersRef.current = {};
@@ -865,6 +974,7 @@ export function App() {
       if (type === 'message_start') {
         const msg = event.message as PiAgentMessage | undefined;
         if (msg?.role === 'assistant') {
+          isStreamingRef.current = true;
           streamingBlocksRef.current = [];
           toolArgBuffersRef.current = {};
           turnStartMsRef.current = performance.now();
@@ -1398,13 +1508,21 @@ export function App() {
         images.length === 0 && message.trim().startsWith('/')
           ? /^\/([a-zA-Z0-9:_-]+)(?:\s|$)/.exec(message.trim())
           : null;
+      const slashCmdName = slashCmdMatch ? slashCmdMatch[1].toLowerCase() : '';
+      const isKnownExtSlash =
+        slashCmdName === 'mode' ||
+        slashCmdName === 'bookmark' ||
+        slashCmdName === 'unbookmark' ||
+        slashCmdName === 'bookmarks' ||
+        slashCmdName === 'handoff' ||
+        slashCmdName === 'autocompact' ||
+        slashCmdName === 'trigger-compact' ||
+        slashCmdName === 'protect';
       const isExtensionSlashCmd = Boolean(
-        slashCmdMatch &&
-          (slashCmdMatch[1].toLowerCase() === 'mode' ||
+        slashCmdName &&
+          (isKnownExtSlash ||
             commands.some(
-              (c) =>
-                c.source === 'extension' &&
-                c.name.toLowerCase() === slashCmdMatch[1].toLowerCase()
+              (c) => c.source === 'extension' && c.name.toLowerCase() === slashCmdName
             ))
       );
 
@@ -1439,9 +1557,20 @@ export function App() {
         }
       }
 
+      const genBeforePrompt = sessionGenRef.current;
       const payload: Record<string, unknown> = { type: 'prompt', message };
       if (images.length > 0) payload.images = images;
-      await api.sendCommand(payload);
+      const promptRes = await api.sendCommand<{ disposition?: string } | undefined>(payload);
+
+      // 扩展斜杠命令（如 /bookmark、/unbookmark、/bookmarks）不会触发 agent_settled；
+      // 若命令已完成、期间未发生 /handoff 换会话且当前未进入流式生成态，自动刷新分支树、消息与 leafId
+      if (
+        (isExtensionSlashCmd || promptRes?.disposition === 'handled') &&
+        genBeforePrompt === sessionGenRef.current &&
+        !isStreamingRef.current
+      ) {
+        await syncFullSessionFromPi();
+      }
     } catch (err) {
       pushToast(err instanceof Error ? err.message : '发送失败', 'error');
     }

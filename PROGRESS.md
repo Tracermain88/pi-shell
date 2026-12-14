@@ -259,6 +259,23 @@
   - 自动识别模型常写的单行纯加粗短小节行（如 `**唯一实质改动**`、`**连带变化**`，自动排除带句末陈述标点的整句总结），赋予清晰的“上疏下密”小节留白；
   - 无序列表改用柔和 `4.5px` 细圆点（二级嵌套自动切换空心细环），与中文正文基线精准垂直居中对齐；通过 `QA_ARTIFACTS_AND_WORKSPACE_PASS=true`、`QA_TYPOGRAPHY_UPGRADE_PASS=true`、`QA_PASTE_AND_CLEAN_REPLY_PASS=true`、`AUDIT_FIXES_ALL_PASS=true`。
 
+### 第二十阶段：4 级上游上下文自动识别、Pi 原生 4 扩展集成与 Carbon 蜂群双轮闭环审查
+- [x] **4 级上游上下文窗口与最大输出自动识别链（`electron/modelCatalogSync.ts`）**：
+  - 彻底消灭模型上下文硬编码或静默退回 `128K` 的隐患，对任意现存及未来新导入模型全自动识别真实上游 `contextWindow` 与 `maxTokens`：
+    1. **第 1 级（上游实时接口全字段解析）**：优先采信实时返回（`raw.contextWindow || known?.contextWindow`），全量解析 `context_length`、`context_window`、`inputTokenLimit`、`max_input_tokens`、`max_context_length`、`max_model_len`、`context_size`、`n_ctx`、`top_provider.context_length`、`limits.context`；本地 Ollama 并发探测 `/api/show`（`Modelfile PARAMETER num_ctx` 优先于 GGUF 默认架构值）；增加 `[1024, 100_000_000]` 合理下界防御拦截中转站以 K 为单位的畸形值；
+    2. **第 2 级（Pi 官方实时云端目录）**：保留 `models-store.json` 与内置目录；
+    3. **第 3 级（公开上游规格库实时反查）**：免 API Key 按需查询 `models.dev/api.json` 与 OpenRouter 公开目录（30 分钟内存 TTL + D 盘 `<agent-dir>/pi-shell-upstream-specs-cache.json` 离线缓存 + 冲突歧义不误猜），并安全回填存量缺省模型；
+    4. **第 4 级（手动指定与来源可观测）**：`SettingsModal` 展示单色窗口徽章（如 `1M` / `200K` / `默认 128K`）与悬停来源说明，手动添加模型支持可选 `contextWindow`（带 `contextWindowManual: true` 保护与 `[1024, 100_000_000]` 前端/后端双校验）。
+- [x] **集成 4 个 Pi 官方原生扩展 + `builtin:codemode` 桌面端直连管理（`templates/extensions/{trigger-compact,handoff,bookmark,protected-paths}.ts` / `electron/main.ts` / `updaterAndAuth.ts` / `preload.ts` / `TreeDrawer.tsx` / `SettingsModal.tsx`）**：
+  - **`builtin:codemode`**：首次迁移默认启用原生 `settings.json` `defaultTools: ["+codemode"]`（尊重用户后续手动关闭，不复活），在 `设置 → 扩展与习惯` 新增「Pi 原生增强能力」白底卡片一键启停并在空闲态自动热重载；
+  - **`trigger-compact.ts`**：运行时实时读取 `ctx.getContextUsage().contextWindow`，采用单调平滑自适应算法（`≤256K` 75%、`256K~600K` 平滑至 360K、`>600K` 按 `max(360K, 40%)` 随 1M→400K / 2M→800K 自然伸缩），支持 `/autocompact`（`auto | percent | tokens | off`）与 `/trigger-compact`；
+  - **`handoff.ts`**：100% 沿用官方交接提示词与会话序列化逻辑，完整适配桌面端 RPC 模式（`ctx.ui.input` + 宽屏 `max-w-2xl` `ctx.ui.editor` 弹窗审阅 + `__pi_shell_session_replaced__` 信号清屏重置与 `setImmediate` 异步起跑，彻底避免 45s RPC 超时与新旧会话画布串台）；
+  - **`bookmark.ts` + `TreeDrawer.tsx`**：支持 `/bookmark`、`/unbookmark`、`/bookmarks` 书签管理与分支跳转，右侧原生分支树实时展示柔和琥珀书签徽章并提供「仅书签」过滤；
+  - **`protected-paths.ts`**：默认拦截 `.env`、`.env.*`、`.git/`、`node_modules/`、`auth.json`、`mcp-auth.json` 的写入/编辑（含 Windows `\\?\` 设备前缀与 NTFS ADS `::$DATA` 流绕过封堵），支持 `/protect` 与设置面板动态增删规则。
+- [x] **Carbon 4 路蜂群（`gemini-4-carbon-high`）独立双轮对抗式审查与全量验证**：
+  - 第 1 轮对抗审查发现并 100% 根除 1 个 P0（`/handoff` 45s 超时与换会话串台）、4 个 P1（`/bookmark` 实时刷新、`trigger-compact` 动态调低阈值与 90s 冷却重试、中文 IME 回车误触、`contextWindow` 下界防每轮误压）、5 个 P2（混写 `defaultTools` 切换、Codemode 空闲热重载、`editor` 宽弹窗、保存失败回滚与 Ollama `num_ctx` 优先级、Windows NTFS ADS 绕过）；
+  - 第 2 轮独立复审 `RE_AUDIT_PASS=true`（0 P0 / 0 P1 / 0 P2）；5 套全量端到端与回归验证全绿（`QA_UPSTREAM_AND_NATIVE_PLUGINS_PASS=true` + 4 套既有回归全绿，真实 `pi --mode rpc` 10 扩展 0 报错加载）。
+
 ---
 
 ## 🚧 后续可选演进方向

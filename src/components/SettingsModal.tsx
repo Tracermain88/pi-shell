@@ -52,7 +52,10 @@ import {
   type ProseDensity,
 } from '../utils/proseDensity';
 import type {
+  AutocompactConfig,
   BridgeRuntimeInfo,
+  CodemodeStatus,
+  ContextWindowSource,
   FetchProviderModelsResult,
   LiveDiscoveredModel,
   NativePromptTemplate,
@@ -62,6 +65,7 @@ import type {
   PiShellApi,
   PiUpdateRunResult,
   PiUpdateStatus,
+  ProtectedPathsConfig,
   ProviderAuthStatus,
   ProviderCatalogItem,
   ProviderCatalogPreview,
@@ -174,6 +178,28 @@ function formatCompactCtx(tokens?: number): string {
   return String(tokens);
 }
 
+/** 将模型上下文窗口识别来源枚举转换为悬停可读中文标签 */
+function formatContextSourceLabel(
+  ctxSource?: ContextWindowSource,
+  modelSource?: 'builtin' | 'cloud' | 'custom',
+  isCustomModel?: boolean
+): string {
+  switch (ctxSource) {
+    case 'live_api':
+      return '上游实时接口';
+    case 'pi_catalog':
+      return 'Pi 官方云端';
+    case 'upstream_registry':
+      return '公开规格库';
+    case 'custom_manual':
+      return '手动指定';
+    case 'default_fallback':
+      return '默认 128K 回退';
+    default:
+      return isCustomModel || modelSource === 'custom' ? '手动指定' : 'Pi 官方云端';
+  }
+}
+
 /** 预览态下给卡片展示的轻量示例模型目录（仅在无 Electron 的纯浏览器静态预览时使用） */
 const PREVIEW_CATALOG_FALLBACK: Record<string, ProviderCatalogPreview> = {
   deepseek: {
@@ -232,6 +258,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     Record<string, FetchProviderModelsResult>
   >({});
   const [customModelDraft, setCustomModelDraft] = useState('');
+  const [customModelCtxDraft, setCustomModelCtxDraft] = useState('');
   const [liveFilterQuery, setLiveFilterQuery] = useState('');
   const [showAllActiveModels, setShowAllActiveModels] = useState(false);
   const [providerFeedback, setProviderFeedback] = useState<{
@@ -295,6 +322,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [webSearchProviderDraft, setWebSearchProviderDraft] = useState<'free' | 'bocha' | 'tavily' | 'brave'>('free');
   const [webSearchKeyDraft, setWebSearchKeyDraft] = useState('');
   const [isSavingWebSearch, setIsSavingWebSearch] = useState(false);
+  // Pi 原生增强能力（Codemode 沙箱编排 / 自适应自动压缩 / 敏感路径防误写）
+  const [codemodeStatus, setCodemodeStatus] = useState<CodemodeStatus>({
+    enabled: true,
+    settingsPath: '',
+  });
+  const [isTogglingCodemode, setIsTogglingCodemode] = useState(false);
+  const [codemodeHint, setCodemodeHint] = useState<string | null>(null);
+  const [autocompactCfg, setAutocompactCfg] = useState<AutocompactConfig>({ mode: 'auto' });
+  const [autocompactModeDraft, setAutocompactModeDraft] =
+    useState<AutocompactConfig['mode']>('auto');
+  const [autocompactValueDraft, setAutocompactValueDraft] = useState('75');
+  const [isSavingAutocompact, setIsSavingAutocompact] = useState(false);
+  const [protectedPathsCfg, setProtectedPathsCfg] = useState<ProtectedPathsConfig>({
+    enabled: true,
+    paths: ['.env', '.env.*', '.git/', 'node_modules/', 'auth.json', 'mcp-auth.json'],
+    configPath: '',
+  });
+  const [newProtectedPathDraft, setNewProtectedPathDraft] = useState('');
+  const [isSavingProtectedPaths, setIsSavingProtectedPaths] = useState(false);
   const [extFeedback, setExtFeedback] = useState<{
     type: 'success' | 'error';
     text: string;
@@ -394,6 +440,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         setWebSearchStatus(wsCfg);
         setWebSearchProviderDraft(wsCfg.provider || 'free');
       }
+      if (bridge?.getCodemodeStatus) {
+        const cm = await bridge.getCodemodeStatus();
+        setCodemodeStatus(cm);
+      }
+      if (bridge?.getAutocompactConfig) {
+        const ac = await bridge.getAutocompactConfig();
+        setAutocompactCfg(ac);
+        setAutocompactModeDraft(ac.mode || 'auto');
+        if (typeof ac.value === 'number' && Number.isFinite(ac.value)) {
+          setAutocompactValueDraft(String(ac.value));
+        }
+      }
+      if (bridge?.getProtectedPathsConfig) {
+        const pp = await bridge.getProtectedPathsConfig();
+        setProtectedPathsCfg(pp);
+      }
     } catch {
       // 忽略异常
     } finally {
@@ -405,6 +467,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   useEffect(() => {
     if (!isOpen || activeTab !== 'extensions') return;
     setExtFeedback(null);
+    setCodemodeHint(null);
     void refreshExtensionsState();
   }, [isOpen, activeTab, refreshExtensionsState]);
 
@@ -599,6 +662,174 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       });
     } finally {
       setIsSavingWebSearch(false);
+    }
+  };
+
+  /** 切换原生 Codemode 沙箱编排（builtin:codemode）并实时落盘 settings.json */
+  const handleToggleCodemode = async () => {
+    const nextEnabled = !codemodeStatus.enabled;
+    setIsTogglingCodemode(true);
+    setExtFeedback(null);
+    try {
+      const bridge = getShellBridge();
+      if (bridge?.setCodemodeEnabled) {
+        const res = await bridge.setCodemodeEnabled(nextEnabled);
+        if (!res.success) {
+          setExtFeedback({ type: 'error', text: res.error || '切换 Codemode 开关失败' });
+          return;
+        }
+        setCodemodeStatus({ enabled: res.enabled, settingsPath: res.settingsPath });
+        onProvidersChanged();
+      } else {
+        setCodemodeStatus((prev) => ({ ...prev, enabled: nextEnabled }));
+      }
+      if (nextEnabled) {
+        setCodemodeHint(
+          '已写入原生 settings.json · 空闲会话已自动热重载，已有对话输入 /reload 或开启新对话即生效'
+        );
+        setExtFeedback({
+          type: 'success',
+          text: '已开启 Codemode 沙箱编排（空闲会话已自动热重载，已有对话可 /reload 或新对话生效）',
+        });
+      } else {
+        setCodemodeHint(
+          '已写入原生 settings.json · 空闲会话已自动热重载，已有对话需开启新对话生效'
+        );
+        setExtFeedback({
+          type: 'success',
+          text: '已关闭 Codemode 沙箱编排（空闲会话已自动热重载，已有对话需新对话生效）',
+        });
+      }
+    } catch (err) {
+      setExtFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : '切换 Codemode 开关失败',
+      });
+    } finally {
+      setIsTogglingCodemode(false);
+    }
+  };
+
+  /** 保存自适应上下文自动压缩策略（pi-shell-autocompact.json） */
+  const handleSaveAutocompact = async (rawCfg: AutocompactConfig) => {
+    const prevSavedMode = autocompactCfg.mode;
+    let normalized: AutocompactConfig;
+    if (rawCfg.mode === 'percent') {
+      const v = Number(rawCfg.value);
+      if (!Number.isFinite(v) || v < 20 || v > 95) {
+        setExtFeedback({ type: 'error', text: '按比例自动压缩的范围需在 20% ~ 95% 之间' });
+        return;
+      }
+      normalized = { mode: 'percent', value: Math.round(v) };
+    } else if (rawCfg.mode === 'tokens') {
+      const v = Number(rawCfg.value);
+      if (!Number.isFinite(v) || v < 16384) {
+        setExtFeedback({ type: 'error', text: '固定 Token 压缩阈值至少需为 16384' });
+        return;
+      }
+      normalized = { mode: 'tokens', value: Math.round(v) };
+    } else {
+      normalized = { mode: rawCfg.mode };
+    }
+
+    setIsSavingAutocompact(true);
+    setExtFeedback(null);
+    try {
+      const bridge = getShellBridge();
+      if (bridge?.saveAutocompactConfig) {
+        const res = await bridge.saveAutocompactConfig(normalized);
+        if (!res.success) {
+          setAutocompactModeDraft(prevSavedMode);
+          setExtFeedback({ type: 'error', text: res.error || '保存自动压缩策略失败' });
+          return;
+        }
+        setAutocompactCfg(res.config);
+        setAutocompactModeDraft(res.config.mode);
+        if (res.config.value !== undefined) {
+          setAutocompactValueDraft(String(res.config.value));
+        }
+      } else {
+        setAutocompactCfg(normalized);
+        setAutocompactModeDraft(normalized.mode);
+        if (normalized.value !== undefined) {
+          setAutocompactValueDraft(String(normalized.value));
+        }
+      }
+      const modeDesc =
+        normalized.mode === 'auto'
+          ? '智能自适应'
+          : normalized.mode === 'percent'
+            ? `按比例 ${normalized.value}%`
+            : normalized.mode === 'tokens'
+              ? `固定 ${normalized.value?.toLocaleString()} tokens`
+              : '已关闭';
+      setExtFeedback({
+        type: 'success',
+        text: `已更新上下文自动压缩策略：${modeDesc}`,
+      });
+    } catch (err) {
+      setAutocompactModeDraft(prevSavedMode);
+      setExtFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : '保存自动压缩策略失败',
+      });
+    } finally {
+      setIsSavingAutocompact(false);
+    }
+  };
+
+  /** 更新敏感路径防误写总开关或路径规则列表（pi-shell-protected-paths.json） */
+  const handleSaveProtectedPaths = async (
+    patch: { enabled?: boolean; paths?: string[] },
+    toastText?: string
+  ): Promise<boolean> => {
+    setIsSavingProtectedPaths(true);
+    setExtFeedback(null);
+    try {
+      const bridge = getShellBridge();
+      if (bridge?.saveProtectedPathsConfig) {
+        const res = await bridge.saveProtectedPathsConfig(patch);
+        if (!res.success) {
+          setExtFeedback({ type: 'error', text: res.error || '保存敏感路径配置失败' });
+          return false;
+        }
+        setProtectedPathsCfg(res.config);
+      } else {
+        setProtectedPathsCfg((prev) => ({
+          ...prev,
+          ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+          ...(patch.paths !== undefined ? { paths: patch.paths } : {}),
+        }));
+      }
+      if (toastText) {
+        setExtFeedback({ type: 'success', text: toastText });
+      }
+      return true;
+    } catch (err) {
+      setExtFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : '保存敏感路径配置失败',
+      });
+      return false;
+    } finally {
+      setIsSavingProtectedPaths(false);
+    }
+  };
+
+  const handleAddProtectedPathRule = async () => {
+    const cleanRule = newProtectedPathDraft.trim();
+    if (!cleanRule) return;
+    if (protectedPathsCfg.paths.includes(cleanRule)) {
+      setNewProtectedPathDraft('');
+      setExtFeedback({ type: 'success', text: `保护规则 ${cleanRule} 已在清单中` });
+      return;
+    }
+    const ok = await handleSaveProtectedPaths(
+      { paths: [...protectedPathsCfg.paths, cleanRule] },
+      `已添加敏感路径保护规则：${cleanRule}`
+    );
+    if (ok) {
+      setNewProtectedPathDraft('');
     }
   };
 
@@ -1035,6 +1266,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setApiKeyDraft('');
     setShowApiKey(false);
     setCustomModelDraft('');
+    setCustomModelCtxDraft('');
     setLiveFilterQuery('');
     setShowAllActiveModels(false);
     setProviderFeedback(null);
@@ -1278,7 +1510,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleUpdateCustomModel = async (
     item: ProviderCatalogItem,
     action: 'add' | 'remove',
-    model: { id: string; name?: string; contextWindow?: number; maxTokens?: number; reasoning?: boolean }
+    model: {
+      id: string;
+      name?: string;
+      contextWindow?: number;
+      maxTokens?: number;
+      reasoning?: boolean;
+      manualContextWindow?: boolean;
+    }
   ) => {
     const cleanId = model.id.trim();
     if (!cleanId) return;
@@ -1321,12 +1560,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         });
         if (action === 'add') {
           setCustomModelDraft('');
+          setCustomModelCtxDraft('');
         }
         await refreshProviderStatuses();
         onProvidersChanged();
         setProviderFeedback({
           type: 'success',
-          text: action === 'add' ? `已启用模型 ${model.name || cleanId}` : `已移除自定义模型 ${cleanId}`,
+          text:
+            action === 'add'
+              ? `已启用模型 ${model.name || cleanId}${model.manualContextWindow && model.contextWindow ? `（手动指定窗口 ${formatCompactCtx(model.contextWindow)}）` : ''}`
+              : `已移除自定义模型 ${cleanId}`,
         });
       }
     } catch (err) {
@@ -1684,17 +1927,39 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="flex flex-wrap items-center gap-1.5">
                     {visibleActive.map((m) => {
                       const isCustom = customIdSet.has(m.id) || m.source === 'custom';
-                      const ctxLabel = formatCompactCtx(m.contextWindow);
+                      const isRecognizedCtx =
+                        Boolean(m.contextWindow && m.contextWindow > 0) &&
+                        m.contextWindowSource !== 'default_fallback';
+                      const ctxLabel = isRecognizedCtx ? formatCompactCtx(m.contextWindow) : '';
+                      const ctxSourceLabel = formatContextSourceLabel(
+                        m.contextWindowSource,
+                        m.source,
+                        isCustom
+                      );
                       return (
                         <span
                           key={m.id}
-                          title={`${m.name} (${m.id})${ctxLabel ? ` · ${ctxLabel} 上下文` : ''}${isCustom ? ' · 来自原生 models.json' : ' · Pi 官方目录'}`}
+                          title={`${m.name} (${m.id}) · ${
+                            ctxLabel
+                              ? `${ctxLabel} 上下文（来源：${ctxSourceLabel}）`
+                              : '未识别到上游窗口规格（按默认 128K 回退）'
+                          }${isCustom ? ' · 来自原生 models.json' : ''}`}
                           className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-white border border-zinc-200/90 text-[11px] text-zinc-700 max-w-full"
                         >
                           <span className="truncate max-w-[180px]">{m.name || m.id}</span>
-                          {ctxLabel && (
-                            <span className="text-[9.5px] font-mono text-zinc-400">
+                          {ctxLabel ? (
+                            <span
+                              title={`上下文窗口：${ctxLabel} (${m.contextWindow?.toLocaleString()} tokens) · 来源：${ctxSourceLabel}`}
+                              className="px-1.5 py-[0.5px] rounded bg-zinc-100 text-[9.5px] font-mono font-medium text-zinc-600 shrink-0"
+                            >
                               {ctxLabel}
+                            </span>
+                          ) : (
+                            <span
+                              title="尚未从上游实时接口或公开规格库识别到明确窗口大小，按默认 128K 兜底"
+                              className="px-1 py-[0.5px] rounded bg-zinc-50 text-[9.5px] text-zinc-400 shrink-0"
+                            >
+                              默认 128K
                             </span>
                           )}
                           {isCustom && (
@@ -1749,63 +2014,124 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       )}
                     </div>
                     <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
-                      {filteredNew.slice(0, 40).map((m) => (
-                        <button
-                          key={m.id}
-                          type="button"
-                          disabled={busyProviderAction}
-                          onClick={() =>
-                            void handleUpdateCustomModel(item, 'add', {
-                              id: m.id,
-                              name: m.name,
-                              contextWindow: m.contextWindow,
-                              maxTokens: m.maxTokens,
-                              reasoning: m.reasoning,
-                            })
-                          }
-                          title={`点击启用 ${m.id}`}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-zinc-50 hover:bg-zinc-900 hover:text-white border border-zinc-200 text-[11px] text-zinc-700 font-mono transition-colors cursor-pointer disabled:opacity-50"
-                        >
-                          <Plus className="w-3 h-3 shrink-0" />
-                          <span className="truncate max-w-[180px]">{m.name || m.id}</span>
-                        </button>
-                      ))}
+                      {filteredNew.slice(0, 40).map((m) => {
+                        const newCtxRecognized =
+                          Boolean(m.contextWindow && m.contextWindow > 0) &&
+                          m.contextWindowSource !== 'default_fallback';
+                        const newCtxLabel = newCtxRecognized
+                          ? formatCompactCtx(m.contextWindow)
+                          : '';
+                        const newCtxSource = formatContextSourceLabel(m.contextWindowSource);
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            disabled={busyProviderAction}
+                            onClick={() =>
+                              void handleUpdateCustomModel(item, 'add', {
+                                id: m.id,
+                                name: m.name,
+                                contextWindow: m.contextWindow,
+                                maxTokens: m.maxTokens,
+                                reasoning: m.reasoning,
+                              })
+                            }
+                            title={`点击启用 ${m.id} · ${
+                              newCtxLabel
+                                ? `上下文 ${newCtxLabel}（来源：${newCtxSource}）`
+                                : '默认 128K'
+                            }`}
+                            className="group/newm inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-zinc-50 hover:bg-zinc-900 hover:text-white border border-zinc-200 text-[11px] text-zinc-700 font-mono transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            <Plus className="w-3 h-3 shrink-0" />
+                            <span className="truncate max-w-[170px]">{m.name || m.id}</span>
+                            {newCtxLabel ? (
+                              <span
+                                title={`上下文窗口：${newCtxLabel} · 来源：${newCtxSource}`}
+                                className="px-1 py-[0.5px] rounded bg-zinc-200/70 group-hover/newm:bg-white/15 text-[9.5px] text-zinc-600 group-hover/newm:text-zinc-200 shrink-0"
+                              >
+                                {newCtxLabel}
+                              </span>
+                            ) : (
+                              <span className="text-[9.5px] font-sans text-zinc-400 group-hover/newm:text-zinc-300 shrink-0">
+                                默认 128K
+                              </span>
+                            )}
+                          </button>
+                        );
+                      })}
                     </div>
                   </div>
                 )}
 
-                {/* 手动添加任意自定义/内测模型 ID（写入原生 models.json，不覆盖内置模型） */}
-                {!isLocal && (
-                  <div className="flex items-center gap-2 pt-0.5">
-                    <input
-                      type="text"
-                      value={customModelDraft}
-                      onChange={(e) => setCustomModelDraft(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && customModelDraft.trim()) {
-                          void handleUpdateCustomModel(item, 'add', {
-                            id: customModelDraft.trim(),
-                          });
-                        }
-                      }}
-                      placeholder="手动添加最新 / 内测模型 ID（如 deepseek-chat）…"
-                      className="flex-1 h-8 px-2.5 rounded-lg bg-white border border-zinc-200 text-[11.5px] text-zinc-900 placeholder:text-zinc-400 font-mono focus:outline-none focus:border-zinc-900"
-                    />
-                    <button
-                      type="button"
-                      disabled={!customModelDraft.trim() || busyProviderAction}
-                      onClick={() =>
-                        void handleUpdateCustomModel(item, 'add', {
-                          id: customModelDraft.trim(),
-                        })
+                {/* 手动添加任意自定义/内测模型 ID（写入原生 models.json，支持可选手动指定上下文窗口） */}
+                {!isLocal && (() => {
+                  const submitCustomModel = () => {
+                    const cleanId = customModelDraft.trim();
+                    if (!cleanId) return;
+                    const rawCtx = customModelCtxDraft.trim();
+                    let manualCtx: number | undefined;
+                    if (rawCtx) {
+                      const n = Number(rawCtx);
+                      if (!Number.isFinite(n) || n < 1024 || n > 100_000_000) {
+                        setProviderFeedback({
+                          type: 'error',
+                          text: '上下文窗口需以完整 Token 数为单位填写（范围 1024 ~ 100000000，例如 128K 请填 128000，1M 请填 1000000），留空则自动识别',
+                        });
+                        return;
                       }
-                      className="h-8 px-3 rounded-lg bg-white border border-zinc-200 hover:bg-zinc-100 text-[11.5px] font-medium text-zinc-800 inline-flex items-center gap-1 shrink-0 disabled:opacity-40 cursor-pointer transition-colors"
-                    >
-                      <Plus className="w-3 h-3" />
-                      <span>添加</span>
-                    </button>
-                  </div>
-                )}
+                      manualCtx = Math.floor(n);
+                    }
+                    void handleUpdateCustomModel(item, 'add', {
+                      id: cleanId,
+                      ...(manualCtx
+                        ? { contextWindow: manualCtx, manualContextWindow: true }
+                        : {}),
+                    });
+                  };
+
+                  return (
+                    <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 pt-0.5">
+                      <input
+                        type="text"
+                        value={customModelDraft}
+                        onChange={(e) => setCustomModelDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && customModelDraft.trim()) {
+                            submitCustomModel();
+                          }
+                        }}
+                        placeholder="手动添加最新 / 内测模型 ID（如 deepseek-chat）…"
+                        className="flex-1 min-w-[180px] h-8 px-2.5 rounded-lg bg-white border border-zinc-200 text-[11.5px] text-zinc-900 placeholder:text-zinc-400 font-mono focus:outline-none focus:border-zinc-900"
+                      />
+                      <input
+                        type="number"
+                        min={1024}
+                        max={100000000}
+                        step={1024}
+                        value={customModelCtxDraft}
+                        onChange={(e) => setCustomModelCtxDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && customModelDraft.trim()) {
+                            submitCustomModel();
+                          }
+                        }}
+                        placeholder="上下文窗口（tokens，留空自动识别）"
+                        title="可选：按完整 Token 数指定上下文窗口（范围 1024 ~ 100000000，如 128000 或 1000000），留空则通过上游 4 级识别链自动探测"
+                        className="w-full sm:w-56 h-8 px-2.5 rounded-lg bg-white border border-zinc-200 text-[11.5px] text-zinc-900 placeholder:text-zinc-400 font-mono focus:outline-none focus:border-zinc-900"
+                      />
+                      <button
+                        type="button"
+                        disabled={!customModelDraft.trim() || busyProviderAction}
+                        onClick={submitCustomModel}
+                        className="h-8 px-3 rounded-lg bg-white border border-zinc-200 hover:bg-zinc-100 text-[11.5px] font-medium text-zinc-800 inline-flex items-center gap-1 shrink-0 disabled:opacity-40 cursor-pointer transition-colors"
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>添加</span>
+                      </button>
+                    </div>
+                  );
+                })()}
               </div>
             );
           })()}
@@ -2677,6 +3003,307 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                 );
               })()}
+
+              {/* 6. Pi 原生增强能力（Codemode 沙箱编排 / 自适应自动压缩 / 敏感路径防误写） */}
+              <div
+                data-native-enhancements-card="true"
+                className="rounded-xl border border-[#ECECEE] bg-white overflow-hidden"
+              >
+                <div className="px-4 py-3 border-b border-[#F1F2F4] flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Sparkles className="w-4 h-4 text-zinc-600 shrink-0" />
+                    <span className="text-[13px] font-medium text-[#18181B] truncate">
+                      Pi 原生增强能力
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-zinc-400 shrink-0">
+                    原生钩子与设置直连 · 零提示词冗余
+                  </span>
+                </div>
+
+                <div className="divide-y divide-[#F1F2F4]">
+                  {/* 6.1 Codemode 沙箱编排 */}
+                  <div className="px-4 py-3.5 flex items-start justify-between gap-4">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-[12.5px] font-medium text-[#18181B]">
+                          Codemode 沙箱编排
+                        </span>
+                        <code className="px-1.5 py-0.5 rounded bg-zinc-100 text-[10.5px] font-mono text-zinc-600">
+                          builtin:codemode
+                        </code>
+                      </div>
+                      <div className="text-[11.5px] text-zinc-500 leading-relaxed">
+                        允许模型在隔离沙箱中用单段代码串联多步工具调用，显著降低多轮往返延迟与上下文消耗（实时读写原生{' '}
+                        <code className="font-mono text-zinc-700">settings.json</code>；空闲会话自动热重载，已有对话开启可{' '}
+                        <code className="font-mono text-zinc-700">/reload</code> 或新对话生效，关闭需新对话生效）。
+                      </div>
+                      {codemodeHint && (
+                        <div className="text-[11px] text-emerald-700 font-medium pt-0.5">
+                          {codemodeHint}
+                        </div>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      role="switch"
+                      data-codemode-toggle="true"
+                      aria-checked={codemodeStatus.enabled}
+                      disabled={isTogglingCodemode}
+                      onClick={() => void handleToggleCodemode()}
+                      className={`mt-0.5 relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-50 ${
+                        codemodeStatus.enabled ? 'bg-[#18181B]' : 'bg-zinc-200'
+                      }`}
+                      title={
+                        codemodeStatus.enabled
+                          ? '关闭 Codemode 沙箱编排'
+                          : '开启 Codemode 沙箱编排'
+                      }
+                    >
+                      <span
+                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                          codemodeStatus.enabled ? 'translate-x-[18px]' : 'translate-x-[3px]'
+                        }`}
+                      />
+                    </button>
+                  </div>
+
+                  {/* 6.2 自适应上下文自动压缩 */}
+                  <div className="px-4 py-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[12.5px] font-medium text-[#18181B]">
+                          自适应上下文自动压缩
+                        </span>
+                        <code className="px-1.5 py-0.5 rounded bg-zinc-100 text-[10.5px] font-mono text-zinc-600">
+                          /autocompact
+                        </code>
+                      </div>
+                      <span className="text-[11px] text-zinc-400 font-mono">
+                        {autocompactCfg.mode === 'auto'
+                          ? '当前：智能自适应'
+                          : autocompactCfg.mode === 'percent'
+                            ? `当前：${autocompactCfg.value ?? 75}%`
+                            : autocompactCfg.mode === 'tokens'
+                              ? `当前：${(autocompactCfg.value ?? 400000).toLocaleString()} tokens`
+                              : '当前：已关闭'}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {(
+                        [
+                          { id: 'auto' as const, label: '智能自适应' },
+                          { id: 'percent' as const, label: '按比例 %' },
+                          { id: 'tokens' as const, label: '固定 Token' },
+                          { id: 'off' as const, label: '关闭' },
+                        ] as const
+                      ).map((opt) => {
+                        const active = autocompactModeDraft === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            disabled={isSavingAutocompact}
+                            onClick={() => {
+                              setAutocompactModeDraft(opt.id);
+                              if (opt.id === 'auto' || opt.id === 'off') {
+                                void handleSaveAutocompact({ mode: opt.id });
+                              } else if (opt.id === 'percent') {
+                                const prevPercent =
+                                  autocompactCfg.mode === 'percent' && autocompactCfg.value
+                                    ? autocompactCfg.value
+                                    : 75;
+                                setAutocompactValueDraft(String(prevPercent));
+                              } else if (opt.id === 'tokens') {
+                                const prevTokens =
+                                  autocompactCfg.mode === 'tokens' && autocompactCfg.value
+                                    ? autocompactCfg.value
+                                    : 400000;
+                                setAutocompactValueDraft(String(prevTokens));
+                              }
+                            }}
+                            className={`h-7 px-2.5 rounded-lg border text-[11.5px] transition-colors cursor-pointer disabled:opacity-50 ${
+                              active
+                                ? 'bg-[#18181B] border-[#18181B] text-white font-medium'
+                                : 'bg-white border-zinc-200 text-zinc-600 hover:bg-zinc-50 hover:text-zinc-900'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+
+                      {(autocompactModeDraft === 'percent' ||
+                        autocompactModeDraft === 'tokens') && (
+                        <div className="inline-flex items-center gap-1.5 ml-0.5">
+                          <input
+                            type="number"
+                            min={autocompactModeDraft === 'percent' ? 20 : 16384}
+                            max={autocompactModeDraft === 'percent' ? 95 : undefined}
+                            step={autocompactModeDraft === 'percent' ? 5 : 16384}
+                            value={autocompactValueDraft}
+                            onChange={(e) => setAutocompactValueDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                void handleSaveAutocompact({
+                                  mode: autocompactModeDraft,
+                                  value: Number(autocompactValueDraft),
+                                });
+                              }
+                            }}
+                            placeholder={
+                              autocompactModeDraft === 'percent' ? '20~95' : '如 400000'
+                            }
+                            className="w-28 h-7 px-2 rounded-lg bg-[#FAFAFA] focus:bg-white border border-zinc-200 focus:border-zinc-400 outline-none text-[11.5px] font-mono text-zinc-900"
+                          />
+                          <span className="text-[11px] text-zinc-500 font-mono">
+                            {autocompactModeDraft === 'percent' ? '%' : 'tokens'}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={isSavingAutocompact || !autocompactValueDraft.trim()}
+                            onClick={() =>
+                              void handleSaveAutocompact({
+                                mode: autocompactModeDraft,
+                                value: Number(autocompactValueDraft),
+                              })
+                            }
+                            className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg bg-[#18181B] hover:bg-zinc-800 text-white text-[11.5px] font-medium disabled:opacity-40 cursor-pointer transition-colors"
+                          >
+                            {isSavingAutocompact ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Save className="w-3 h-3" />
+                            )}
+                            <span>保存</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="text-[11px] text-zinc-500 leading-relaxed">
+                      实时读取模型上游真实窗口（如 1M 模型默认 400K、≤256K 按 75%），绝不写死 128K
+                    </div>
+                  </div>
+
+                  {/* 6.3 敏感路径防误写 */}
+                  <div className="px-4 py-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between gap-4">
+                      <div className="flex items-center gap-2 flex-wrap min-w-0">
+                        <span className="text-[12.5px] font-medium text-[#18181B]">
+                          敏感路径防误写
+                        </span>
+                        <code className="px-1.5 py-0.5 rounded bg-zinc-100 text-[10.5px] font-mono text-zinc-600">
+                          protected-paths
+                        </code>
+                        <span className="text-[11px] font-mono text-zinc-400">
+                          {protectedPathsCfg.paths.length} 条规则
+                        </span>
+                      </div>
+
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={protectedPathsCfg.enabled}
+                        disabled={isSavingProtectedPaths}
+                        onClick={() =>
+                          void handleSaveProtectedPaths(
+                            { enabled: !protectedPathsCfg.enabled },
+                            !protectedPathsCfg.enabled
+                              ? '已开启敏感路径防误写拦截'
+                              : '已暂停敏感路径防误写拦截'
+                          )
+                        }
+                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-50 ${
+                          protectedPathsCfg.enabled ? 'bg-[#18181B]' : 'bg-zinc-200'
+                        }`}
+                        title={
+                          protectedPathsCfg.enabled ? '关闭敏感路径保护' : '开启敏感路径保护'
+                        }
+                      >
+                        <span
+                          className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                            protectedPathsCfg.enabled ? 'translate-x-[18px]' : 'translate-x-[3px]'
+                          }`}
+                        />
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {protectedPathsCfg.paths.length === 0 ? (
+                        <span className="text-[11.5px] text-zinc-400">
+                          暂无受保护路径规则，可在下方输入文件名、通配符或目录前缀添加
+                        </span>
+                      ) : (
+                        protectedPathsCfg.paths.map((rule) => (
+                          <span
+                            key={rule}
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-mono ${
+                              protectedPathsCfg.enabled
+                                ? 'bg-[#FAFAFB] border-zinc-200 text-zinc-700'
+                                : 'bg-zinc-50 border-zinc-200/60 text-zinc-400'
+                            }`}
+                          >
+                            <span className="truncate max-w-[240px]" title={rule}>
+                              {rule}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={isSavingProtectedPaths}
+                              onClick={() =>
+                                void handleSaveProtectedPaths(
+                                  {
+                                    paths: protectedPathsCfg.paths.filter((p) => p !== rule),
+                                  },
+                                  `已移除敏感路径规则：${rule}`
+                                )
+                              }
+                              className="text-zinc-400 hover:text-rose-600 cursor-pointer disabled:opacity-40"
+                              title={`移除保护规则 ${rule}`}
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </span>
+                        ))
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={newProtectedPathDraft}
+                        onChange={(e) => setNewProtectedPathDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && newProtectedPathDraft.trim()) {
+                            void handleAddProtectedPathRule();
+                          }
+                        }}
+                        placeholder="添加保护路径或底稿目录（如 D:/docs/originals/ 或 *.pem）…"
+                        className="flex-1 h-8 px-2.5 rounded-lg bg-[#FAFAFA] focus:bg-white border border-zinc-200 focus:border-zinc-400 outline-none text-[11.5px] font-mono text-zinc-900 placeholder:text-zinc-400"
+                      />
+                      <button
+                        type="button"
+                        disabled={isSavingProtectedPaths || !newProtectedPathDraft.trim()}
+                        onClick={() => void handleAddProtectedPathRule()}
+                        className="inline-flex items-center gap-1 h-8 px-3 rounded-lg bg-white border border-zinc-200 hover:bg-zinc-50 text-[11.5px] font-medium text-zinc-800 disabled:opacity-40 cursor-pointer transition-colors shrink-0"
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>添加</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* 6.4 底部精炼状态条说明 */}
+                  <div className="px-4 py-2.5 bg-[#FAFAFB] text-[11px] text-zinc-500 leading-relaxed">
+                    已托管官方原生命令：<code className="font-mono text-zinc-700">/handoff</code>
+                    （提纯交接新会话）· <code className="font-mono text-zinc-700">/bookmark</code>
+                    （分支书签）· <code className="font-mono text-zinc-700">/autocompact</code> ·{' '}
+                    <code className="font-mono text-zinc-700">/protect</code>
+                  </div>
+                </div>
+              </div>
             </div>
           )}
 

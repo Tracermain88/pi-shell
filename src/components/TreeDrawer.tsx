@@ -9,8 +9,8 @@
  *   - 支持点击任意历史用户消息节点，直接调用原生 `fork` 从那一刻分叉！
  * ============================================================
  */
-import React from 'react';
-import { GitBranch, X, RefreshCw, CornerDownRight, Sparkles } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { Bookmark, GitBranch, X, RefreshCw, CornerDownRight, Sparkles } from 'lucide-react';
 import type { PiTreeNode } from '../types/pi';
 
 interface TreeDrawerProps {
@@ -73,19 +73,58 @@ function summarizeNode(node: PiTreeNode): { badge: string; text: string; canFork
   return { badge: entry.type, text: entry.id, canFork: false };
 }
 
+/** 统计整棵分支树中的书签总数，并提取所有含书签分支路径上的节点 ID 集合 */
+function collectBookmarkPathInfo(roots: PiTreeNode[]): {
+  bookmarkCount: number;
+  bookmarkedPathIds: Set<string>;
+} {
+  let bookmarkCount = 0;
+  const bookmarkedPathIds = new Set<string>();
+
+  const visit = (node: PiTreeNode): boolean => {
+    const hasOwnBookmark = typeof node.label === 'string' && node.label.trim().length > 0;
+    if (hasOwnBookmark) {
+      bookmarkCount += 1;
+    }
+    let descendantHasBookmark = false;
+    for (const child of node.children) {
+      if (visit(child)) {
+        descendantHasBookmark = true;
+      }
+    }
+    if (hasOwnBookmark || descendantHasBookmark) {
+      bookmarkedPathIds.add(node.entry.id);
+      return true;
+    }
+    return false;
+  };
+
+  for (const root of roots) {
+    visit(root);
+  }
+  return { bookmarkCount, bookmarkedPathIds };
+}
+
 /** 递归渲染树节点（隐藏纯内部系统消息，保留核心脉络） */
 const TreeBranchItem: React.FC<{
   node: PiTreeNode;
   depth: number;
   leafId: string | null;
+  bookmarkFilterActive: boolean;
+  bookmarkedPathIds: Set<string>;
   onForkEntry: (entryId: string) => void;
-}> = ({ node, depth, leafId, onForkEntry }) => {
+}> = ({ node, depth, leafId, bookmarkFilterActive, bookmarkedPathIds, onForkEntry }) => {
+  if (bookmarkFilterActive && !bookmarkedPathIds.has(node.entry.id)) {
+    return null;
+  }
+
   const isLeaf = node.entry.id === leafId;
+  const bookmarkLabel = typeof node.label === 'string' ? node.label.trim() : '';
   const isSystem = node.entry.type === 'message' && node.entry.message?.role === 'system';
   const isUsage = node.entry.type === 'usage';
 
-  // 跳过内部系统元信息和纯 usage 记录，但继续递归渲染它们的子节点
-  if (isSystem || isUsage) {
+  // 跳过无书签的内部系统元信息和纯 usage 记录，但继续递归渲染它们的子节点
+  if (!bookmarkLabel && (isSystem || isUsage)) {
     return (
       <>
         {node.children.map((child) => (
@@ -94,6 +133,8 @@ const TreeBranchItem: React.FC<{
             node={child}
             depth={depth}
             leafId={leafId}
+            bookmarkFilterActive={bookmarkFilterActive}
+            bookmarkedPathIds={bookmarkedPathIds}
             onForkEntry={onForkEntry}
           />
         ))}
@@ -103,16 +144,26 @@ const TreeBranchItem: React.FC<{
 
   const info = summarizeNode(node);
   const indent = Math.min(depth, 5) * 14;
+  const visibleChildren = bookmarkFilterActive
+    ? node.children.filter((c) => bookmarkedPathIds.has(c.entry.id))
+    : node.children;
+
+  const rowHighlightClass =
+    bookmarkFilterActive && bookmarkLabel
+      ? 'bg-amber-50/80 ring-1 ring-amber-200/80 font-medium text-[#1F2328]'
+      : isLeaf
+        ? 'bg-[#EAEAE6] font-medium text-[#1F2328]'
+        : bookmarkFilterActive
+          ? 'text-[#6B6F76] opacity-80 hover:opacity-100 hover:bg-[#F3F3F0]'
+          : 'hover:bg-[#F3F3F0] text-[#52565B]';
 
   return (
     <div>
       <div
         style={{ paddingLeft: `${indent + 8}px` }}
-        className={`group pr-2 py-1.5 rounded-lg flex items-start justify-between gap-2 text-xs transition-colors ${
-          isLeaf ? 'bg-[#EAEAE6] font-medium text-[#1F2328]' : 'hover:bg-[#F3F3F0] text-[#52565B]'
-        }`}
+        className={`group pr-2 py-1.5 rounded-lg flex items-start justify-between gap-2 text-xs transition-colors ${rowHighlightClass}`}
       >
-        <div className="flex items-start gap-1.5 min-w-0">
+        <div className="flex items-start gap-1.5 min-w-0 flex-wrap sm:flex-nowrap">
           {depth > 0 && <CornerDownRight className="w-3 h-3 text-[#B8B7B3] mt-0.5 shrink-0" />}
           <span
             className={`px-1.5 py-0.5 rounded text-[10px] shrink-0 ${
@@ -128,6 +179,16 @@ const TreeBranchItem: React.FC<{
           <span className="truncate leading-5" title={info.text}>
             {info.text}
           </span>
+          {bookmarkLabel && (
+            <span
+              data-tree-bookmark="true"
+              title={`书签：${bookmarkLabel}`}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-amber-50 border border-amber-200/90 text-amber-800 text-[10px] font-medium shrink-0 max-w-[132px]"
+            >
+              <Bookmark className="w-2.5 h-2.5 text-amber-600 fill-amber-400/35 shrink-0" />
+              <span className="truncate">{bookmarkLabel}</span>
+            </span>
+          )}
           {isLeaf && (
             <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] shrink-0">
               <Sparkles className="w-2.5 h-2.5" />
@@ -149,12 +210,14 @@ const TreeBranchItem: React.FC<{
         )}
       </div>
 
-      {node.children.map((child) => (
+      {visibleChildren.map((child) => (
         <TreeBranchItem
           key={child.entry.id}
           node={child}
-          depth={node.children.length > 1 ? depth + 1 : depth}
+          depth={visibleChildren.length > 1 ? depth + 1 : depth}
           leafId={leafId}
+          bookmarkFilterActive={bookmarkFilterActive}
+          bookmarkedPathIds={bookmarkedPathIds}
           onForkEntry={onForkEntry}
         />
       ))}
@@ -171,6 +234,13 @@ export const TreeDrawer: React.FC<TreeDrawerProps> = ({
   onRefresh,
   onForkEntry,
 }) => {
+  const [bookmarkOnly, setBookmarkOnly] = useState(false);
+  const { bookmarkCount, bookmarkedPathIds } = useMemo(
+    () => collectBookmarkPathInfo(tree),
+    [tree]
+  );
+  const effectiveBookmarkOnly = bookmarkOnly && bookmarkCount > 0;
+
   if (!isOpen) return null;
 
   return (
@@ -178,12 +248,33 @@ export const TreeDrawer: React.FC<TreeDrawerProps> = ({
       style={{ width: `${width}px` }}
       className="shrink-0 h-full border-l border-[#E5E5E3] bg-[#FBFbfa] flex flex-col"
     >
-      <div className="px-4 py-3 border-b border-[#E5E5E3] flex items-center justify-between">
-        <div className="flex items-center gap-1.5">
-          <GitBranch className="w-4 h-4 text-[#1F2328]" />
-          <h3 className="text-xs font-semibold text-[#1F2328]">原生会话分支树 (get_tree)</h3>
+      <div className="px-4 py-3 border-b border-[#E5E5E3] flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <GitBranch className="w-4 h-4 text-[#1F2328] shrink-0" />
+          <h3 className="text-xs font-semibold text-[#1F2328] truncate">原生会话分支树 (get_tree)</h3>
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 shrink-0">
+          {bookmarkCount > 0 && (
+            <button
+              type="button"
+              data-tree-bookmark-filter="true"
+              aria-pressed={effectiveBookmarkOnly}
+              onClick={() => setBookmarkOnly((prev) => !prev)}
+              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10.5px] font-medium border transition-colors cursor-pointer ${
+                effectiveBookmarkOnly
+                  ? 'bg-amber-50 border-amber-300 text-amber-900'
+                  : 'bg-white border-[#E5E5E3] text-[#57606A] hover:bg-[#EAEAE6] hover:text-[#1F2328]'
+              }`}
+              title={
+                effectiveBookmarkOnly
+                  ? '当前仅显示含书签的分支路径，点击恢复全量分支树'
+                  : `仅展开并高亮含书签的分支路径（共 ${bookmarkCount} 个书签）`
+              }
+            >
+              <Bookmark className="w-2.5 h-2.5 shrink-0" />
+              <span>仅书签</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={onRefresh}
@@ -215,6 +306,8 @@ export const TreeDrawer: React.FC<TreeDrawerProps> = ({
               node={root}
               depth={0}
               leafId={leafId}
+              bookmarkFilterActive={effectiveBookmarkOnly}
+              bookmarkedPathIds={bookmarkedPathIds}
               onForkEntry={onForkEntry}
             />
           ))
