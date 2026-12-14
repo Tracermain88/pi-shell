@@ -447,11 +447,19 @@ export default function (pi: ExtensionAPI) {
     const toolName = String(event.toolName || "");
 
     // Plan 模式严格白名单拦截：禁止一切不在只读白名单内的工具（含可写 MCP / 浏览器操控 / 终端与文件修改）
+    // 仅 plan 模式且非白名单工具时，才按标准 Pi 元数据被动检查只读 model-only 回放工具（auto/guard 0 扫描开销）
     if (currentMode === "plan" && !READONLY_ALLOWED_TOOLS.has(toolName)) {
-      return {
-        block: true,
-        reason: `当前处于「只读规划模式 (Plan)」，禁止调用非只读工具（${toolName}）。请完成调研后调用 submit_plan 请用户批准。`,
-      };
+      const toolMeta = pi.getAllTools().find((t) => t.name === toolName);
+      const isReadOnlyModelOnlyTool =
+        toolMeta?.exposure === "model-only" &&
+        toolMeta?.annotations?.readOnlyHint === true &&
+        toolMeta?.annotations?.destructiveHint === false;
+      if (!isReadOnlyModelOnlyTool) {
+        return {
+          block: true,
+          reason: `当前处于「只读规划模式 (Plan)」，禁止调用非只读工具（${toolName}）。请完成调研后调用 submit_plan 请用户批准。`,
+        };
+      }
     }
 
     if (currentMode !== "guard" || !ctx.hasUI) {

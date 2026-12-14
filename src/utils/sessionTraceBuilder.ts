@@ -176,17 +176,16 @@ const MAX_WRITE_PREVIEW_CHARS = 8000;
 const MAX_ESTIMATED_SINGLE_STEP_MS = 10 * 60 * 1000; // 单步历史推算上限 10 分钟，防止休眠时钟漂移失真
 
 /**
- * Windows 路径大小写与斜杠归一化工具：
- * 1. 剥离 file:/// 与 file:// 前缀；
- * 2. 剥离 #L10 / #L10-L20 行号锚点；
- * 3. 反斜杠转正斜杠、去除末尾斜杠并整体转小写。
+ * 展示/预览用途的跨平台路径归一化纯函数：
+ * 1. 处理 file:// 与 file:/// URL（兼容 file:///D:/...），解码 %xx；
+ * 2. 剥离 Windows 盘符路径前导斜杠 /D:/... -> D:/...，避免预览拼出 D:\D:\...；
+ * 3. 保留原始大小写，供 UI 展示与 onPreviewFile 使用。
  */
-export function normalizeWinPath(rawPath: string): string {
-  if (!rawPath) return '';
-  let s = rawPath.trim();
+export function normalizeDisplayPath(raw: string): string {
+  if (!raw) return '';
+  let s = raw.trim();
   if (!s) return '';
 
-  // 剥离 file:/// 或 file:// 协议头
   if (/^file:\/\//i.test(s)) {
     s = s.replace(/^file:\/\/\//i, '').replace(/^file:\/\//i, '');
     try {
@@ -194,11 +193,23 @@ export function normalizeWinPath(rawPath: string): string {
     } catch {
       // 含非法百分号编码时保留原串
     }
-    // 兼容 /D:/foo 格式（去掉前导多余斜杠）
-    if (/^\/[a-zA-Z]:[\\/]/.test(s)) {
-      s = s.slice(1);
-    }
   }
+
+  // 兼容 Windows 下 /D:/foo 或 /D:\\foo 前导斜杠
+  s = s.replace(/^\/([A-Za-z]:[\\/])/, '$1');
+  return s;
+}
+
+/**
+ * Windows 路径大小写与斜杠归一化工具：
+ * 1. 剥离 file:/// 与 file:// 前缀并解码；
+ * 2. 剥离 #L10 / #L10-L20 行号锚点；
+ * 3. 反斜杠转正斜杠、去除末尾斜杠并整体转小写。
+ */
+export function normalizeWinPath(rawPath: string): string {
+  if (!rawPath) return '';
+  let s = normalizeDisplayPath(rawPath);
+  if (!s) return '';
 
   // 剥离 #L12 或 #L12-L34 行号锚点
   s = s.replace(/#L\d+(?:-L?\d+)?$/i, '');
@@ -687,61 +698,76 @@ export function sanitizeLargeJsonForPreview(
 // 三、工具分类、edit Diff 统计与嵌套调用翻译
 // ============================================================
 
-/** 提取 edit 工具的全部替换对（同时兼容 Pi v1.9.1 edits[] 数组与旧版顶层 oldText/newText） */
-function extractEditPairs(args: Record<string, unknown>): TraceEditPair[] {
+const EDIT_PAIR_OLD_KEYS = [
+  'TargetContent',
+  'Target',
+  'oldText',
+  'old_text',
+  'old_string',
+  'oldString',
+];
+const EDIT_PAIR_NEW_KEYS = [
+  'ReplacementContent',
+  'Replacement',
+  'newText',
+  'new_text',
+  'new_string',
+  'newString',
+];
+
+function pickEditPairField(source: Record<string, unknown>, keys: string[]): string {
+  for (const key of keys) {
+    const val = source[key];
+    if (typeof val === 'string' && val.length > 0) return val;
+  }
+  return '';
+}
+
+/** 从单条记录中提取 oldText/newText（兼容 TargetContent/Target 等字段） */
+function extractRawEditPairFromRecord(
+  rec: Record<string, unknown>
+): { oldText: string; newText: string } | null {
+  const oldText = pickEditPairField(rec, EDIT_PAIR_OLD_KEYS);
+  const newText = pickEditPairField(rec, EDIT_PAIR_NEW_KEYS);
+  if (!oldText && !newText) return null;
+  return { oldText, newText };
+}
+
+/**
+ * 提取 edit 工具的全部替换对（有序）：
+ * - 多段数组：ReplacementChunks / Edits / edits；
+ * - 单段：TargetContent+ReplacementContent、Target+Replacement、oldText/newText。
+ */
+function extractRawEditPairs(
+  args: Record<string, unknown>
+): Array<{ oldText: string; newText: string }> {
   const rawPairs: Array<{ oldText: string; newText: string }> = [];
 
-  if (Array.isArray(args.edits)) {
-    for (const item of args.edits) {
+  for (const key of ['ReplacementChunks', 'Edits', 'edits']) {
+    const rawList = args[key];
+    if (!Array.isArray(rawList)) continue;
+    const pairsInList: Array<{ oldText: string; newText: string }> = [];
+    for (const item of rawList) {
       if (!item || typeof item !== 'object') continue;
-      const rec = item as Record<string, unknown>;
-      const oldText =
-        typeof rec.oldText === 'string'
-          ? rec.oldText
-          : typeof rec.old_text === 'string'
-            ? rec.old_text
-            : typeof rec.old_string === 'string'
-              ? rec.old_string
-              : '';
-      const newText =
-        typeof rec.newText === 'string'
-          ? rec.newText
-          : typeof rec.new_text === 'string'
-            ? rec.new_text
-            : typeof rec.new_string === 'string'
-              ? rec.new_string
-              : '';
-      if (oldText || newText) {
-        rawPairs.push({ oldText, newText });
-      }
+      const pair = extractRawEditPairFromRecord(item as Record<string, unknown>);
+      if (pair) pairsInList.push(pair);
     }
-  } else {
-    const oldText =
-      typeof args.oldText === 'string'
-        ? args.oldText
-        : typeof args.old_text === 'string'
-          ? args.old_text
-          : typeof args.old_string === 'string'
-            ? args.old_string
-            : typeof args.oldString === 'string'
-              ? args.oldString
-              : '';
-    const newText =
-      typeof args.newText === 'string'
-        ? args.newText
-        : typeof args.new_text === 'string'
-          ? args.new_text
-          : typeof args.new_string === 'string'
-            ? args.new_string
-            : typeof args.newString === 'string'
-              ? args.newString
-              : '';
-    if (oldText || newText) {
-      rawPairs.push({ oldText, newText });
+    if (pairsInList.length > 0) {
+      rawPairs.push(...pairsInList);
+      break;
     }
   }
 
-  return rawPairs.map(({ oldText, newText }) => {
+  if (rawPairs.length === 0) {
+    const singlePair = extractRawEditPairFromRecord(args);
+    if (singlePair) rawPairs.push(singlePair);
+  }
+
+  return rawPairs;
+}
+
+function extractEditPairs(args: Record<string, unknown>): TraceEditPair[] {
+  return extractRawEditPairs(args).map(({ oldText, newText }) => {
     const oldLines = countLines(oldText);
     const newLines = countLines(newText);
     const totalLines = oldLines + newLines;
@@ -778,11 +804,29 @@ function extractEditPairs(args: Record<string, unknown>): TraceEditPair[] {
   });
 }
 
-/** 提取工具参数中的目标路径 */
+/** 提取工具参数中的目标文件路径（归一化 file:// 与 Windows 前导斜杠） */
 function extractTargetPath(args: Record<string, unknown>): string {
-  const candidates = [args.path, args.file_path, args.filePath, args.file];
+  const candidates = [
+    args.path,
+    args.file_path,
+    args.filePath,
+    args.file,
+    args.FilePath,
+    args.TargetFile,
+    args.File,
+    args.AbsolutePath,
+  ];
   for (const val of candidates) {
-    if (typeof val === 'string' && val.trim()) return val.trim();
+    if (typeof val === 'string' && val.trim()) return normalizeDisplayPath(val.trim());
+  }
+  return '';
+}
+
+/** 仅目录检索工具的摘要展示使用，绝不写入 filePath 触发文件预览 */
+function extractDirectorySearchPath(args: Record<string, unknown>): string {
+  for (const key of ['DirectoryPath', 'SearchDirectory']) {
+    const val = args[key];
+    if (typeof val === 'string' && val.trim()) return normalizeDisplayPath(val.trim());
   }
   return '';
 }
@@ -830,6 +874,303 @@ function matchSkillNameNormalized(
   return getBaseName(rawPath);
 }
 
+type AgyTraceDisplayType =
+  | 'read'
+  | 'write'
+  | 'edit'
+  | 'terminal'
+  | 'search'
+  | 'web_search'
+  | 'web'
+  | 'subagent'
+  | 'fallback';
+
+interface UnwrappedAgyTraceCall {
+  innerTool: string;
+  innerInput: Record<string, unknown>;
+  kind: string;
+  title: string;
+  pathHint: string;
+  displayType: AgyTraceDisplayType;
+  path: string;
+  /** 路径是否仅来源于目录字段（DirectoryPath / SearchDirectory），严禁触发文件预览 */
+  pathFromDirectoryField: boolean;
+  command: string;
+  query: string;
+  url: string;
+  editArgs: Record<string, unknown> | null;
+}
+
+function pickAgyString(source: Record<string, unknown>, keys: string[]): string {
+  for (const key of keys) {
+    const val = source[key];
+    if (typeof val === 'string' && val.trim()) return val;
+  }
+  return '';
+}
+
+function pickAgyPathInfo(
+  innerInput: Record<string, unknown>,
+  pathHint: string
+): { path: string; fromDirectoryField: boolean } {
+  const filePath = pickAgyString(innerInput, [
+    'Path',
+    'AbsolutePath',
+    'path',
+    'file_path',
+    'FilePath',
+    'TargetFile',
+    'File',
+  ]);
+  if (filePath) {
+    return { path: normalizeDisplayPath(filePath), fromDirectoryField: false };
+  }
+  const directoryPath = pickAgyString(innerInput, ['DirectoryPath', 'SearchDirectory']);
+  if (directoryPath) {
+    return { path: normalizeDisplayPath(directoryPath), fromDirectoryField: true };
+  }
+  return { path: normalizeDisplayPath(pathHint), fromDirectoryField: false };
+}
+
+/** 被动解包 Antigravity (`agy_tool`) 调用参数（不依赖插件，其他工具不会被调用） */
+function unwrapAgyToolCall(args: Record<string, unknown>): UnwrappedAgyTraceCall {
+  const innerTool = String(args.tool || '');
+  const innerInput =
+    args.input && typeof args.input === 'object'
+      ? (args.input as Record<string, unknown>)
+      : {};
+  const kind = String(args.kind || '');
+  const title = String(args.title || '');
+  const pathHint = String(args.path || '');
+  const lowerTool = innerTool.toLowerCase();
+  const pathInfo = pickAgyPathInfo(innerInput, pathHint);
+  const path = pathInfo.path;
+  const command = pickAgyString(innerInput, ['CommandLine', 'command', 'Command', 'cmd']);
+  const query = pickAgyString(innerInput, [
+    'Query',
+    'query',
+    'Pattern',
+    'pattern',
+    'SearchPath',
+    'searchPath',
+  ]);
+  const url = pickAgyString(innerInput, ['Url', 'URL', 'url', 'Uri', 'uri']);
+
+  let displayType: AgyTraceDisplayType = 'fallback';
+  if (lowerTool === 'invoke_subagent' || lowerTool === 'browser_subagent') {
+    displayType = 'subagent';
+  } else if (lowerTool === 'search_web') {
+    displayType = 'web_search';
+  } else if (
+    lowerTool === 'read_url_content' ||
+    lowerTool === 'open_browser_url' ||
+    lowerTool.startsWith('browser_')
+  ) {
+    displayType = 'web';
+  } else if (
+    lowerTool === 'read_file' ||
+    lowerTool === 'view_file' ||
+    lowerTool === 'view_file_outline' ||
+    lowerTool === 'view_code_item'
+  ) {
+    displayType = 'read';
+  } else if (
+    lowerTool === 'write_to_file' ||
+    lowerTool === 'write_file' ||
+    lowerTool === 'write'
+  ) {
+    displayType = 'write';
+  } else if (
+    lowerTool === 'replace_file_content' ||
+    lowerTool === 'multi_replace_file_content' ||
+    lowerTool === 'edit_file' ||
+    lowerTool === 'edit' ||
+    lowerTool === 'sed_file'
+  ) {
+    displayType = 'edit';
+  } else if (
+    lowerTool === 'run_command' ||
+    lowerTool === 'send_command_input' ||
+    lowerTool === 'command_status'
+  ) {
+    displayType = 'terminal';
+  } else if (
+    lowerTool === 'grep_search' ||
+    lowerTool === 'find_by_name' ||
+    lowerTool === 'list_dir'
+  ) {
+    displayType = 'search';
+  } else if (kind === 'read') {
+    displayType = 'read';
+  } else if (kind === 'write') {
+    displayType = 'write';
+  } else if (kind === 'edit') {
+    displayType = 'edit';
+  } else if (kind === 'execute') {
+    displayType = 'terminal';
+  } else if (kind === 'search') {
+    displayType = 'search';
+  } else if (kind === 'web' || kind === 'fetch') {
+    displayType = 'web';
+  }
+
+  const editArgs: Record<string, unknown> | null =
+    displayType === 'edit' ? innerInput : null;
+
+  return {
+    innerTool,
+    innerInput,
+    kind,
+    title,
+    pathHint,
+    displayType,
+    path,
+    pathFromDirectoryField: pathInfo.fromDirectoryField,
+    command,
+    query,
+    url,
+    editArgs,
+  };
+}
+
+/** 获取用于展示与参数表的有效工具参数（agy_tool 解包为 innerInput） */
+function getTraceToolArgs(toolName: string, args: Record<string, unknown>): Record<string, unknown> {
+  if (toolName !== 'agy_tool') return args;
+  return unwrapAgyToolCall(args).innerInput;
+}
+
+/** 获取终端命令（兼容 agy_tool 解包后的 run_command 等） */
+function getTraceBashCommand(
+  toolName: string,
+  args: Record<string, unknown>
+): string | undefined {
+  if (toolName === 'bash' && typeof args.command === 'string') return args.command;
+  if (toolName === 'agy_tool') {
+    const agy = unwrapAgyToolCall(args);
+    if (agy.displayType === 'terminal' && agy.command) return agy.command;
+  }
+  return undefined;
+}
+
+/** 获取 edit 提取源参数（兼容原生 edit 与 agy_tool 解包后的单段/多段编辑字段） */
+function getTraceEditArgs(
+  toolName: string,
+  args: Record<string, unknown>
+): Record<string, unknown> | null {
+  if (
+    toolName === 'edit' ||
+    toolName === 'replace_file_content' ||
+    toolName === 'multi_replace_file_content' ||
+    toolName === 'edit_file' ||
+    toolName === 'sed_file'
+  ) {
+    return args;
+  }
+  if (toolName === 'agy_tool') return unwrapAgyToolCall(args).editArgs;
+  return null;
+}
+
+/** 获取写入工具的内容（兼容原生 write 与 agy_tool write_to_file / write_file / kind=write） */
+function getTraceWriteContent(
+  toolName: string,
+  args: Record<string, unknown>
+): string | undefined {
+  if (toolName === 'write' && typeof args.content === 'string') return args.content;
+  if (toolName === 'agy_tool') {
+    const agy = unwrapAgyToolCall(args);
+    const lowerTool = agy.innerTool.toLowerCase();
+    const isWriteTool =
+      agy.displayType === 'write' ||
+      agy.kind === 'write' ||
+      lowerTool === 'write_to_file' ||
+      lowerTool === 'write_file' ||
+      lowerTool === 'write';
+    if (!isWriteTool) return undefined;
+    for (const key of ['CodeContent', 'Content', 'content']) {
+      const val = agy.innerInput[key];
+      if (typeof val === 'string') return val;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * 构建工具节点的 Diff / 写入预览 / 终端命令等通用增强字段，
+ * 供持久化主构建与实时流式叠加共用，确保两者 100% 对齐。
+ */
+function buildTraceToolExtras(
+  toolName: string,
+  args: Record<string, unknown>,
+  options?: { isLiveRunning?: boolean }
+): {
+  editPairs?: TraceEditPair[];
+  diffStat?: TraceTimelineItem['diffStat'];
+  writePreview?: {
+    content: string;
+    lineCount: number;
+    byteSize: number;
+    truncated: boolean;
+  };
+  bashCommand?: string;
+} {
+  let editPairs: TraceEditPair[] | undefined;
+  let diffStat: TraceTimelineItem['diffStat'];
+  const editSourceArgs = getTraceEditArgs(toolName, args);
+  if (editSourceArgs) {
+    if (options?.isLiveRunning) {
+      // 流式运行中参数持续变化：跳过昂贵 LCS diffLines，仅用 countLines 轻量估算改动行数
+      const rawPairs = extractRawEditPairs(editSourceArgs);
+      if (rawPairs.length > 0) {
+        let added = 0;
+        let removed = 0;
+        for (const { oldText, newText } of rawPairs) {
+          const oldLines = countLines(oldText);
+          const newLines = countLines(newText);
+          added += Math.max(0, newLines - oldLines) || (newLines > 0 ? Math.min(newLines, 1) : 0);
+          removed += Math.max(0, oldLines - newLines) || (oldLines > 0 ? Math.min(oldLines, 1) : 0);
+        }
+        diffStat = { added, removed, isEstimated: true };
+      }
+    } else {
+      editPairs = extractEditPairs(editSourceArgs);
+      if (editPairs.length > 0) {
+        const added = editPairs.reduce((acc, p) => acc + p.addedLines, 0);
+        const removed = editPairs.reduce((acc, p) => acc + p.removedLines, 0);
+        diffStat = {
+          added,
+          removed,
+          isEstimated: editPairs.some((p) => p.isLargeDiff),
+        };
+      }
+    }
+  }
+
+  let writePreview:
+    | { content: string; lineCount: number; byteSize: number; truncated: boolean }
+    | undefined;
+  const writeContent = getTraceWriteContent(toolName, args);
+  if (writeContent !== undefined) {
+    const lineCount = countLines(writeContent);
+    writePreview = {
+      content:
+        writeContent.length > MAX_WRITE_PREVIEW_CHARS
+          ? writeContent.slice(0, MAX_WRITE_PREVIEW_CHARS)
+          : writeContent,
+      lineCount,
+      byteSize: writeContent.length,
+      truncated: writeContent.length > MAX_WRITE_PREVIEW_CHARS,
+    };
+    diffStat = { added: lineCount, removed: 0 };
+  }
+
+  return {
+    editPairs,
+    diffStat,
+    writePreview,
+    bashCommand: getTraceBashCommand(toolName, args),
+  };
+}
+
 interface ClassifiedToolAction {
   category: TraceNodeCategory;
   timeCategory: TraceTimeCategory;
@@ -872,6 +1213,112 @@ function classifyToolAction(
       title: desc.summary,
       subtitle: desc.detail,
       mcpServerHit: server.toLowerCase(),
+    };
+  }
+
+  // 1b. Antigravity 可插拔插件（仅 agy_tool 触发，被动解包展示）
+  if (name === 'agy_tool') {
+    const agy = unwrapAgyToolCall(args);
+    const displayTool = agy.innerTool || 'agy_tool';
+    const common = {
+      category: 'extension' as const,
+      timeCategory: 'external_tool' as const,
+      originTag: 'AGY',
+      sourceLabel: `Antigravity · ${displayTool}`,
+    };
+    const baseName = agy.path ? getBaseName(agy.path) : '';
+    // 仅真实文件路径允许进入 filePath/fileAction（触发预览）；目录字段来源绝不渲染文件预览
+    const previewablePath =
+      agy.path && !agy.pathFromDirectoryField ? agy.path : undefined;
+
+    if (agy.displayType === 'read') {
+      return {
+        ...common,
+        actionBadge: '读文件',
+        title: baseName ? `读取 ${baseName}` : '读取文件',
+        subtitle: agy.path || agy.title || undefined,
+        filePath: previewablePath,
+        fileAction: previewablePath ? 'read' : undefined,
+      };
+    }
+    if (agy.displayType === 'write') {
+      return {
+        ...common,
+        actionBadge: '写文件',
+        title: baseName ? `写入 ${baseName}` : '写入文件',
+        subtitle: agy.path || agy.title || undefined,
+        filePath: previewablePath,
+        fileAction: previewablePath ? 'write' : undefined,
+      };
+    }
+    if (agy.displayType === 'edit') {
+      return {
+        ...common,
+        actionBadge: '改代码',
+        title: baseName ? `修改 ${baseName}` : '编辑文件',
+        subtitle: agy.path || agy.title || undefined,
+        filePath: previewablePath,
+        fileAction: previewablePath ? 'edit' : undefined,
+      };
+    }
+    if (agy.displayType === 'terminal') {
+      const cmd = agy.command.trim();
+      return {
+        ...common,
+        actionBadge: '跑命令',
+        title: cmd ? `$ ${cmd.slice(0, 56)}` : '执行终端命令',
+        subtitle: cmd || agy.title || undefined,
+      };
+    }
+    if (agy.displayType === 'search') {
+      const q = agy.query.slice(0, 42);
+      const lowerTool = agy.innerTool.toLowerCase();
+      const title =
+        lowerTool === 'list_dir' && baseName
+          ? `查看目录 ${baseName}`
+          : q
+            ? `检索 ${q}`
+            : baseName
+              ? `检索 ${baseName}`
+              : '检索工作区文件';
+      return {
+        ...common,
+        actionBadge: '查目录',
+        title,
+        subtitle: agy.path || agy.query || agy.title || undefined,
+      };
+    }
+    if (agy.displayType === 'web_search') {
+      const q = agy.query.slice(0, 36);
+      return {
+        ...common,
+        actionBadge: '搜网页',
+        title: q ? `联网搜索「${q}」` : '联网搜索资料',
+        subtitle: agy.query || agy.title || undefined,
+      };
+    }
+    if (agy.displayType === 'web') {
+      return {
+        ...common,
+        actionBadge: '搜网页',
+        title: agy.url ? `读取网页 ${agy.url.slice(0, 56)}` : '访问网页内容',
+        subtitle: agy.url || agy.title || undefined,
+      };
+    }
+    if (agy.displayType === 'subagent') {
+      const prompt = pickAgyString(agy.innerInput, ['Prompt', 'prompt', 'Role', 'role']);
+      return {
+        ...common,
+        actionBadge: '工具',
+        title: agy.title || `委派子代理 ${displayTool}`,
+        subtitle: prompt || agy.path || undefined,
+      };
+    }
+    return {
+      ...common,
+      actionBadge: '工具',
+      title: agy.title || `调用 ${displayTool}`,
+      subtitle: agy.path || agy.query || undefined,
     };
   }
 
@@ -1044,6 +1491,10 @@ function classifyToolAction(
   }
 
   // 8. 其他扩展自定义工具
+  const lowerName = name.toLowerCase();
+  const isDirectoryTool =
+    lowerName === 'list_dir' || lowerName === 'find_by_name' || lowerName === 'grep_search';
+  const directorySearchPath = isDirectoryTool ? extractDirectorySearchPath(args) : '';
   return {
     category: 'extension',
     timeCategory: 'external_tool',
@@ -1051,8 +1502,9 @@ function classifyToolAction(
     actionBadge: '扩展',
     sourceLabel: `扩展 · ${name}`,
     title: `调用 ${name}`,
-    subtitle: targetPath || undefined,
-    filePath: targetPath || undefined,
+    subtitle: targetPath || directorySearchPath || undefined,
+    // 目录工具路径仅用于摘要展示，绝不写入 filePath 触发文件预览
+    filePath: isDirectoryTool ? undefined : targetPath || undefined,
   };
 }
 
@@ -3485,6 +3937,7 @@ export function buildPersistedSessionTrace(input: BuildPersistedTraceInput): Ses
         const tcArgs = tc.arguments || {};
         const tcName = tc.name || 'unknown';
         const tcId = tc.id || `tc-${msgEntry.id}-${tIdx}`;
+        const traceArgs = getTraceToolArgs(tcName, tcArgs);
 
         // 计划拆解类工具仍纳入全量节点，但保持清晰语义
         const isPlanTool = PLAN_TOOLS.has(tcName);
@@ -3646,6 +4099,16 @@ export function buildPersistedSessionTrace(input: BuildPersistedTraceInput): Ses
           parseIsoTimestamp(resultEntry?.timestamp);
         let toolDurMs: number | undefined;
         let isToolDurEstimated = false;
+        const detailsDurationRaw =
+          resultMsg?.details && typeof resultMsg.details === 'object'
+            ? (resultMsg.details as { durationMs?: unknown }).durationMs
+            : undefined;
+        const detailsDurationMs =
+          typeof detailsDurationRaw === 'number' &&
+          Number.isFinite(detailsDurationRaw) &&
+          detailsDurationRaw >= 0
+            ? detailsDurationRaw
+            : undefined;
 
         if (liveTool && typeof liveTool.durationMs === 'number') {
           toolDurMs = liveTool.durationMs;
@@ -3666,45 +4129,25 @@ export function buildPersistedSessionTrace(input: BuildPersistedTraceInput): Ses
           toolDurMs = Math.round(resultTs - prevToolEndAnchorTs);
           isToolDurEstimated = true;
         }
+        if (
+          detailsDurationMs !== undefined &&
+          (tcName === 'agy_tool' || toolDurMs === undefined || isToolDurEstimated)
+        ) {
+          toolDurMs = detailsDurationMs;
+          isToolDurEstimated = false;
+        }
         if (typeof resultTs === 'number') {
           prevToolEndAnchorTs = resultTs;
           turn.endTimestamp = Math.max(turn.endTimestamp || 0, resultTs);
         }
 
-        // edit 专属 Diff 统计（带 >1200 行阈值保护）
-        let editPairs: TraceEditPair[] | undefined;
-        let diffStat: TraceTimelineItem['diffStat'];
-        if (tcName === 'edit') {
-          editPairs = extractEditPairs(tcArgs);
-          if (editPairs.length > 0) {
-            const added = editPairs.reduce((acc, p) => acc + p.addedLines, 0);
-            const removed = editPairs.reduce((acc, p) => acc + p.removedLines, 0);
-            diffStat = {
-              added,
-              removed,
-              isEstimated: editPairs.some((p) => p.isLargeDiff),
-            };
-          }
-        }
-
-        // write 专属写入预览与行数统计
-        let writePreview:
-          | { content: string; lineCount: number; byteSize: number; truncated: boolean }
-          | undefined;
-        if (tcName === 'write' && typeof tcArgs.content === 'string') {
-          const wContent = tcArgs.content;
-          const lineCount = countLines(wContent);
-          writePreview = {
-            content:
-              wContent.length > MAX_WRITE_PREVIEW_CHARS
-                ? wContent.slice(0, MAX_WRITE_PREVIEW_CHARS)
-                : wContent,
-            lineCount,
-            byteSize: wContent.length,
-            truncated: wContent.length > MAX_WRITE_PREVIEW_CHARS,
-          };
-          diffStat = { added: lineCount, removed: 0 };
-        }
+        // edit 专属 Diff 统计 / write 写入预览 / bash 命令（与实时流式叠加共享同一提取器）
+        const {
+          editPairs,
+          diffStat,
+          writePreview,
+          bashCommand: toolBashCommand,
+        } = buildTraceToolExtras(tcName, tcArgs);
 
         const resultText = extractResultText(resultMsg) || liveTool?.partialOutput || '';
         const inlineImages = extractImageDescriptors(resultMsg);
@@ -3755,13 +4198,12 @@ export function buildPersistedSessionTrace(input: BuildPersistedTraceInput): Ses
             isDurationEstimated: isToolDurEstimated,
             resultBytes: resultText.length,
             resultLineCount: countLines(resultText),
-            args: tcArgs,
-            argEntries: buildArgEntries(tcArgs),
+            args: traceArgs,
+            argEntries: buildArgEntries(traceArgs),
             filePath: classified.filePath,
             editPairs,
             writePreview,
-            bashCommand:
-              tcName === 'bash' && typeof tcArgs.command === 'string' ? tcArgs.command : undefined,
+            bashCommand: toolBashCommand,
             resultText,
             resultPreviewText:
               resultText.length > MAX_RESULT_PREVIEW_CHARS
@@ -5006,6 +5448,7 @@ export function overlayLiveStreamingTrace(
         const liveToolState = liveTools[tcId];
         const liveTelTool = liveTelemetry?.toolsByCallId[tcId];
         const args = liveToolState?.args || tc.arguments || {};
+        const traceArgs = getTraceToolArgs(tc.name, args);
         const classified = classifyToolAction(
           tc.name,
           args,
@@ -5015,6 +5458,9 @@ export function overlayLiveStreamingTrace(
         const status = liveToolState?.status || liveTelTool?.status || 'running';
         const output = liveToolState?.outputText || liveTelTool?.partialOutput || '';
         const dur = liveToolState?.durationMs ?? liveTelTool?.durationMs;
+        const toolExtras = buildTraceToolExtras(tc.name, args, {
+          isLiveRunning: status === 'running',
+        });
 
         addedToolCount += 1;
         targetTurn.counts.tools += 1;
@@ -5046,11 +5492,12 @@ export function overlayLiveStreamingTrace(
             isDurationEstimated: false,
             resultBytes: output.length,
             resultLineCount: countLines(output),
-            args,
-            argEntries: buildArgEntries(args),
+            args: traceArgs,
+            argEntries: buildArgEntries(traceArgs),
             filePath: classified.filePath,
-            bashCommand:
-              tc.name === 'bash' && typeof args.command === 'string' ? args.command : undefined,
+            editPairs: toolExtras.editPairs,
+            writePreview: toolExtras.writePreview,
+            bashCommand: toolExtras.bashCommand,
             resultText: output,
             resultPreviewText: output.slice(0, MAX_RESULT_PREVIEW_CHARS),
             isResultLarge: output.length > MAX_RESULT_PREVIEW_CHARS,
@@ -5083,6 +5530,7 @@ export function overlayLiveStreamingTrace(
           toolCallId: tcId,
           compactionRegion: 'active',
           filePath: classified.filePath,
+          diffStat: toolExtras.diffStat,
           repeatCount: 1,
         });
       }
@@ -5180,26 +5628,44 @@ export function overlayLiveStreamingTrace(
     const existingItemIdx = targetTurn.items.findIndex((it) => it.id === nodeId);
     const liveTelTool = liveTelemetry?.toolsByCallId[lt.toolCallId];
     const dur = lt.durationMs ?? liveTelTool?.durationMs;
+    const liveArgs = lt.args || {};
+    const traceArgs = getTraceToolArgs(lt.toolName, liveArgs);
+    const traceArgEntries = buildArgEntries(traceArgs);
+    const toolExtras = buildTraceToolExtras(lt.toolName, liveArgs, {
+      isLiveRunning: lt.status === 'running',
+    });
 
     if (existingItemIdx >= 0) {
+      const existingItem = targetTurn.items[existingItemIdx];
       targetTurn.items[existingItemIdx] = {
-        ...targetTurn.items[existingItemIdx],
+        ...existingItem,
         status: 'running',
         isStreaming: true,
         durationMs: dur,
+        diffStat: toolExtras.diffStat ?? existingItem.diffStat,
       };
       const existingNode = nextNodeMap[nodeId];
       if (existingNode && existingNode.plainDetail.kind === 'tool') {
+        const existingDetail = existingNode.plainDetail;
+        const hasLiveArgs = Object.keys(traceArgs).length > 0;
         nextNodeMap[nodeId] = {
           ...existingNode,
           status: 'running',
           durationMs: dur,
           plainDetail: {
-            ...existingNode.plainDetail,
+            ...existingDetail,
             status: 'running',
             durationMs: dur,
-            resultText: lt.outputText || existingNode.plainDetail.resultText,
-            resultPreviewText: (lt.outputText || existingNode.plainDetail.resultText).slice(
+            args: hasLiveArgs ? traceArgs : existingDetail.args,
+            argEntries: hasLiveArgs ? traceArgEntries : existingDetail.argEntries,
+            editPairs:
+              toolExtras.editPairs && toolExtras.editPairs.length > 0
+                ? toolExtras.editPairs
+                : existingDetail.editPairs,
+            writePreview: toolExtras.writePreview ?? existingDetail.writePreview,
+            bashCommand: toolExtras.bashCommand ?? existingDetail.bashCommand,
+            resultText: lt.outputText || existingDetail.resultText,
+            resultPreviewText: (lt.outputText || existingDetail.resultText).slice(
               0,
               MAX_RESULT_PREVIEW_CHARS
             ),
@@ -5209,7 +5675,7 @@ export function overlayLiveStreamingTrace(
     } else if (!nextNodeMap[nodeId]) {
       const classified = classifyToolAction(
         lt.toolName,
-        lt.args || {},
+        liveArgs,
         envSnapshot,
         persistedModel.loadout.skills
       );
@@ -5243,13 +5709,12 @@ export function overlayLiveStreamingTrace(
           isDurationEstimated: false,
           resultBytes: lt.outputText.length,
           resultLineCount: countLines(lt.outputText),
-          args: lt.args || {},
-          argEntries: buildArgEntries(lt.args || {}),
+          args: traceArgs,
+          argEntries: traceArgEntries,
           filePath: classified.filePath,
-          bashCommand:
-            lt.toolName === 'bash' && typeof lt.args?.command === 'string'
-              ? lt.args.command
-              : undefined,
+          editPairs: toolExtras.editPairs,
+          writePreview: toolExtras.writePreview,
+          bashCommand: toolExtras.bashCommand,
           resultText: lt.outputText,
           resultPreviewText: lt.outputText.slice(0, MAX_RESULT_PREVIEW_CHARS),
           isResultLarge: lt.outputText.length > MAX_RESULT_PREVIEW_CHARS,
@@ -5278,6 +5743,7 @@ export function overlayLiveStreamingTrace(
         toolCallId: lt.toolCallId,
         compactionRegion: 'active',
         filePath: classified.filePath,
+        diffStat: toolExtras.diffStat,
         repeatCount: 1,
       });
     }

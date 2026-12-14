@@ -384,6 +384,15 @@ function extractToolResultText(msg: PiAgentMessage): string {
   return '';
 }
 
+/** 从 toolResult.details 中读取真实执行耗时（非负有限数字） */
+function extractToolDetailsDurationMs(msg: PiAgentMessage): number | undefined {
+  const details = msg.details;
+  if (!details || typeof details !== 'object') return undefined;
+  const raw = (details as { durationMs?: unknown }).durationMs;
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return undefined;
+  return raw;
+}
+
 export const MessageList: React.FC<MessageListProps> = ({
   messages,
   streamingMessage,
@@ -449,12 +458,16 @@ export const MessageList: React.FC<MessageListProps> = ({
   };
 
   const toolResultById = useMemo(() => {
-    const map = new Map<string, { text: string; isError: boolean }>();
+    const map = new Map<
+      string,
+      { text: string; isError: boolean; detailsDurationMs?: number }
+    >();
     for (const m of messages) {
       if (m.role === 'toolResult' && m.toolCallId) {
         map.set(m.toolCallId, {
           text: extractToolResultText(m),
           isError: Boolean(m.isError),
+          detailsDurationMs: extractToolDetailsDurationMs(m),
         });
       }
     }
@@ -824,6 +837,11 @@ export const MessageList: React.FC<MessageListProps> = ({
                             ? 'running'
                             : 'done';
                       const resultText = live?.outputText || persisted?.text;
+                      const detailsDurationMs = persisted?.detailsDurationMs;
+                      const effectiveDurationMs =
+                        tc.name === 'agy_tool'
+                          ? detailsDurationMs ?? live?.durationMs
+                          : live?.durationMs ?? detailsDurationMs;
 
                       const isToolHighlighted = Boolean(
                         tc.id && highlightedKey === `tool:${tc.id}`
@@ -842,7 +860,7 @@ export const MessageList: React.FC<MessageListProps> = ({
                             args={tc.arguments || {}}
                             status={status}
                             resultText={resultText}
-                            durationMs={live?.durationMs}
+                            durationMs={effectiveDurationMs}
                             onPreviewFile={onPreviewFile}
                           />
                         </div>

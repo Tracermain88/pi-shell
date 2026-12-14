@@ -24,6 +24,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { LiveToolExecution, PiAgentMessage, PiToolCallContent } from '../types/pi';
+import { normalizeDisplayPath } from '../utils/sessionTraceBuilder';
 
 export interface DerivedTaskStep {
   id: string;
@@ -44,6 +45,131 @@ interface TaskStepsTrackerProps {
 
 /** 供 MessageList 实时焦点（Live Focus）使用：把正在执行的底层工具名翻译为简短人话 */
 export function describeToolStep(toolName: string, args: Record<string, unknown>): string {
+  if (toolName === 'agy_tool') {
+    const innerTool = String(args.tool || '');
+    const innerInput =
+      args.input && typeof args.input === 'object'
+        ? (args.input as Record<string, unknown>)
+        : {};
+    const kind = String(args.kind || '');
+    const title = String(args.title || '');
+    const pathHint = String(args.path || '');
+    const lowerTool = innerTool.toLowerCase();
+    const rawPathRaw =
+      (typeof innerInput.Path === 'string' && innerInput.Path) ||
+      (typeof innerInput.AbsolutePath === 'string' && innerInput.AbsolutePath) ||
+      (typeof innerInput.path === 'string' && innerInput.path) ||
+      (typeof innerInput.file_path === 'string' && innerInput.file_path) ||
+      (typeof innerInput.FilePath === 'string' && innerInput.FilePath) ||
+      (typeof innerInput.TargetFile === 'string' && innerInput.TargetFile) ||
+      (typeof innerInput.File === 'string' && innerInput.File) ||
+      (typeof innerInput.DirectoryPath === 'string' && innerInput.DirectoryPath) ||
+      (typeof innerInput.SearchDirectory === 'string' && innerInput.SearchDirectory) ||
+      pathHint;
+    const rawPath = normalizeDisplayPath(rawPathRaw);
+    const shortFile = rawPath
+      ? rawPath.replace(/\\/g, '/').replace(/\/+$/, '').split('/').pop() || rawPath
+      : '';
+    const cmd =
+      (typeof innerInput.CommandLine === 'string' && innerInput.CommandLine) ||
+      (typeof innerInput.command === 'string' && innerInput.command) ||
+      (typeof innerInput.Command === 'string' && innerInput.Command) ||
+      '';
+    const briefCmd = cmd.trim().replace(/\s+/g, ' ').slice(0, 32);
+    const query =
+      (typeof innerInput.Query === 'string' && innerInput.Query) ||
+      (typeof innerInput.query === 'string' && innerInput.query) ||
+      (typeof innerInput.Pattern === 'string' && innerInput.Pattern) ||
+      (typeof innerInput.pattern === 'string' && innerInput.pattern) ||
+      '';
+    const url =
+      (typeof innerInput.Url === 'string' && innerInput.Url) ||
+      (typeof innerInput.URL === 'string' && innerInput.URL) ||
+      (typeof innerInput.url === 'string' && innerInput.url) ||
+      '';
+
+    if (lowerTool === 'invoke_subagent' || lowerTool === 'browser_subagent') {
+      return title ? `AGY · 子代理 ${title}` : 'AGY · 委派子代理';
+    }
+    if (lowerTool === 'search_web') {
+      const q = query.slice(0, 28);
+      return q ? `AGY · 联网搜索「${q}」` : 'AGY · 联网搜索';
+    }
+    if (
+      lowerTool === 'read_url_content' ||
+      lowerTool === 'open_browser_url' ||
+      lowerTool.startsWith('browser_')
+    ) {
+      const shortUrl = url.replace(/^https?:\/\//i, '').slice(0, 32);
+      return shortUrl ? `AGY · 打开网页 ${shortUrl}` : 'AGY · 网页/浏览器';
+    }
+    if (
+      lowerTool === 'read_file' ||
+      lowerTool === 'view_file' ||
+      lowerTool === 'view_file_outline' ||
+      lowerTool === 'view_code_item'
+    ) {
+      return shortFile ? `AGY · 读取 ${shortFile}` : 'AGY · 读取文件';
+    }
+    if (
+      lowerTool === 'write_to_file' ||
+      lowerTool === 'write_file' ||
+      lowerTool === 'write'
+    ) {
+      return shortFile ? `AGY · 写入 ${shortFile}` : 'AGY · 写入文件';
+    }
+    if (
+      lowerTool === 'replace_file_content' ||
+      lowerTool === 'multi_replace_file_content' ||
+      lowerTool === 'edit_file' ||
+      lowerTool === 'edit' ||
+      lowerTool === 'sed_file'
+    ) {
+      return shortFile ? `AGY · 编辑 ${shortFile}` : 'AGY · 编辑文件';
+    }
+    if (
+      lowerTool === 'run_command' ||
+      lowerTool === 'send_command_input' ||
+      lowerTool === 'command_status'
+    ) {
+      return briefCmd
+        ? `AGY · 终端 ${briefCmd}${cmd.trim().length > 32 ? '…' : ''}`
+        : 'AGY · 终端';
+    }
+    if (
+      lowerTool === 'grep_search' ||
+      lowerTool === 'find_by_name' ||
+      lowerTool === 'list_dir'
+    ) {
+      const q = query.slice(0, 28);
+      if (q) return `AGY · 检索 ${q}`;
+      return shortFile ? `AGY · 检索 ${shortFile}` : 'AGY · 检索文件';
+    }
+    if (kind === 'read') {
+      return shortFile ? `AGY · 读取 ${shortFile}` : 'AGY · 读取文件';
+    }
+    if (kind === 'write') {
+      return shortFile ? `AGY · 写入 ${shortFile}` : 'AGY · 写入文件';
+    }
+    if (kind === 'edit') {
+      return shortFile ? `AGY · 编辑 ${shortFile}` : 'AGY · 编辑文件';
+    }
+    if (kind === 'execute') {
+      return briefCmd
+        ? `AGY · 终端 ${briefCmd}${cmd.trim().length > 32 ? '…' : ''}`
+        : 'AGY · 终端';
+    }
+    if (kind === 'search') {
+      const q = query.slice(0, 28);
+      if (q) return `AGY · 检索 ${q}`;
+      return shortFile ? `AGY · 检索 ${shortFile}` : 'AGY · 检索文件';
+    }
+    if (kind === 'web' || kind === 'fetch') {
+      const shortUrl = url.replace(/^https?:\/\//i, '').slice(0, 32);
+      return shortUrl ? `AGY · 打开网页 ${shortUrl}` : 'AGY · 网页/抓取';
+    }
+    return `AGY · ${title || innerTool || '工具调用'}`;
+  }
   if (toolName === 'update_steps' || toolName === 'update_plan') {
     return '更新任务拆解清单';
   }
@@ -83,13 +209,21 @@ export function describeToolStep(toolName: string, args: Record<string, unknown>
     return `调用 ${server} 能力`;
   }
 
-  const rawPath =
+  const rawPathRaw =
     (typeof args.path === 'string' && args.path) ||
     (typeof args.file_path === 'string' && args.file_path) ||
     (typeof args.filePath === 'string' && args.filePath) ||
     (typeof args.file === 'string' && args.file) ||
+    (typeof args.FilePath === 'string' && args.FilePath) ||
+    (typeof args.TargetFile === 'string' && args.TargetFile) ||
+    (typeof args.File === 'string' && args.File) ||
+    (typeof args.DirectoryPath === 'string' && args.DirectoryPath) ||
+    (typeof args.SearchDirectory === 'string' && args.SearchDirectory) ||
     '';
-  const shortFile = rawPath ? rawPath.replace(/\\/g, '/').split('/').pop() || rawPath : '';
+  const rawPath = normalizeDisplayPath(rawPathRaw);
+  const shortFile = rawPath
+    ? rawPath.replace(/\\/g, '/').replace(/\/+$/, '').split('/').pop() || rawPath
+    : '';
 
   if (toolName === 'read') return shortFile ? `读取 ${shortFile}` : '读取文件内容';
   if (toolName === 'edit') return shortFile ? `修改 ${shortFile}` : '编辑文件代码';

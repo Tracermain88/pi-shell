@@ -129,7 +129,63 @@ export const ProviderIcon: React.FC<ProviderIconProps> = ({
     );
   }
 
-  // 4. DeepSeek（深海蓝底 + 极简流线鲸鱼与海浪几何）
+  // 4. Antigravity（深空紫蓝到靛青渐变底 + 精致轨道环与四角星徽标）
+  if (id === 'antigravity') {
+    const bgGrad = `agy-bg-${uid}`;
+    const starGrad = `agy-star-${uid}`;
+    return (
+      <svg viewBox="0 0 32 32" fill="none" className={baseClass} aria-hidden="true">
+        <defs>
+          <linearGradient id={bgGrad} x1="0" y1="0" x2="32" y2="32" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#1E1B4B" />
+            <stop offset="52%" stopColor="#312E81" />
+            <stop offset="100%" stopColor="#4338CA" />
+          </linearGradient>
+          <linearGradient id={starGrad} x1="9" y1="8" x2="23" y2="24" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#EEF2FF" />
+            <stop offset="55%" stopColor="#C7D2FE" />
+            <stop offset="100%" stopColor="#818CF8" />
+          </linearGradient>
+        </defs>
+        <rect width="32" height="32" rx="8" fill={`url(#${bgGrad})`} />
+        <rect x="0.5" y="0.5" width="31" height="31" rx="7.5" stroke="white" strokeOpacity="0.18" />
+        {/* 倾斜轨道环与柔光伴轨 */}
+        <ellipse
+          cx="16"
+          cy="16"
+          rx="10.4"
+          ry="4.1"
+          transform="rotate(-28 16 16)"
+          stroke="#A5B4FC"
+          strokeOpacity="0.6"
+          strokeWidth="1.25"
+        />
+        <ellipse
+          cx="16"
+          cy="16"
+          rx="10.4"
+          ry="4.1"
+          transform="rotate(52 16 16)"
+          stroke="#C7D2FE"
+          strokeOpacity="0.26"
+          strokeWidth="0.95"
+        />
+        {/* 中心四角星徽标 */}
+        <path
+          d="M16 8.6C16.3 12.8 18.7 15.2 22.9 15.9C18.7 16.6 16.3 19 16 23.2C15.7 19 13.3 16.6 9.1 15.9C13.3 15.2 15.7 12.8 16 8.6Z"
+          fill={`url(#${starGrad})`}
+        />
+        {/* 右上伴星与轨道节点 */}
+        <path
+          d="M23.4 7.2C23.5 8.8 24.4 9.7 26 9.8C24.4 9.9 23.5 10.8 23.4 12.4C23.3 10.8 22.4 9.9 20.8 9.8C22.4 9.7 23.3 8.8 23.4 7.2Z"
+          fill="#FDE68A"
+        />
+        <circle cx="6.4" cy="20.6" r="1.35" fill="#A5B4FC" />
+      </svg>
+    );
+  }
+
+  // 5. DeepSeek（深海蓝底 + 极简流线鲸鱼与海浪几何）
   if (id === 'deepseek') {
     const gradId = `ds-${uid}`;
     return (
