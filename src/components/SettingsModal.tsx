@@ -106,12 +106,16 @@ export interface SettingsModalProps {
   onProvidersChanged: () => void;
   /** 当「会话偏好」变更后通知主界面即时同步 */
   onPreferencesChanged?: (prefs: SessionPreferences) => void;
-  /** Antigravity 插件是否已安装挂载（false 时完全隐藏菜单与面板，零残留） */
+  /** Antigravity 插件是否已启用挂载 */
   antigravityInstalled?: boolean;
+  /** 磁盘上是否存在 Antigravity 插件（停用时仍为 true 以便一键重新启用；物理删除后为 false 彻底零残留） */
+  antigravityAvailable?: boolean;
   /** Antigravity 当前可用账号数（侧栏微胶囊） */
   antigravityHealthyCount?: number;
-  /** Antigravity 状态变更后回传父级（刷新顶栏 AGY 胶囊） */
+  /** Antigravity 状态变更后回传父级（刷新顶栏 AGY 入口） */
   onAntigravityStateChange?: (st: AntigravityState) => void;
+  /** 启停 Antigravity 插件后同步刷新 Pi 模型与会话状态 */
+  onAntigravityToggled?: (st: AntigravityState) => void | Promise<void>;
   /** Antigravity 模型卡片点击「立即使用」切入模型（由 App 切换成功后才关闭弹窗） */
   onSelectModel?: (provider: string, modelId: string) => void | boolean | Promise<void | boolean>;
   /** 刷新 Antigravity 模型目录后同步更新底部模型下拉框 */
@@ -253,8 +257,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onProvidersChanged,
   onPreferencesChanged,
   antigravityInstalled = false,
+  antigravityAvailable = false,
   antigravityHealthyCount,
   onAntigravityStateChange,
+  onAntigravityToggled,
   onSelectModel,
   onRefreshPiModels,
 }) => {
@@ -361,6 +367,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     settingsPath: '',
   });
   const [isTogglingCodemode, setIsTogglingCodemode] = useState(false);
+  const [isTogglingAntigravityPlugin, setIsTogglingAntigravityPlugin] = useState(false);
   const [codemodeHint, setCodemodeHint] = useState<string | null>(null);
   const [autocompactCfg, setAutocompactCfg] = useState<AutocompactConfig>({ mode: 'auto' });
   const [autocompactModeDraft, setAutocompactModeDraft] =
@@ -456,12 +463,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   }, [isOpen, initialTab]);
 
-  // 弹窗打开期间插件被卸载时，自动从 Antigravity 页签回退到模型与账号，绝不留下残余界面
+  const showAntigravityEntry = Boolean(antigravityInstalled || antigravityAvailable);
+
+  // 弹窗打开期间插件被从磁盘彻底移除时，自动从 Antigravity 页签回退到模型与账号，绝不留下残余界面
   useEffect(() => {
-    if (activeTab === 'antigravity' && !antigravityInstalled) {
+    if (activeTab === 'antigravity' && !showAntigravityEntry) {
       setActiveTab('providers');
     }
-  }, [activeTab, antigravityInstalled]);
+  }, [activeTab, showAntigravityEntry]);
 
   // 支持按键盘 Escape 关闭弹窗
   useEffect(() => {
@@ -749,6 +758,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       });
     } finally {
       setIsSavingWebSearch(false);
+    }
+  };
+
+  /** 在「扩展与习惯」页签内快捷启停 Antigravity 插件 */
+  const handleQuickToggleAntigravity = async () => {
+    if (isTogglingAntigravityPlugin) return;
+    const bridge = getShellBridge();
+    if (!bridge?.setAntigravityEnabled) return;
+    const nextEnabled = !antigravityInstalled;
+    setIsTogglingAntigravityPlugin(true);
+    setExtFeedback(null);
+    try {
+      const res = await bridge.setAntigravityEnabled(nextEnabled);
+      onAntigravityStateChange?.(res.state);
+      if (!res.ok) {
+        setExtFeedback({ type: 'error', text: res.error || '切换 Antigravity 插件失败' });
+        return;
+      }
+      await onAntigravityToggled?.(res.state);
+      setExtFeedback({
+        type: 'success',
+        text: nextEnabled
+          ? 'Antigravity 插件已启用并同步模型列表'
+          : 'Antigravity 插件已关闭（后台进程已停止，账号配置已安全保留）',
+      });
+    } catch (err) {
+      setExtFeedback({
+        type: 'error',
+        text: err instanceof Error ? err.message : '切换 Antigravity 插件失败',
+      });
+    } finally {
+      setIsTogglingAntigravityPlugin(false);
     }
   };
 
@@ -2335,8 +2376,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               )}
             </button>
 
-            {/* 仅当 Antigravity 插件已挂载时显示：Antigravity 可视化管理入口 */}
-            {antigravityInstalled && (
+            {/* 磁盘存在 Antigravity 插件时显示：支持启用态与停用态一键切换（物理删除后彻底消失） */}
+            {showAntigravityEntry && (
               <button
                 type="button"
                 onClick={() => setActiveTab('antigravity')}
@@ -2350,9 +2391,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <ProviderIcon providerId="antigravity" className="w-4 h-4 rounded-[4px]" />
                   <span>Antigravity</span>
                 </span>
-                {typeof antigravityHealthyCount === 'number' && antigravityHealthyCount > 0 && (
-                  <span className="px-1.5 py-[1px] rounded-full text-[10.5px] font-medium bg-indigo-50 text-indigo-700 border border-indigo-200">
-                    {antigravityHealthyCount}
+                {antigravityInstalled ? (
+                  typeof antigravityHealthyCount === 'number' && antigravityHealthyCount > 0 && (
+                    <span className="px-1.5 py-[1px] rounded-full text-[10.5px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
+                      {antigravityHealthyCount}
+                    </span>
+                  )
+                ) : (
+                  <span className="px-1.5 py-[1px] rounded-full text-[10px] font-medium bg-zinc-100 text-zinc-500 border border-zinc-200">
+                    已关闭
                   </span>
                 )}
               </button>
@@ -2462,11 +2509,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </header>
 
           {/* ==================== Antigravity 可插拔可视化面板 ==================== */}
-          {activeTab === 'antigravity' && antigravityInstalled && (
+          {activeTab === 'antigravity' && showAntigravityEntry && (
             <AntigravityPanel
               onStateChange={handleAntigravityStateChange}
               onSelectModel={onSelectModel}
               onRefreshPiModels={onRefreshPiModels}
+              onPluginToggled={onAntigravityToggled}
             />
           )}
 
@@ -2702,6 +2750,60 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <AlertCircle className="w-3.5 h-3.5 shrink-0" />
                   )}
                   <span>{extFeedback.text}</span>
+                </div>
+              )}
+
+              {/* 0. 可插拔扩展插件总开关（仅磁盘存在 Antigravity 插件时呈现） */}
+              {showAntigravityEntry && (
+                <div className="rounded-xl border border-[#ECECEE] bg-white px-4 py-3 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <ProviderIcon providerId="antigravity" className="w-6 h-6 rounded-md shrink-0" />
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[13px] font-medium text-[#18181B]">
+                          Antigravity 多账号插件
+                        </span>
+                        <span
+                          className={`px-1.5 py-[1px] rounded-full text-[10px] font-medium border ${
+                            antigravityInstalled
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : 'bg-zinc-100 text-zinc-500 border-zinc-200'
+                          }`}
+                        >
+                          {antigravityInstalled ? '已启用' : '已关闭'}
+                        </span>
+                      </div>
+                      <p className="text-[11.5px] text-zinc-500 truncate">
+                        关闭后立即卸载模型、停止 agy 后台进程并隐藏顶栏入口，保留账号配置随时可重新开启
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('antigravity')}
+                      className="h-7 px-2.5 rounded-lg bg-white border border-zinc-200 hover:bg-zinc-50 text-[11.5px] text-zinc-700 cursor-pointer"
+                    >
+                      管理
+                    </button>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={antigravityInstalled}
+                      disabled={isTogglingAntigravityPlugin}
+                      onClick={() => void handleQuickToggleAntigravity()}
+                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-50 ${
+                        antigravityInstalled ? 'bg-[#18181B]' : 'bg-zinc-200'
+                      }`}
+                      title={antigravityInstalled ? '关闭 Antigravity 插件' : '启用 Antigravity 插件'}
+                    >
+                      <span
+                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                          antigravityInstalled ? 'translate-x-[18px]' : 'translate-x-[3px]'
+                        }`}
+                      />
+                    </button>
+                  </div>
                 </div>
               )}
 

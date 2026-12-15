@@ -128,6 +128,7 @@ import {
   refreshAntigravityModels,
   refreshAntigravityQuota,
   removeAntigravityAccount,
+  setAntigravityEnabled,
   setAntigravityPreferred,
   startAntigravityLogin,
   submitAntigravityLoginCode,
@@ -305,9 +306,9 @@ function ensureBundledExtensions(): void {
  * 若当前后台 Pi RPC 进程处于空闲态（未在流式输出中），自动无感热重启并保持当前会话文件，
  * 让前端模型选择器立刻同步到最新解锁的模型列表！
  */
-async function hotReloadBridgeIfIdle(): Promise<void> {
+async function hotReloadBridgeIfIdle(): Promise<boolean> {
   const runtime = bridge.getRuntimeInfo();
-  if (!runtime.connected || bridge.hasAnyRunningWorker()) return;
+  if (!runtime.connected || bridge.hasAnyRunningWorker()) return false;
 
   try {
     const state = await bridge
@@ -315,7 +316,7 @@ async function hotReloadBridgeIfIdle(): Promise<void> {
       .catch(() => null);
     if (state?.isStreaming || bridge.hasAnyRunningWorker()) {
       // 前台或后台有任务在流式执行时不打断
-      return;
+      return false;
     }
     const activeSessionFile = state?.sessionFile || bridge.getLastSessionPath();
     const curLoadout = bridge.getActiveLoadout();
@@ -326,8 +327,10 @@ async function hotReloadBridgeIfIdle(): Promise<void> {
       isNew: !activeSessionFile,
       loadout: curLoadout,
     });
+    return true;
   } catch {
     // 忽略热重载非致命异常
+    return false;
   }
 }
 
@@ -1124,6 +1127,15 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('pi:antigravity-get-state', async () => {
     return getAntigravityState();
+  });
+
+  ipcMain.handle('pi:antigravity-set-enabled', async (_e, enabled: boolean) => {
+    const res = await setAntigravityEnabled(Boolean(enabled));
+    if (res.ok) {
+      const reloaded = await hotReloadBridgeIfIdle();
+      return { ...res, reloaded, deferredUntilIdle: !reloaded };
+    }
+    return res;
   });
 
   ipcMain.handle('pi:antigravity-update-config', async (_e, patch: AntigravityConfigPatch) => {

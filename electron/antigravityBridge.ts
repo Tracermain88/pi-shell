@@ -16,7 +16,7 @@ import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { resolvePiAgentDir } from './piRpcBridge';
 
 // ============================================================================
@@ -55,6 +55,8 @@ export interface AntigravityLoginEvent {
 
 export interface AntigravityPluginInfo {
   installed: boolean;
+  /** 磁盘上是否仍存在 Antigravity 插件源码（即使当前已在 settings.json 中停用，仍允许一键重新启用） */
+  availableOnDisk: boolean;
   pluginPath: string;
   dataDir: string;
 }
@@ -159,6 +161,8 @@ export interface AntigravityActiveLogin {
 
 export interface AntigravityState {
   installed: boolean;
+  /** 磁盘上是否仍存在插件目录（停用后为 true、物理删除后为 false，保持可插拔零残留） */
+  availableOnDisk: boolean;
   pluginPath: string;
   dataDir: string;
   agyBin: string;
@@ -205,6 +209,15 @@ export interface AntigravityLoginStartResult {
   ok: boolean;
   accountId: string;
   state: AntigravityState;
+  error?: string;
+}
+
+export interface AntigravityToggleResult {
+  ok: boolean;
+  enabled: boolean;
+  state: AntigravityState;
+  reloaded?: boolean;
+  deferredUntilIdle?: boolean;
   error?: string;
 }
 
@@ -752,9 +765,259 @@ export function detectAntigravityPlugin(): AntigravityPluginInfo {
   }
 
   if (candidates.length === 0) {
-    return { installed: false, pluginPath: '', dataDir };
+    const diskPath = findAntigravityPluginOnDisk(agentDir, dataDir);
+    return {
+      installed: false,
+      availableOnDisk: Boolean(diskPath),
+      pluginPath: diskPath,
+      dataDir,
+    };
   }
-  return { installed: true, pluginPath: candidates[0], dataDir };
+  return { installed: true, availableOnDisk: true, pluginPath: candidates[0], dataDir };
+}
+
+interface SavedPluginMountState {
+  packageEntries: unknown[];
+  extensionEntries: unknown[];
+  pluginPath: string;
+  disabledAt: number;
+}
+
+const PLUGIN_MOUNT_FILE = 'plugin-mount.json';
+const BUILTIN_EXCLUSION_RULE = '!extensions/antigravity/**';
+
+function readSavedPluginMount(dataDir: string): SavedPluginMountState | null {
+  try {
+    const file = path.join(dataDir, PLUGIN_MOUNT_FILE);
+    if (!fs.existsSync(file)) return null;
+    const raw: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!isRecord(raw)) return null;
+    return {
+      packageEntries: Array.isArray(raw.packageEntries) ? raw.packageEntries : [],
+      extensionEntries: Array.isArray(raw.extensionEntries) ? raw.extensionEntries : [],
+      pluginPath: typeof raw.pluginPath === 'string' ? raw.pluginPath : '',
+      disabledAt: typeof raw.disabledAt === 'number' ? raw.disabledAt : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function findAntigravityPluginOnDisk(agentDir: string, dataDir: string): string {
+  const candidates: string[] = [];
+  const saved = readSavedPluginMount(dataDir);
+  if (saved?.pluginPath) candidates.push(saved.pluginPath);
+  if (saved) {
+    for (const pkgRaw of saved.packageEntries) {
+      const rawStr =
+        typeof pkgRaw === 'string'
+          ? pkgRaw
+          : isRecord(pkgRaw) && typeof pkgRaw.source === 'string'
+            ? pkgRaw.source
+            : '';
+      if (!rawStr) continue;
+      const root = resolveSettingsEntryPath(rawStr, agentDir);
+      if (root) candidates.push(path.join(root, 'extensions', 'antigravity'));
+    }
+  }
+  candidates.push(
+    path.join(agentDir, 'extensions', 'antigravity'),
+    path.resolve(agentDir, '..', 'pi-plugins', 'extensions', 'antigravity'),
+  );
+  for (const dir of candidates) {
+    if (dir && isFileSync(path.join(dir, 'index.ts'))) {
+      return path.resolve(dir);
+    }
+  }
+  return '';
+}
+
+function packageEntryPointsToAntigravity(pkgRaw: unknown, agentDir: string): boolean {
+  if (typeof pkgRaw === 'string') {
+    const trimmed = pkgRaw.trim();
+    if (!trimmed || trimmed.startsWith('!')) return false;
+    const root = resolveSettingsEntryPath(trimmed, agentDir);
+    if (!root) return false;
+    return Boolean(
+      candidateDirFromExtensionPath(root) ||
+        isFileSync(path.join(root, 'extensions', 'antigravity', 'index.ts')),
+    );
+  }
+  if (!isRecord(pkgRaw)) return false;
+  const source = typeof pkgRaw.source === 'string' ? pkgRaw.source.trim() : '';
+  const pkgRoot = source ? resolveSettingsEntryPath(source, agentDir) : null;
+  if (pkgRoot && isFileSync(path.join(pkgRoot, 'extensions', 'antigravity', 'index.ts'))) {
+    return true;
+  }
+  if (Array.isArray(pkgRaw.extensions)) {
+    for (const entry of pkgRaw.extensions) {
+      const rawStr =
+        typeof entry === 'string'
+          ? entry
+          : isRecord(entry) && typeof entry.path === 'string'
+            ? entry.path
+            : '';
+      const trimmed = rawStr.trim();
+      if (!trimmed || trimmed.startsWith('!')) continue;
+      for (const base of pkgRoot ? [pkgRoot, agentDir] : [agentDir]) {
+        const resolved = resolveSettingsEntryPath(trimmed, base);
+        if (resolved && candidateDirFromExtensionPath(resolved)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function extensionEntryPointsToAntigravity(entry: unknown, agentDir: string): boolean {
+  const rawStr =
+    typeof entry === 'string'
+      ? entry
+      : isRecord(entry) && typeof entry.path === 'string'
+        ? entry.path
+        : '';
+  const trimmed = rawStr.trim();
+  if (!trimmed || trimmed.startsWith('!')) return false;
+  const resolved = resolveSettingsEntryPath(trimmed, agentDir);
+  return Boolean(resolved && candidateDirFromExtensionPath(resolved));
+}
+
+function sameNormalizedPath(a: string, b: string): boolean {
+  const pa = path.resolve(a);
+  const pb = path.resolve(b);
+  return process.platform === 'win32' ? pa.toLowerCase() === pb.toLowerCase() : pa === pb;
+}
+
+/** 一键启用或停用 Antigravity 插件（通过读写 <agentDir>/settings.json 优雅热插拔，保留全部账号与配置） */
+export async function setAntigravityEnabled(
+  enabled: boolean,
+): Promise<AntigravityToggleResult> {
+  const agentDir = resolvePiAgentDir();
+  const dataDir = path.join(agentDir, 'antigravity');
+  const settingsPath = path.join(agentDir, 'settings.json');
+  const current = readAgentSettings(agentDir) ?? {};
+  const nextSettings: Record<string, unknown> = { ...current };
+
+  if (!enabled) {
+    disposeAntigravityBridge();
+    const plugin = detectAntigravityPlugin();
+    const packages = Array.isArray(nextSettings.packages) ? [...nextSettings.packages] : [];
+    const extensions = Array.isArray(nextSettings.extensions) ? [...nextSettings.extensions] : [];
+
+    const removedPackages: unknown[] = [];
+    const keptPackages: unknown[] = [];
+    for (const entry of packages) {
+      if (packageEntryPointsToAntigravity(entry, agentDir)) {
+        removedPackages.push(entry);
+      } else {
+        keptPackages.push(entry);
+      }
+    }
+    const removedExtensions: unknown[] = [];
+    const keptExtensions: unknown[] = [];
+    for (const entry of extensions) {
+      if (extensionEntryPointsToAntigravity(entry, agentDir)) {
+        removedExtensions.push(entry);
+      } else {
+        keptExtensions.push(entry);
+      }
+    }
+
+    if (Array.isArray(nextSettings.packages)) {
+      nextSettings.packages = keptPackages;
+    }
+    if (Array.isArray(nextSettings.extensions)) {
+      nextSettings.extensions = keptExtensions;
+    }
+
+    // 若插件直接存放在 <agentDir>/extensions/antigravity，额外追加排除规则以确保真正卸载
+    const builtinExtDir = path.join(agentDir, 'extensions', 'antigravity');
+    if (isFileSync(path.join(builtinExtDir, 'index.ts'))) {
+      const existingExclude = Array.isArray(nextSettings.exclude) ? [...nextSettings.exclude] : [];
+      const hasRule = existingExclude.some(
+        (item) => typeof item === 'string' && normalizeRelPath(item.replace(/^!/, '')) === 'extensions/antigravity/**',
+      );
+      if (!hasRule) existingExclude.push(BUILTIN_EXCLUSION_RULE);
+      nextSettings.exclude = existingExclude;
+    }
+
+    const existingSaved = readSavedPluginMount(dataDir);
+    const savedState: SavedPluginMountState = {
+      packageEntries:
+        removedPackages.length > 0 ? removedPackages : (existingSaved?.packageEntries ?? []),
+      extensionEntries:
+        removedExtensions.length > 0 ? removedExtensions : (existingSaved?.extensionEntries ?? []),
+      pluginPath: plugin.pluginPath || existingSaved?.pluginPath || findAntigravityPluginOnDisk(agentDir, dataDir),
+      disabledAt: Date.now(),
+    };
+    writeJsonAtomic(path.join(dataDir, PLUGIN_MOUNT_FILE), savedState);
+    writeJsonAtomic(settingsPath, nextSettings);
+
+    const state = await getAntigravityState();
+    return { ok: true, enabled: false, state };
+  }
+
+  // enabled === true：恢复原有挂载或探测同级 ../pi-plugins
+  const diskPath = findAntigravityPluginOnDisk(agentDir, dataDir);
+  if (!diskPath) {
+    const state = await getAntigravityState();
+    return {
+      ok: false,
+      enabled: false,
+      state,
+      error: '未在磁盘找到 Antigravity 插件目录，无法启用',
+    };
+  }
+
+  // 清除任何曾写入的 builtin 排除规则
+  if (Array.isArray(nextSettings.exclude)) {
+    nextSettings.exclude = nextSettings.exclude.filter(
+      (item) =>
+        !(typeof item === 'string' && normalizeRelPath(item.replace(/^!/, '')).startsWith('extensions/antigravity')),
+    );
+  }
+  if (Array.isArray(nextSettings.extensions)) {
+    nextSettings.extensions = nextSettings.extensions.filter(
+      (item) =>
+        !(
+          typeof item === 'string' &&
+          item.trim().startsWith('!') &&
+          normalizeRelPath(item.trim().slice(1)).startsWith('extensions/antigravity')
+        ),
+    );
+  }
+
+  const builtinExtDir = path.join(agentDir, 'extensions', 'antigravity');
+  const isBuiltinLocation = sameNormalizedPath(diskPath, builtinExtDir);
+  if (!isBuiltinLocation) {
+    const saved = readSavedPluginMount(dataDir);
+    const packages = Array.isArray(nextSettings.packages) ? [...nextSettings.packages] : [];
+    const extensions = Array.isArray(nextSettings.extensions) ? [...nextSettings.extensions] : [];
+
+    const hasExistingPkg = packages.some((entry) => packageEntryPointsToAntigravity(entry, agentDir));
+    const hasExistingExt = extensions.some((entry) => extensionEntryPointsToAntigravity(entry, agentDir));
+    if (!hasExistingPkg && !hasExistingExt) {
+      if (saved && saved.packageEntries.length > 0) {
+        packages.push(...saved.packageEntries);
+        nextSettings.packages = packages;
+      } else if (saved && saved.extensionEntries.length > 0) {
+        extensions.push(...saved.extensionEntries);
+        nextSettings.extensions = extensions;
+      } else {
+        // 默认挂载到包含 extensions/antigravity 的包根目录（如 ..\pi-plugins）
+        const pkgRoot =
+          path.basename(path.dirname(diskPath)).toLowerCase() === 'extensions'
+            ? path.dirname(path.dirname(diskPath))
+            : diskPath;
+        const rel = path.relative(agentDir, pkgRoot);
+        packages.push(rel && !path.isAbsolute(rel) ? rel : pkgRoot);
+        nextSettings.packages = packages;
+      }
+    }
+  }
+
+  writeJsonAtomic(settingsPath, nextSettings);
+  const state = await getAntigravityState();
+  return { ok: true, enabled: state.installed, state };
 }
 
 // ============================================================================
@@ -889,11 +1152,32 @@ function stripWrappingQuotes(value: string): string {
 let resolveAgyBinCache: { key: string; value: string; at: number } | null = null;
 const RESOLVE_AGY_BIN_CACHE_TTL_MS = 60_000;
 
-/** 解析 agy 可执行文件路径（与插件 config.ts 完全一致，带 60s 分键缓存避免轮询阻塞主进程） */
+/** 纯文件系统扫描 PATH 查找可执行文件，严禁拉起 where.exe 防止 Windows 闪黑窗 */
+function findExecutableInPath(names: readonly string[]): string | null {
+  const rawPath = process.env.PATH ?? process.env.Path ?? '';
+  if (!rawPath) return null;
+  for (const segment of rawPath.split(path.delimiter)) {
+    const dir = stripWrappingQuotes(segment);
+    if (!dir) continue;
+    for (const name of names) {
+      const full = path.join(dir, name);
+      try {
+        if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+          return full;
+        }
+      } catch {
+        // 忽略单个不可访问目录
+      }
+    }
+  }
+  return null;
+}
+
+/** 解析 agy 可执行文件路径（纯文件系统扫描，零子进程、杜绝 Windows 弹黑窗） */
 function resolveAgyBin(config?: Pick<AgyRuntimeConfig, 'agyBin'> | null): string {
   const envBin = stripWrappingQuotes(process.env.AGY_BIN ?? '');
   const configured = stripWrappingQuotes(config?.agyBin ?? '');
-  const cacheKey = `${envBin}\u0000${configured}`;
+  const cacheKey = `${envBin}\u0000${configured}\u0000${process.env.PATH ?? ''}`;
   const now = Date.now();
   if (
     resolveAgyBinCache &&
@@ -909,20 +1193,11 @@ function resolveAgyBin(config?: Pick<AgyRuntimeConfig, 'agyBin'> | null): string
   } else if (configured.length > 0) {
     resolved = configured;
   } else {
-    if (process.platform === 'win32') {
-      const probe = spawnSync('where.exe', ['agy'], {
-        encoding: 'utf8',
-        windowsHide: true,
-        timeout: 3000,
-        shell: false,
-      });
-      if (!probe.error && probe.status === 0 && typeof probe.stdout === 'string') {
-        const first = probe.stdout
-          .split(/\r?\n/)
-          .map((line) => line.trim())
-          .find((line) => line.length > 0);
-        if (first) resolved = stripWrappingQuotes(first);
-      }
+    const pathMatch = findExecutableInPath(
+      process.platform === 'win32' ? ['agy.exe', 'agy.cmd', 'agy'] : ['agy', 'agy.exe'],
+    );
+    if (pathMatch) {
+      resolved = pathMatch;
     }
 
     if (!resolved) {
@@ -1821,35 +2096,79 @@ async function refreshOneAccountQuota(
 }
 
 // ============================================================================
-// 八、agy 版本探测（进程内缓存）
+// 八、agy 版本探测（零 spawnSync，进程期一次性异步缓存，彻底杜绝轮询弹黑窗）
 // ============================================================================
 
-let agyVersionCache: { bin: string; version: string; at: number } | null = null;
+const agyVersionCache = new Map<string, string>();
+const agyVersionInflight = new Map<string, Promise<string>>();
 
+function probeAgyVersionAsync(agyBin: string): Promise<string> {
+  if (!agyBin) return Promise.resolve('');
+  const cached = agyVersionCache.get(agyBin);
+  if (cached !== undefined) return Promise.resolve(cached);
+  const existing = agyVersionInflight.get(agyBin);
+  if (existing) return existing;
+
+  const task = new Promise<string>((resolve) => {
+    let settled = false;
+    let output = '';
+    let child: ChildProcess | null = null;
+    const finish = (ver: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      agyVersionCache.set(agyBin, ver);
+      agyVersionInflight.delete(agyBin);
+      resolve(ver);
+    };
+    const timer = setTimeout(() => {
+      killProcessTree(child);
+      finish('');
+    }, 4000);
+    timer.unref?.();
+    try {
+      child = spawn(agyBin, ['--version'], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        shell: false,
+      });
+    } catch {
+      finish('');
+      return;
+    }
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => {
+      output += chunk;
+    });
+    child.stderr?.on('data', (chunk: string) => {
+      output += `\n${chunk}`;
+    });
+    child.on('error', () => finish(''));
+    child.on('close', () => {
+      const match = output.match(/(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)/);
+      finish(match ? match[1] : '');
+    });
+  });
+
+  agyVersionInflight.set(agyBin, task);
+  return task;
+}
+
+/** 读取缓存中的 agy 版本号（绝不在状态轮询中执行同步 spawnSync） */
 function getAgyVersion(agyBin: string, fallbackVersion?: string): string {
   if (!agyBin) return fallbackVersion ?? '';
-  const now = Date.now();
-  if (agyVersionCache && agyVersionCache.bin === agyBin) {
-    const ttl = agyVersionCache.version ? 5 * 60 * 1000 : 30 * 1000;
-    if (now - agyVersionCache.at < ttl) return agyVersionCache.version;
+  const cached = agyVersionCache.get(agyBin);
+  if (cached) return cached;
+  if (fallbackVersion) {
+    agyVersionCache.set(agyBin, fallbackVersion);
+    return fallbackVersion;
   }
-  let version = '';
-  try {
-    const res = spawnSync(agyBin, ['--version'], {
-      encoding: 'utf8',
-      timeout: 3000,
-      windowsHide: true,
-      shell: false,
-    });
-    const text = `${typeof res.stdout === 'string' ? res.stdout : ''}\n${typeof res.stderr === 'string' ? res.stderr : ''}`;
-    const match = text.match(/(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?)/);
-    if (match && !res.error) version = match[1];
-  } catch {
-    // 忽略探测失败
+  if (cached === undefined) {
+    // 整个应用生命周期仅后台异步探测一次，杜绝定时轮询反复拉进程
+    void probeAgyVersionAsync(agyBin);
   }
-  if (!version && fallbackVersion) version = fallbackVersion;
-  agyVersionCache = { bin: agyBin, version, at: now };
-  return version;
+  return '';
 }
 
 // ============================================================================
@@ -2143,7 +2462,8 @@ export async function getAntigravityState(): Promise<AntigravityState> {
   if (!plugin.installed) {
     return {
       installed: false,
-      pluginPath: '',
+      availableOnDisk: plugin.availableOnDisk,
+      pluginPath: plugin.pluginPath,
       dataDir,
       agyBin: '',
       agyVersion: '',
@@ -2168,6 +2488,7 @@ export async function getAntigravityState(): Promise<AntigravityState> {
 
   return {
     installed: true,
+    availableOnDisk: true,
     pluginPath: plugin.pluginPath,
     dataDir,
     agyBin,
@@ -2519,7 +2840,9 @@ export async function refreshAntigravityModels(): Promise<AntigravityState> {
   if (folded.length === 0) {
     throw new Error('agy models 输出无法折叠为可用模型');
   }
-  const version = getAgyVersion(agyBin, loadCachedCatalog(dataDir)?.agyVersion);
+  const version =
+    getAgyVersion(agyBin, loadCachedCatalog(dataDir)?.agyVersion) ||
+    (await probeAgyVersionAsync(agyBin));
   saveCachedCatalog(dataDir, {
     models: folded,
     fetchedAt: Date.now(),

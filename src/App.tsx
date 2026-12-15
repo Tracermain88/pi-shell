@@ -417,12 +417,21 @@ export function App() {
     };
   }, [api, refreshAntigravityState, antigravityState?.installed]);
 
-  /** 顶栏 AGY 胶囊摘要与侧栏健康账号数 */
+  /** 顶栏 AGY 入口摘要与侧栏健康账号数（按当前模型族精准取配额，避免 Claude 0% 误污染 Gemini 状态） */
   const antigravitySummary = useMemo(() => {
     if (!antigravityState?.installed) return null;
     const now = Date.now();
+    const activeModelId = sessionState?.model?.id || '';
+    const activeModelIsAgy = sessionState?.model?.provider === 'antigravity';
+    const targetFamily: 'claude' | 'gemini' | null = activeModelIsAgy
+      ? /claude/i.test(activeModelId)
+        ? 'claude'
+        : 'gemini'
+      : null;
+
     let healthyCount = 0;
-    let lowestQuotaPercent: number | null = null;
+    let familyLowest: number | null = null;
+    let overallLowest: number | null = null;
     for (const account of antigravityState.accounts) {
       const hasActiveCooldown = (['gemini', 'claude'] as const).some((family) => {
         const cooldown = account.cooldowns?.[family];
@@ -439,10 +448,16 @@ export function App() {
       if (account.enabled && account.lastQuota?.ok) {
         for (const bucket of account.lastQuota.buckets) {
           if (typeof bucket.remainingPercent === 'number' && Number.isFinite(bucket.remainingPercent)) {
-            lowestQuotaPercent =
-              lowestQuotaPercent === null
+            overallLowest =
+              overallLowest === null
                 ? bucket.remainingPercent
-                : Math.min(lowestQuotaPercent, bucket.remainingPercent);
+                : Math.min(overallLowest, bucket.remainingPercent);
+            if (targetFamily && bucket.family === targetFamily) {
+              familyLowest =
+                familyLowest === null
+                  ? bucket.remainingPercent
+                  : Math.min(familyLowest, bucket.remainingPercent);
+            }
           }
         }
       }
@@ -451,10 +466,10 @@ export function App() {
       installed: true,
       healthyCount,
       totalCount: antigravityState.accounts.length,
-      lowestQuotaPercent,
-      activeModelIsAgy: sessionState?.model?.provider === 'antigravity',
+      lowestQuotaPercent: familyLowest ?? overallLowest,
+      activeModelIsAgy,
     };
-  }, [antigravityState, sessionState?.model?.provider]);
+  }, [antigravityState, sessionState?.model?.provider, sessionState?.model?.id]);
   const antigravityHealthyCount = antigravitySummary?.healthyCount ?? 0;
 
   /** 刷新全量技能库（跨 Agent 共享库 + Pi 内置 + pi-plugins + 当前工作区 + 自定义目录） */
@@ -2194,14 +2209,14 @@ export function App() {
 
   /** 判断当前是否已有可见对话消息（决定对话框是优雅居中还是自然沉底） */
   const hasConversation = useMemo(() => {
-    if (streamingMessage || liveUserBash) return true;
+    if (streamingMessage || liveUserBash || sessionState?.isStreaming) return true;
     return messages.some((m) => {
       if (m.role === 'system') return false;
       if (m.role === 'toolResult') return false;
       if (m.role === 'custom' && m.display === false) return false;
       return true;
     });
-  }, [messages, streamingMessage, liveUserBash]);
+  }, [messages, streamingMessage, liveUserBash, sessionState?.isStreaming]);
 
   /** 计算顶栏展示的当前会话标题 */
   const activeSessionTitle = useMemo(() => {
@@ -2598,6 +2613,10 @@ export function App() {
               <MessageList
                 messages={messages}
                 streamingMessage={streamingMessage}
+                isStreaming={Boolean(sessionState?.isStreaming)}
+                activeModelLabel={
+                  sessionState?.model?.name?.trim() || sessionState?.model?.id || ''
+                }
                 liveTools={liveTools}
                 liveUserBash={liveUserBash}
                 forkableMessages={forkableMessages}
@@ -2902,10 +2921,18 @@ export function App() {
           }
         }}
         antigravityInstalled={Boolean(antigravityState?.installed)}
+        antigravityAvailable={Boolean(
+          antigravityState?.installed || antigravityState?.availableOnDisk
+        )}
         antigravityHealthyCount={antigravityHealthyCount}
         onAntigravityStateChange={(st) => {
           antigravityRefreshSeqRef.current += 1;
           setAntigravityState(st);
+        }}
+        onAntigravityToggled={async (st) => {
+          antigravityRefreshSeqRef.current += 1;
+          setAntigravityState(st);
+          await syncFullSessionFromPi();
         }}
         onSelectModel={async (provider, modelId) => {
           const ok = await handleSelectModel(provider, modelId);

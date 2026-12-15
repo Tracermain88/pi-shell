@@ -3405,15 +3405,14 @@ export function getShellEnvironmentStatus(): ShellEnvironmentStatus {
 
     if (!resolvedBashPath) {
       try {
-        const whereOut = execFileSync('where', ['bash.exe'], {
-          encoding: 'utf8',
-          windowsHide: true,
-          timeout: 3000,
-        }).trim();
-        const matches = whereOut
-          .split(/\r?\n/)
-          .map((s) => s.trim())
-          .filter(Boolean);
+        const rawPath = process.env.PATH || process.env.Path || '';
+        const matches: string[] = [];
+        for (const seg of rawPath.split(';')) {
+          const dir = seg.trim().replace(/^"+|"+$/g, '');
+          if (!dir) continue;
+          const candidate = path.join(dir, 'bash.exe');
+          if (fs.existsSync(candidate)) matches.push(candidate);
+        }
         const nonStub = matches.find(
           (m) =>
             !m.toLowerCase().includes('\\windowsapps\\') &&

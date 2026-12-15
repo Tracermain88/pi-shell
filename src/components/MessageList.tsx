@@ -46,6 +46,10 @@ export interface MessageListProps {
   messages: PiAgentMessage[];
   /** 当前正在流式生成中的助手消息快照（空闲时为 null） */
   streamingMessage: PiAgentMessage | null;
+  /** 当前会话是否处于流式运行态（含首字到达前的思考/连接等待期） */
+  isStreaming?: boolean;
+  /** 当前激活模型展示名称（用于在首字到达前即时呈现思考等待态） */
+  activeModelLabel?: string;
   /** 正在执行或刚结束的工具实时追踪表（按 toolCallId 索引） */
   liveTools: Record<string, LiveToolExecution>;
   /** 当前正在运行的 `!` / `!!` 原生快捷终端命令实时输出 */
@@ -393,9 +397,51 @@ function extractToolDetailsDurationMs(msg: PiAgentMessage): number | undefined {
   return raw;
 }
 
+/**
+ * 首字到达前的即时思考等待行：
+ * 当用户刚发送提问、模型正处于冷启动/服务端深度思考尚未吐出首段思考摘要前，
+ * 立即呈现模型名 + 动态计时，消除 3~8 秒纯白空屏感。
+ */
+const PendingThinkingIndicator: React.FC<{ modelLabel?: string }> = ({ modelLabel }) => {
+  const [elapsedSec, setElapsedSec] = useState(0);
+
+  useEffect(() => {
+    const startAt = Date.now();
+    const timer = window.setInterval(() => {
+      setElapsedSec(Math.max(1, Math.floor((Date.now() - startAt) / 1000)));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const hintText =
+    elapsedSec >= 3
+      ? `正在深度思考，等待模型返回思考摘要… (${elapsedSec}s)`
+      : elapsedSec >= 1
+        ? `正在思考… (${elapsedSec}s)`
+        : '正在思考…';
+
+  return (
+    <div className="space-y-1.5 select-none" data-testid="pending-thinking-indicator">
+      <div className="flex items-center gap-2 text-[11px] text-zinc-400 min-w-0">
+        {modelLabel && <span className="shrink-0">{modelLabel}</span>}
+        <span className="inline-flex items-center gap-1.5 text-zinc-500 min-w-0">
+          <span className="w-1.5 h-1.5 rounded-full bg-blue-500 animate-pulse shrink-0" />
+          <span className="truncate">{hintText}</span>
+        </span>
+      </div>
+      <div className="inline-flex items-center gap-1.5 py-0.5 text-[12px] text-zinc-400">
+        <Loader2 className="w-3 h-3 animate-spin text-zinc-400 shrink-0" />
+        <span>思考过程实时同步中</span>
+      </div>
+    </div>
+  );
+};
+
 export const MessageList: React.FC<MessageListProps> = ({
   messages,
   streamingMessage,
+  isStreaming = false,
+  activeModelLabel = '',
   liveTools,
   liveUserBash = null,
   forkableMessages,
@@ -495,7 +541,7 @@ export const MessageList: React.FC<MessageListProps> = ({
     if (isNewMessage || isNearBottomRef.current) {
       bottomRef.current?.scrollIntoView({ behavior: isNewMessage ? 'smooth' : 'auto' });
     }
-  }, [visibleItems.length, streamingMessage]);
+  }, [visibleItems.length, streamingMessage, isStreaming]);
 
   // 响应执行轨迹抽屉或全景复盘的点击定位请求：滚动到指定工具卡片、消息或压缩摘要卡并柔和闪烁提示
   useEffect(() => {
@@ -598,7 +644,9 @@ export const MessageList: React.FC<MessageListProps> = ({
     return null;
   };
 
-  if (visibleItems.length === 0) {
+  const showPendingThinking = isStreaming && !streamingMessage && !liveUserBash;
+
+  if (visibleItems.length === 0 && !showPendingThinking && !liveUserBash) {
     return null;
   }
 
@@ -1025,6 +1073,9 @@ export const MessageList: React.FC<MessageListProps> = ({
 
           return null;
         })}
+
+        {/* 首字/首段思考摘要到达前的即时等待态，彻底告别提交问题后的空白等待 */}
+        {showPendingThinking && <PendingThinkingIndicator modelLabel={activeModelLabel} />}
 
         {/* 正在流式执行中的 `!` / `!!` 原生终端命令实时卡片 */}
         {liveUserBash && (

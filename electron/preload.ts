@@ -357,6 +357,9 @@ contextBridge.exposeInMainWorld('piShell', {
 
   getAntigravityState: () => ipcRenderer.invoke('pi:antigravity-get-state'),
 
+  setAntigravityEnabled: (enabled: boolean) =>
+    ipcRenderer.invoke('pi:antigravity-set-enabled', enabled),
+
   updateAntigravityConfig: (patch: {
     transport?: 'acp' | 'cli';
     permissionMode?: 'follow' | 'skip' | 'auto' | 'accept-edits' | 'plan';

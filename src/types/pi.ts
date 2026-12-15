@@ -1101,6 +1101,8 @@ export interface PiShellApi {
   detectAntigravityPlugin?: () => Promise<AntigravityPluginInfo>;
   /** 读取 Antigravity 完整运行状态（未安装时返回零污染空状态） */
   getAntigravityState?: () => Promise<AntigravityState>;
+  /** 一键启用或停用 Antigravity 插件（通过 settings.json 优雅热插拔并空闲时热重载内核） */
+  setAntigravityEnabled?: (enabled: boolean) => Promise<AntigravityToggleResult>;
   /** 校验并原子写入 config.json（传输模式 / 权限策略 / 全局代理） */
   updateAntigravityConfig?: (patch: {
     transport?: AntigravityTransportMode;
@@ -1502,6 +1504,8 @@ export type AntigravityLoginStatus =
 
 export interface AntigravityPluginInfo {
   installed: boolean;
+  /** 磁盘上是否仍存在插件目录（停用后为 true，物理删除后为 false） */
+  availableOnDisk?: boolean;
   pluginPath: string;
   dataDir: string;
 }
@@ -1590,6 +1594,8 @@ export interface AntigravityActiveLogin {
 
 export interface AntigravityState {
   installed: boolean;
+  /** 磁盘上是否仍存在插件目录（停用后为 true，物理删除后为 false） */
+  availableOnDisk?: boolean;
   pluginPath: string;
   dataDir: string;
   agyBin: string;
@@ -1630,6 +1636,15 @@ export interface AntigravityLoginStartResult {
   ok: boolean;
   accountId: string;
   state: AntigravityState;
+  error?: string;
+}
+
+export interface AntigravityToggleResult {
+  ok: boolean;
+  enabled: boolean;
+  state: AntigravityState;
+  reloaded?: boolean;
+  deferredUntilIdle?: boolean;
   error?: string;
 }
 
