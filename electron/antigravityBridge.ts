@@ -1032,7 +1032,7 @@ const DEFAULT_AGY_CONFIG: Readonly<AgyRuntimeConfig> = Object.freeze({
   timeoutMs: 600000,
   printTimeout: '2h',
   addDirs: [] as string[],
-  modelsCacheTtlMs: 300000,
+  modelsCacheTtlMs: 21_600_000,
 });
 
 function normalizeProxyUrl(value: string | null | undefined): string | undefined {
@@ -2155,7 +2155,7 @@ function probeAgyVersionAsync(agyBin: string): Promise<string> {
   return task;
 }
 
-/** 读取缓存中的 agy 版本号（绝不在状态轮询中执行同步 spawnSync） */
+/** 读取缓存中的 agy 版本号（纯内存/磁盘零子进程，严禁在启动或轮询中拉起 agy.exe） */
 function getAgyVersion(agyBin: string, fallbackVersion?: string): string {
   if (!agyBin) return fallbackVersion ?? '';
   const cached = agyVersionCache.get(agyBin);
@@ -2163,10 +2163,6 @@ function getAgyVersion(agyBin: string, fallbackVersion?: string): string {
   if (fallbackVersion) {
     agyVersionCache.set(agyBin, fallbackVersion);
     return fallbackVersion;
-  }
-  if (cached === undefined) {
-    // 整个应用生命周期仅后台异步探测一次，杜绝定时轮询反复拉进程
-    void probeAgyVersionAsync(agyBin);
   }
   return '';
 }

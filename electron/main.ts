@@ -12,6 +12,7 @@
  *   4. 应用退出前有序关闭 Pi 后台进程，绝不残留僵尸进程。
  * ============================================================
  */
+import './winHidePreload';
 import { app, BrowserWindow, dialog, ipcMain } from 'electron';
 import crypto from 'crypto';
 import fs from 'fs';

@@ -5,19 +5,21 @@
  *   - 固定 40px（h-10）高度，整条顶栏具备 .app-drag 原生窗口拖拽能力
  *   - 右侧预留 pr-[148px] 安全区，与 Electron Windows 原生 titleBarOverlay 严丝合缝融合
  *   - 左侧：侧栏折展按钮 + 独立「对话 | 轨迹」双视图切换栏 + 会话标题
- *   - 右侧：克制分区的统一高度动作区（扩展/更新轻量入口 | 改动·浏览器·能力 | ⋯ 更多收纳分支树与导出）
+ *   - 右侧：极致精简，所有扩展/右侧面板/会话操作（AGY、改动、浏览器、能力、分支树、导出）
+ *     统一合拢进单个「工作台」下拉菜单，顶栏零堆积
  * ============================================================
  */
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Check,
+  ChevronDown,
   Download,
   FileDiff,
   GitBranch,
   Globe,
+  LayoutGrid,
   MessageSquare,
-  MoreHorizontal,
   PanelLeftClose,
   PanelLeftOpen,
   Sparkles,
@@ -39,7 +41,7 @@ export interface TopHeaderProps {
   isBrowserOpen: boolean;
   /** 右侧工作区 Git 改动复核面板是否展开 */
   isGitOpen?: boolean;
-  /** 当前工作区 Git 改动文件数（>0 时在按钮旁轻量展示） */
+  /** 当前工作区 Git 改动文件数（>0 时在菜单项旁轻量展示） */
   gitChangedCount?: number;
   /** 右侧原生分支树抽屉是否展开 */
   isTreeOpen: boolean;
@@ -71,7 +73,7 @@ export interface TopHeaderProps {
   onExportHtml: () => void;
   /** 打开设置中心指定标签页 */
   onOpenSettings: (tab: 'providers' | 'antigravity' | 'extensions' | 'updater' | 'about') => void;
-  /** Antigravity 插件实时摘要（仅 installed === true 时显示极简 AGY 入口） */
+  /** Antigravity 插件实时摘要（仅 installed === true 时在合拢菜单中展示 AGY 管理入口） */
   antigravitySummary?: {
     installed: boolean;
     healthyCount: number;
@@ -109,18 +111,18 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
   antigravitySummary,
   onOpenAntigravity,
 }) => {
-  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
-  const moreMenuRef = useRef<HTMLDivElement>(null);
+  const [workbenchMenuOpen, setWorkbenchMenuOpen] = useState(false);
+  const workbenchMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!moreMenuOpen) return;
+    if (!workbenchMenuOpen) return;
     const handleOutside = (e: MouseEvent) => {
-      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
-        setMoreMenuOpen(false);
+      if (workbenchMenuRef.current && !workbenchMenuRef.current.contains(e.target as Node)) {
+        setWorkbenchMenuOpen(false);
       }
     };
     const handleEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMoreMenuOpen(false);
+      if (e.key === 'Escape') setWorkbenchMenuOpen(false);
     };
     document.addEventListener('mousedown', handleOutside);
     window.addEventListener('keydown', handleEsc);
@@ -128,14 +130,13 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
       document.removeEventListener('mousedown', handleOutside);
       window.removeEventListener('keydown', handleEsc);
     };
-  }, [moreMenuOpen]);
+  }, [workbenchMenuOpen]);
 
   const agyInstalled = Boolean(antigravitySummary?.installed);
   const agyLowest = antigravitySummary?.lowestQuotaPercent;
   const agyHealthy = antigravitySummary?.healthyCount ?? 0;
   const agyTotal = antigravitySummary?.totalCount ?? 0;
 
-  // 克制的单色健康状态微点，替代容易遮挡拥挤的百分比数字
   const agyDotClass =
     agyHealthy <= 0
       ? 'bg-rose-500'
@@ -143,16 +144,18 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
         ? 'bg-amber-500'
         : 'bg-emerald-500';
 
-  const agyTooltip =
-    agyInstalled && antigravitySummary
-      ? `Antigravity 插件：可用账号 ${agyHealthy}/${agyTotal}${
-          typeof agyLowest === 'number' && Number.isFinite(agyLowest)
-            ? ` · 当前族配额 ${Math.round(agyLowest)}%`
-            : ''
-        }${antigravitySummary.activeModelIsAgy ? ' · 当前模型使用中' : ''} · 点击管理账号或关闭插件`
-      : '打开 Antigravity 管理面板';
+  // 若右侧某个面板正处于展开态，在合拢按钮上轻轻标出当前展开项，清晰但不臃肿
+  const activePanelLabel = isCapabilitiesOpen
+    ? '能力'
+    : isGitOpen
+      ? '改动'
+      : isBrowserOpen
+        ? '浏览器'
+        : isTreeOpen
+          ? '分支树'
+          : null;
 
-  const hasStatusLeftGroup = hasUpdate || agyInstalled;
+  const hasAlertDot = hasCapabilitiesPending || gitChangedCount > 0;
 
   return (
     <header className="app-drag h-10 shrink-0 pl-3 pr-[148px] bg-white flex items-center justify-between gap-3 select-none z-20">
@@ -229,184 +232,208 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
         <span className="h-3.5 w-px bg-[#E4E4E7] shrink-0" aria-hidden="true" />
 
         <span
-          className="text-[12.5px] font-medium text-zinc-600 truncate max-w-[200px] sm:max-w-[320px]"
+          className="text-[12.5px] font-medium text-zinc-600 truncate max-w-[200px] sm:max-w-[340px]"
           title={sessionTitle || '新对话'}
         >
           {sessionTitle || '新对话'}
         </span>
       </div>
 
-      {/* 右侧：统一 28px 高度、分区留白、低频动作收纳进「⋯」的克制桌面工具栏 */}
+      {/* 右侧：全部顶栏功能合拢为单个清爽「工作台」入口（仅检测到更新时额外呈现极简蓝点） */}
       <div className="flex items-center gap-1.5 shrink-0">
-        {/* 分组 A：轻量状态入口（仅按需显示） */}
-        {hasStatusLeftGroup && (
-          <div className="flex items-center gap-1">
-            {hasUpdate && (
-              <button
-                type="button"
-                onClick={() => onOpenSettings('updater')}
-                className="app-no-drag inline-flex items-center gap-1.5 h-7 px-2 rounded-md bg-blue-50/90 hover:bg-blue-100/80 text-blue-600 text-[11.5px] font-medium transition-colors cursor-pointer"
-                title="检测到可用更新，点击前往软件更新中心"
-              >
-                <span className="w-1.5 h-1.5 rounded-full bg-blue-500 shrink-0" />
-                <span>更新</span>
-              </button>
-            )}
-
-            {agyInstalled && (
-              <button
-                type="button"
-                onClick={() => onOpenAntigravity?.()}
-                className={`app-no-drag inline-flex items-center gap-1.5 h-7 px-2 rounded-md text-[12px] transition-colors cursor-pointer ${
-                  antigravitySummary?.activeModelIsAgy
-                    ? 'bg-[#F4F4F5] text-zinc-900 font-medium hover:bg-zinc-200/75'
-                    : 'text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900'
-                }`}
-                title={agyTooltip}
-              >
-                <ProviderIcon providerId="antigravity" className="w-3.5 h-3.5 rounded-[4px]" />
-                <span>AGY</span>
-                <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${agyDotClass}`} />
-              </button>
-            )}
-          </div>
-        )}
-
-        {hasStatusLeftGroup && (
-          <span className="h-3.5 w-px bg-[#E4E4E7] shrink-0" aria-hidden="true" />
-        )}
-
-        {/* 分组 B：高频右侧工作区三联（改动 · 浏览器 · 能力），尺寸与节奏完全统一 */}
-        <div className="flex items-center gap-0.5">
-          {onToggleGit && (
-            <button
-              type="button"
-              onClick={onToggleGit}
-              className={`app-no-drag inline-flex items-center gap-1.5 h-7 px-2 rounded-md text-[12px] transition-colors cursor-pointer ${
-                isGitOpen
-                  ? 'bg-[#F4F4F5] text-zinc-900 font-medium'
-                  : 'text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900'
-              }`}
-              title={
-                gitChangedCount > 0
-                  ? `查看工作区 ${gitChangedCount} 个未提交改动与红绿 Diff`
-                  : '查看工作区 Git 改动与 Diff'
-              }
-            >
-              <FileDiff className="w-3.5 h-3.5 shrink-0" />
-              <span>改动</span>
-              {gitChangedCount > 0 && (
-                <span className="text-[10.5px] font-mono tabular-nums text-amber-700 font-medium">
-                  {gitChangedCount}
-                </span>
-              )}
-            </button>
-          )}
-
+        {hasUpdate && (
           <button
             type="button"
-            onClick={onToggleBrowser}
-            className={`app-no-drag inline-flex items-center gap-1.5 h-7 px-2 rounded-md text-[12px] transition-colors cursor-pointer ${
-              isBrowserOpen
-                ? 'bg-[#F4F4F5] text-zinc-900 font-medium'
+            onClick={() => onOpenSettings('updater')}
+            className="app-no-drag inline-flex items-center gap-1.5 h-7 px-2 rounded-md bg-blue-50/90 hover:bg-blue-100/80 text-blue-600 text-[11.5px] font-medium transition-colors cursor-pointer"
+            title="检测到可用更新，点击前往软件更新中心"
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-blue-500 shrink-0" />
+            <span>更新</span>
+          </button>
+        )}
+
+        <div className="relative" ref={workbenchMenuRef}>
+          <button
+            type="button"
+            data-topbar-tools-trigger="true"
+            onClick={() => setWorkbenchMenuOpen((v) => !v)}
+            className={`app-no-drag inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md text-[12px] transition-colors cursor-pointer ${
+              workbenchMenuOpen || activePanelLabel
+                ? 'bg-[#F4F4F5] text-zinc-900 font-medium hover:bg-zinc-200/75'
                 : 'text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900'
             }`}
-            title={isBrowserOpen ? '收起内置浏览器' : '打开客户端内置浏览器'}
-          >
-            <Globe className="w-3.5 h-3.5 shrink-0" />
-            <span>浏览器</span>
-          </button>
-
-          {onToggleCapabilities && (
-            <button
-              type="button"
-              data-toggle-capabilities="true"
-              onClick={onToggleCapabilities}
-              className={`app-no-drag inline-flex items-center gap-1.5 h-7 px-2 rounded-md text-[12px] transition-colors cursor-pointer ${
-                isCapabilitiesOpen
-                  ? 'bg-[#F4F4F5] text-zinc-900 font-medium'
-                  : 'text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900'
-              }`}
-              title={
-                hasCapabilitiesPending
-                  ? '本会话「能力」有待发送生效的暂存变更（点击展开/收起）'
-                  : isCapabilitiesOpen
-                    ? '收起右侧「能力」栏'
-                    : '展开右侧「能力」栏（按会话启用技能、工具与 MCP）'
-              }
-            >
-              <span className="relative inline-flex items-center">
-                <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                {hasCapabilitiesPending && (
-                  <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-amber-500" />
-                )}
-              </span>
-              <span>能力</span>
-              {capabilitiesActiveCount > 0 && (
-                <span className="text-[10.5px] font-mono tabular-nums text-zinc-500 font-medium">
-                  {capabilitiesActiveCount}
-                </span>
-              )}
-            </button>
-          )}
-        </div>
-
-        <span className="h-3.5 w-px bg-[#E4E4E7] shrink-0" aria-hidden="true" />
-
-        {/* 分组 C：低频会话工具收纳菜单（会话分支树 / 导出 HTML），避免顶栏右侧零碎图标堆积 */}
-        <div className="relative" ref={moreMenuRef}>
-          <button
-            type="button"
-            onClick={() => setMoreMenuOpen((v) => !v)}
-            className={`app-no-drag relative inline-flex items-center justify-center w-7 h-7 rounded-md transition-colors cursor-pointer ${
-              moreMenuOpen || isTreeOpen
-                ? 'bg-[#F4F4F5] text-zinc-900'
-                : 'text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900'
-            }`}
-            title="更多会话工具（分支树 / 导出 HTML）"
-            aria-expanded={moreMenuOpen}
+            title="展开工作台工具（能力 / 改动 / 浏览器 / 分支树 / 插件管理 / 导出）"
+            aria-expanded={workbenchMenuOpen}
             aria-haspopup="menu"
           >
-            <MoreHorizontal className="w-4 h-4" />
-            {isTreeOpen && (
-              <span className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-zinc-700" />
-            )}
+            <span className="relative inline-flex items-center">
+              <LayoutGrid className="w-3.5 h-3.5 shrink-0" />
+              {hasAlertDot && !activePanelLabel && (
+                <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-amber-500" />
+              )}
+            </span>
+            <span>{activePanelLabel ?? '工作台'}</span>
+            <ChevronDown
+              className={`w-3 h-3 text-zinc-400 transition-transform duration-150 ${
+                workbenchMenuOpen ? 'rotate-180' : ''
+              }`}
+            />
           </button>
 
-          {moreMenuOpen && (
+          {workbenchMenuOpen && (
             <div
               role="menu"
-              className="app-no-drag pi-popover-enter absolute right-0 top-full mt-1.5 w-44 rounded-xl bg-white border border-[#ECECEE] shadow-[0_12px_32px_-8px_rgba(0,0,0,0.14)] py-1 z-50"
+              className="app-no-drag pi-popover-enter absolute right-0 top-full mt-1.5 w-56 rounded-xl bg-white border border-[#ECECEE] shadow-[0_14px_36px_-10px_rgba(0,0,0,0.16)] py-1.5 z-50"
             >
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setMoreMenuOpen(false);
-                  onToggleTree();
-                }}
-                className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 text-[12px] text-zinc-700 hover:bg-zinc-50 hover:text-zinc-900 transition-colors cursor-pointer"
-              >
-                <span className="inline-flex items-center gap-2">
-                  <GitBranch className="w-3.5 h-3.5 text-zinc-500" />
-                  <span>会话分支树</span>
-                </span>
-                {isTreeOpen && <Check className="w-3.5 h-3.5 text-zinc-900 shrink-0" />}
-              </button>
+              {/* 分组 1：右侧工作面板 */}
+              <div className="px-3 py-1 text-[10px] font-medium tracking-wide text-zinc-400">
+                右侧面板
+              </div>
 
-              {hasMessages && (
+              {onToggleCapabilities && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-toggle-capabilities="true"
+                  onClick={() => {
+                    setWorkbenchMenuOpen(false);
+                    onToggleCapabilities();
+                  }}
+                  className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 text-[12px] text-zinc-700 hover:bg-zinc-50 hover:text-zinc-900 transition-colors cursor-pointer"
+                >
+                  <span className="inline-flex items-center gap-2 min-w-0">
+                    <span className="relative inline-flex items-center shrink-0">
+                      <Sparkles className="w-3.5 h-3.5 text-zinc-500" />
+                      {hasCapabilitiesPending && (
+                        <span className="absolute -top-0.5 -right-0.5 w-1.5 h-1.5 rounded-full bg-amber-500" />
+                      )}
+                    </span>
+                    <span className="truncate">本会话能力</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 shrink-0">
+                    {capabilitiesActiveCount > 0 && (
+                      <span className="px-1.5 py-[0.5px] rounded bg-zinc-100 text-[10px] font-mono tabular-nums text-zinc-600">
+                        {capabilitiesActiveCount}
+                      </span>
+                    )}
+                    {isCapabilitiesOpen && <Check className="w-3.5 h-3.5 text-zinc-900" />}
+                  </span>
+                </button>
+              )}
+
+              {onToggleGit && (
                 <button
                   type="button"
                   role="menuitem"
                   onClick={() => {
-                    setMoreMenuOpen(false);
-                    onExportHtml();
+                    setWorkbenchMenuOpen(false);
+                    onToggleGit();
                   }}
-                  className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-[12px] text-zinc-700 hover:bg-zinc-50 hover:text-zinc-900 transition-colors cursor-pointer"
+                  className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 text-[12px] text-zinc-700 hover:bg-zinc-50 hover:text-zinc-900 transition-colors cursor-pointer"
                 >
-                  <Download className="w-3.5 h-3.5 text-zinc-500" />
-                  <span>导出为 HTML</span>
+                  <span className="inline-flex items-center gap-2 min-w-0">
+                    <FileDiff className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                    <span className="truncate">代码改动 (Git)</span>
+                  </span>
+                  <span className="inline-flex items-center gap-1.5 shrink-0">
+                    {gitChangedCount > 0 && (
+                      <span className="px-1.5 py-[0.5px] rounded bg-amber-50 text-[10px] font-mono tabular-nums text-amber-700 font-medium">
+                        {gitChangedCount}
+                      </span>
+                    )}
+                    {isGitOpen && <Check className="w-3.5 h-3.5 text-zinc-900" />}
+                  </span>
                 </button>
+              )}
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setWorkbenchMenuOpen(false);
+                  onToggleBrowser();
+                }}
+                className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 text-[12px] text-zinc-700 hover:bg-zinc-50 hover:text-zinc-900 transition-colors cursor-pointer"
+              >
+                <span className="inline-flex items-center gap-2 min-w-0">
+                  <Globe className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                  <span className="truncate">内置浏览器</span>
+                </span>
+                {isBrowserOpen && <Check className="w-3.5 h-3.5 text-zinc-900 shrink-0" />}
+              </button>
+
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setWorkbenchMenuOpen(false);
+                  onToggleTree();
+                }}
+                className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 text-[12px] text-zinc-700 hover:bg-zinc-50 hover:text-zinc-900 transition-colors cursor-pointer"
+              >
+                <span className="inline-flex items-center gap-2 min-w-0">
+                  <GitBranch className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                  <span className="truncate">会话分支树</span>
+                </span>
+                {isTreeOpen && <Check className="w-3.5 h-3.5 text-zinc-900 shrink-0" />}
+              </button>
+
+              {/* 分组 2：已挂载插件管理（仅启用 Antigravity 插件时显示） */}
+              {agyInstalled && (
+                <>
+                  <div className="my-1 border-t border-[#F1F2F4]" />
+                  <div className="px-3 py-1 text-[10px] font-medium tracking-wide text-zinc-400">
+                    扩展插件
+                  </div>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setWorkbenchMenuOpen(false);
+                      onOpenAntigravity?.();
+                    }}
+                    className="w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 text-[12px] text-zinc-700 hover:bg-zinc-50 hover:text-zinc-900 transition-colors cursor-pointer"
+                    title={
+                      typeof agyLowest === 'number' && Number.isFinite(agyLowest)
+                        ? `可用账号 ${agyHealthy}/${agyTotal} · 当前族配额 ${Math.round(agyLowest)}%`
+                        : `可用账号 ${agyHealthy}/${agyTotal}`
+                    }
+                  >
+                    <span className="inline-flex items-center gap-2 min-w-0">
+                      <ProviderIcon
+                        providerId="antigravity"
+                        className="w-3.5 h-3.5 rounded-[4px] shrink-0"
+                      />
+                      <span className="truncate">Antigravity (AGY)</span>
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 shrink-0">
+                      <span className="text-[10.5px] font-mono tabular-nums text-zinc-400">
+                        {agyHealthy}/{agyTotal}
+                      </span>
+                      <span className={`w-1.5 h-1.5 rounded-full ${agyDotClass}`} />
+                    </span>
+                  </button>
+                </>
+              )}
+
+              {/* 分组 3：会话导出（仅已有消息时显示） */}
+              {hasMessages && (
+                <>
+                  <div className="my-1 border-t border-[#F1F2F4]" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setWorkbenchMenuOpen(false);
+                      onExportHtml();
+                    }}
+                    className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-[12px] text-zinc-700 hover:bg-zinc-50 hover:text-zinc-900 transition-colors cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
+                    <span>导出为 HTML</span>
+                  </button>
+                </>
               )}
             </div>
           )}

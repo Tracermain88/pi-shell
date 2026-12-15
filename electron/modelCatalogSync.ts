@@ -28,6 +28,7 @@ import { pathToFileURL } from 'url';
 import {
   buildPiChildEnv,
   buildWinCmdVerbatimArgs,
+  prependNodeWinHideArgs,
   resolvePiAgentDir,
   resolvePiLaunchSpec,
 } from './piRpcBridge';
@@ -1641,7 +1642,7 @@ export async function refreshPiModelCatalog(): Promise<RefreshModelCatalogResult
   const execBin = isWinCmd ? process.env.ComSpec || 'cmd.exe' : piSpec.command;
   const execArgs = isWinCmd
     ? buildWinCmdVerbatimArgs(piSpec.command, [...piSpec.prefixArgs, 'update', '--models'])
-    : [...piSpec.prefixArgs, 'update', '--models'];
+    : prependNodeWinHideArgs(piSpec.command, [...piSpec.prefixArgs, 'update', '--models'], agentDir);
 
   return new Promise((resolve) => {
     execFile(

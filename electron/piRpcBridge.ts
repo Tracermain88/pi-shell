@@ -51,6 +51,51 @@ interface PendingRequest {
 }
 
 /**
+ * 解析供外部 `node.exe` 通过 `--require` 加载的 Windows 防弹黑窗预加载脚本路径：
+ * - 非 asar 环境直接使用编译产物 `dist-electron/winHidePreload.js`；
+ * - 打包进 `app.asar` 时将其物化到 `<agentDir>/.pi-shell-winhide.cjs`，确保原生 `node.exe` 可无障碍加载。
+ */
+export function resolveWinHidePreloadPath(agentDir: string = resolvePiAgentDir()): string | null {
+  if (process.platform !== 'win32') return null;
+  const compiledPath = path.join(__dirname, 'winHidePreload.js');
+  if (!fs.existsSync(compiledPath)) return null;
+  if (!compiledPath.toLowerCase().includes('.asar')) {
+    return compiledPath;
+  }
+  try {
+    fs.mkdirSync(agentDir, { recursive: true });
+    const targetPath = path.join(agentDir, '.pi-shell-winhide.cjs');
+    const source = fs.readFileSync(compiledPath, 'utf8');
+    let existing = '';
+    try {
+      existing = fs.readFileSync(targetPath, 'utf8');
+    } catch {
+      existing = '';
+    }
+    if (existing !== source) {
+      fs.writeFileSync(targetPath, source, 'utf8');
+    }
+    return targetPath;
+  } catch {
+    return null;
+  }
+}
+
+/** 若运行目标为 node.exe，则在脚本参数前注入 `--require <winHidePreload>` 护栏 */
+export function prependNodeWinHideArgs(
+  command: string,
+  args: string[],
+  agentDir: string = resolvePiAgentDir(),
+): string[] {
+  if (process.platform !== 'win32') return args;
+  const base = path.basename(command || '').toLowerCase();
+  if (base !== 'node.exe' && base !== 'node') return args;
+  const preloadPath = resolveWinHidePreloadPath(agentDir);
+  if (!preloadPath) return args;
+  return ['--require', preloadPath, ...args];
+}
+
+/**
  * 解析本机生效的 Pi 数据目录（严格遵循官方环境变量 PI_CODING_AGENT_DIR）
  * 若父进程尚未刷新用户环境变量，优先回退到已存在的 D:\aiwork\piwork\pi-agent 以保护 C 盘
  */
@@ -455,6 +500,7 @@ export class PiRpcBridge extends EventEmitter {
     };
 
     const isWinCmd = process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(spec.command);
+    const launchArgs = isWinCmd ? args : prependNodeWinHideArgs(spec.command, args, agentDir);
     const child = isWinCmd
       ? spawn(process.env.ComSpec || 'cmd.exe', buildWinCmdVerbatimArgs(spec.command, args), {
           cwd: targetCwd,
@@ -464,7 +510,7 @@ export class PiRpcBridge extends EventEmitter {
           shell: false,
           windowsVerbatimArguments: true,
         })
-      : spawn(spec.command, args, {
+      : spawn(spec.command, launchArgs, {
           cwd: targetCwd,
           env: childEnv,
           stdio: ['pipe', 'pipe', 'pipe'],
